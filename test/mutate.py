@@ -2090,18 +2090,18 @@ PAYLOAD_TARGETS = [
 # shift-by-one control finding the citation's true line one away. ACCEPTED AS THIN, declared
 # rather than inflated: both are the one rule, and a single slid number has no third behaviour.
 PAYLOAD_TARGETS += [
-    ("BOUNDARY cites 705 as 706", "boundary.cite.705", "docs/BOUNDARY.md",
-     r"(\(line 70)5\)", "6)"),
-    ("BOUNDARY cites 711 as 712", "boundary.cite.711", "docs/BOUNDARY.md",
-     r"(\(line 71)1,", "2,"),
-    ("BOUNDARY cites 1999 as 1998", "boundary.cite.1999", "docs/BOUNDARY.md",
-     r"(assigned at 199)9", "8"),
-    ("BOUNDARY cites 3508 as 3509", "boundary.cite.3508", "docs/BOUNDARY.md",
-     r"(consumed at 350)8", "9"),
+    ("BOUNDARY cites 723 as 724", "boundary.cite.723", "docs/BOUNDARY.md",
+     r"(\(line 72)3\)", "4)"),
+    ("BOUNDARY cites 729 as 730", "boundary.cite.729", "docs/BOUNDARY.md",
+     r"(\(line 7)29,", "30,"),
+    ("BOUNDARY cites 2017 as 2018", "boundary.cite.2017", "docs/BOUNDARY.md",
+     r"(assigned at 201)7", "8"),
+    ("BOUNDARY cites 3558 as 3559", "boundary.cite.3558", "docs/BOUNDARY.md",
+     r"(consumed at 355)8", "9"),
     ("BOUNDARY cites 471 as 472", "boundary.cite.471", "docs/BOUNDARY.md",
      r"(stated at 47)1", "2"),
-    ("BOUNDARY cites 1183 as 1184", "boundary.cite.1183", "docs/BOUNDARY.md",
-     r"(guard-writes-impl\.sh:118)3", "4"),
+    ("BOUNDARY cites 1201 as 1202", "boundary.cite.1201", "docs/BOUNDARY.md",
+     r"(guard-writes-impl\.sh:120)1", "2"),
 ]
 
 
