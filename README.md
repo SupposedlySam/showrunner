@@ -1181,6 +1181,17 @@ small number such as `2`, which could mean minutes or days. Given both `--until`
 `--watcher-pid`, the park counts only while both hold: the watcher is alive and the deadline is
 ahead. A deadline never masks a dead watcher, and it bounds a watcher that hangs.
 
+A Crawler can wait the same way on its own background waiter, the process it started to wake it
+on an outside event. It starts the waiter in the background, runs `showrunner park <leaf>
+--reason "..." --watcher-pid <the waiter's pid>`, ends its turn, and runs `showrunner unpark
+<leaf>` when the waiter wakes it. While that pid and start time are alive, `waiting` lists the
+Crawler under `parked_crawlers` with its `watcher_pid`, and neither the inert-Crawler gate nor its
+own `stop-gate` refuses. Once the waiter exits, the park no longer excuses it: it is listed as
+BLOCKED with the dead watcher named, and its own turn-end is refused. `park` refuses the Crawler's
+own claim pid and the calling session's pid. It also refuses `--until` on a Crawler's leaf, because
+a Crawler waits on a process it started, not on a deadline it declares. A Crawler park without a
+watcher is a usage-limit pause and is excused as before.
+
 Processes a dead Crawler left running in its worktree — a test runner, a build daemon — are found
 by working directory and listed by `status` and `reconcile`. `gc` will not remove a tree with one
 running in it, and `showrunner reap --apply` stops only those proven to be the Crawler's

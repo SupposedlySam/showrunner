@@ -3579,9 +3579,9 @@ def test_a_lead_park_counts_only_while_its_watcher_lives():
        ([c["leaf"] for c in detail["parked_crawlers"]],
         [c["leaf"] for c in detail["parked_leads"] + detail["unwatched_leads"]]),
        (["lw2"], ["lw1"]))
-    rc, out, err = cli(cfg, "park", "lw2", "--reason", "w", "--watcher-pid", str(os.getpid()))
-    ok("`park --watcher-pid` refuses a Crawler's leaf, whose park already counts",
-       rc == 2 and "Crawler's leaf" in err, (rc, out, err))
+    rc, out, err = cli(cfg, "park", "lw2", "--reason", "w", "--until", "30m")
+    ok("`park --until` refuses a Crawler's leaf, and names --watcher-pid instead (#121)",
+       rc == 2 and "Crawler's leaf" in err and "--watcher-pid" in err, (rc, out, err))
 
     # THE CLI: what `park` says, what it refuses, and the porcelain shape.
     cli_repo = make_repo()
@@ -18524,6 +18524,196 @@ def test_integrate_removes_a_provisioned_tree_and_reports_a_refusal():
     sh(["git", "worktree", "unlock", i1["worktree"]], cfg.root)
 
 
+def test_a_crawler_parked_on_its_own_waiter_is_waiting():
+    group("A Crawler parked with --watcher-pid counts as waiting only while its waiter lives (#121)")
+    if not have("git"):
+        skip("the crawler-watcher group", "git is not installed")
+        return
+    from showrunner.util import process_started
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    trig = os.path.join(ROOT, "templates", "stop-triggers", "inert-crawler-gate.sh")
+
+    def cli(repo, *argv):
+        p = subprocess.run([sys.executable, exe] + list(argv), capture_output=True, text=True,
+                           cwd=repo.root, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+
+    # A REAL `sleep`, detached as a Bash tool's background job is: a direct child of this
+    # process would linger as a zombie after the kill, and a zombie's pid still answers alive.
+    def waiter(seconds=120):
+        return int(subprocess.run(["sh", "-c", "sleep %d >/dev/null 2>&1 & echo $!" % seconds],
+                                  capture_output=True, text=True).stdout.strip())
+
+    def kill(pid):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        for _ in range(50):
+            if not campaign.pid_alive(pid):
+                return
+            time.sleep(0.1)
+
+    cfg = make_repo()
+    g = new_graph(cfg)
+    rec = worktree.spawn(cfg, g.show(g.add("standing fleet work", leaf_id="cw1")), actor="cw")
+    # THE CRAWLER IS ALIVE — this process stands in for its session — so the only thing that
+    # can make it read as inert is the judgement under test.
+    campaign.record_spawn(cfg, rec, pid=os.getpid())
+    wt = rec["worktree"] if os.path.isabs(rec["worktree"]) else os.path.join(cfg.root, rec["worktree"])
+    g.claim("cw1", "cw", pid=os.getpid(), tree=wt)
+
+    # `waiting` through the orchestrator's real inputs except reconcile, whose blocked verdict
+    # needs a live harness: the finding is what reconcile reports for an alive, parked Crawler
+    # with no refusal recorded — its own gate let its turn end, so none was.
+    finding = [{"crawler": "cw", "leaf": "cw1", "branch": None, "worktree": wt, "scratch": None,
+                "session": None, "pid": os.getpid(), "blocked": False, "blocked_detail": "",
+                "alive": True, "parked": True, "uncommitted": []}]
+    real_reconcile = campaign.reconcile
+
+    def judge():
+        finding[0]["parked"] = bool(g.show("cw1").get("parked"))
+        campaign.reconcile = lambda *a, **k: finding
+        try:
+            return campaign.waiting(cfg, g, record=False)[1]
+        finally:
+            campaign.reconcile = real_reconcile
+
+    def orchestrator_gate(detail):
+        fx = os.path.join(tmpdir("cw-gate"), "waiting.json")
+        with open(fx, "w") as fh:
+            fh.write(json.dumps(detail))
+        p = subprocess.run(["bash", trig], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, INERT_CRAWLER_GATE_FIXTURE=fx))
+        return p.returncode, p.stdout + p.stderr
+
+    def own_gate():
+        return gates.stop_gate(cfg, g, leaf_id="cw1", tree=wt)
+
+    # THE BASELINE: a Crawler parked WITHOUT a watcher is excused by both gates, as before.
+    g.park("cw1", "usage limit")
+    d = judge()
+    eq("a Crawler parked with no watcher is still listed as parked, not blocked",
+       ([c["leaf"] for c in d["parked_crawlers"]], d["blocked_crawlers"]), (["cw1"], []))
+    eq("...with today's reason, and no watcher", [(c["why"], c.get("watcher_pid"))
+                                                  for c in d["parked_crawlers"]],
+       [("parked at a usage limit — not dead, and its claim survives", None)])
+    ok("...and its own gate lets its turn end", own_gate()[0] is True, own_gate())
+
+    # THE CLI'S REFUSALS: a pid that proves nothing is not recorded.
+    rc, out, err = cli(cfg, "park", "cw1", "--reason", "w", "--watcher-pid", str(os.getpid()))
+    ok("`park --watcher-pid` refuses the Crawler's own claim pid",
+       rc == 2 and "proves nothing" in err, (rc, out, err))
+    rc, out, err = cli(cfg, "park", "cw1", "--reason", "w", "--watcher-pid", str(DeadPid().pid))
+    ok("`park --watcher-pid` refuses a pid that is not running",
+       rc == 2 and "not running" in err, (rc, out, err))
+    eq("...and neither refusal recorded a watcher", campaign.park_watch(g.show("cw1")), None)
+
+    pid = waiter()
+    try:
+        rc, out, err = cli(cfg, "park", "cw1", "--reason", "waiting on my waiter",
+                           "--watcher-pid", str(pid))
+        ok("`park --watcher-pid` ACCEPTS a Crawler's leaf with a live waiter, and says what "
+           "counts", rc == 0 and ("watcher pid %d" % pid) in out and "unpark" in out,
+           (rc, out, err))
+        eq("...recording the pid and its start time",
+           campaign.park_watch(g.show("cw1")), {"pid": pid, "started": process_started(pid)})
+        d = judge()
+        ok("LIVE waiter: `waiting` lists the Crawler as parked on it, not blocked",
+           [c.get("watcher_pid") for c in d["parked_crawlers"]] == [pid]
+           and not d["blocked_crawlers"] and d["waiting"] is True, d)
+        rc, msg = orchestrator_gate(d)
+        ok("LIVE waiter: the orchestrator's inert-Crawler gate does not flag it", rc == 0,
+           (rc, msg))
+        ok("LIVE waiter: the Crawler's own gate lets its turn end", own_gate()[0] is True,
+           own_gate())
+
+        g.park("cw1", "w", watch={"pid": pid, "started": process_started(pid) - 3600})
+        d = judge()
+        ok("a RECYCLED pid (alive, started at another time) is not counted: blocked, saying so",
+           [("recycled" in c["why"]) for c in d["blocked_crawlers"]] == [True]
+           and not d["parked_crawlers"], d)
+        ok("...and the Crawler's own gate refuses too", own_gate()[0] is False, own_gate())
+        g.park("cw1", "waiting on my waiter", watch={"pid": pid, "started": process_started(pid)})
+    finally:
+        kill(pid)
+
+    d = judge()
+    ok("DEAD waiter: `waiting` lists the Crawler as BLOCKED, naming the dead watcher pid",
+       [(("watcher pid %d is not running" % pid) in c["why"]) for c in d["blocked_crawlers"]]
+       == [True] and not d["parked_crawlers"], d)
+    rc, msg = orchestrator_gate(d)
+    ok("DEAD waiter: the orchestrator's inert-Crawler gate refuses, naming the watcher",
+       rc == 2 and ("watcher pid %d" % pid) in msg, (rc, msg))
+    passed, msg = own_gate()
+    ok("DEAD waiter: the Crawler's own gate refuses its turn-end, naming the watcher and unpark",
+       passed is False and ("watcher pid %d" % pid) in msg and "unpark cw1" in msg, msg)
+
+    eq("...and the blocked entry carries the dead watcher it rests on",
+       [(c.get("watcher") or {}).get("pid") for c in d["blocked_crawlers"]], [pid])
+
+    # THE CRAWLER WAKER tells one lapse from the next by the watcher, since no refusal was
+    # recorded to do it: a second waiter dying after a re-park is a new block, not one rung.
+    # Built here rather than taken from `d`, so a regression above fails those assertions
+    # instead of raising and taking these with it.
+    from showrunner import crawlerwaker as CW
+    first = {"crawler": "cw", "leaf": "cw1", "why": "w", "alive": True, "refused_at": None,
+             "stood_down": None, "watcher": {"pid": pid, "started": 7}}
+    second = dict(first, watcher={"pid": pid + 1, "started": 5})
+    ring, _due = CW.judge(cfg, {"quiet_sec": 0}, {"blocked_crawlers": [first, second]},
+                          set(), set(), time.time() + 10, {})
+    eq("the Crawler waker rings two DIFFERENT dead watchers of one Crawler as two blocks",
+       len({r["key"] for r in ring}), 2)
+    ok("...each key naming the dead watcher it rests on, pid@start",
+       [("watcher %d@7" % pid) in r["key"] for r in ring[:1]] == [True], ring)
+    ring, _due = CW.judge(cfg, {"quiet_sec": 0}, {"blocked_crawlers": [first]},
+                          {CW.block_key("cw", None, None)}, set(), time.time() + 10, {})
+    eq("...so a plain block of the same Crawler already seen does not swallow the lapse",
+       len(ring), 1)
+    ring, _due = CW.judge(cfg, {"quiet_sec": 0}, {"blocked_crawlers": [first, dict(first)]},
+                          set(), set(), time.time() + 10, {})
+    eq("...and the SAME dead watcher seen twice is one block, not two",
+       len({r["key"] for r in ring}), 1)
+    refused = dict(first, refused_at=123)
+    ring, _due = CW.judge(cfg, {"quiet_sec": 0}, {"blocked_crawlers": [refused]},
+                          set(), set(), time.time() + 10, {})
+    eq("...while a refused block keeps the journal's own key, so `seen` still matches it",
+       [r["key"] for r in ring], [CW.block_key("cw", 123, None)])
+
+    # A REFUSAL RECORDED AND WORK SINCE: the dead-watcher Crawler that woke and is working is
+    # live, which is what reconcile's `released` carries.
+    finding[0].update(blocked=True, blocked_detail="refused at turn-end",
+                      released="its session transcript shows it acting")
+    d = judge()
+    ok("a dead-watcher Crawler that has worked since its refusal is live, not blocked",
+       [c["leaf"] for c in d["live_crawlers"]] == ["cw1"] and not d["blocked_crawlers"], d)
+    finding[0].update(blocked=False, blocked_detail="")
+    finding[0].pop("released")
+
+    # UNPARK CLEARS THE RECORD, so a later plain park is a plain park again.
+    rc, out, err = cli(cfg, "unpark", "cw1")
+    eq("`unpark` clears the watcher", (rc, campaign.park_watch(g.show("cw1"))), (0, None))
+    g.park("cw1", "usage limit")
+    d = judge()
+    ok("...and a plain re-park is excused as before, with no stale watcher judged",
+       [c["leaf"] for c in d["parked_crawlers"]] == ["cw1"] and not d["blocked_crawlers"], d)
+
+    # A WATCHER THAT NEVER RAN, recorded straight into the graph: the Crawler's own gate does
+    # not take the record's word for it.
+    g.park("cw1", "w", watch={"pid": DeadPid().pid, "started": 1})
+    passed, msg = own_gate()
+    ok("a Crawler parked on a watcher pid that is not running is refused by its own gate",
+       passed is False and "not running" in msg, msg)
+    g.unpark("cw1")
+
+    # A LEAD'S OWN PARK in the same campaign is unchanged: its gate never judged the watcher.
+    g.add("lead duty", leaf_id="lead1")
+    g.claim("lead1", "lead", pid=os.getpid(), tree=cfg.root)
+    g.park("lead1", "w", watch={"pid": DeadPid().pid, "started": 1})
+    ok("a lead's own park with a dead watcher is still excused by the stop gate, as before",
+       gates.stop_gate(cfg, g, tree=cfg.root)[0] is True, gates.stop_gate(cfg, g, tree=cfg.root))
+
+
 def test_a_crawler_running_tests_is_not_inert():
     group("a Crawler running tests after a refused turn-end is WORKING: the transcript and the "
           "processes it started count, and unreadable says so (#98)")
@@ -23453,6 +23643,7 @@ def main():
                test_worktree_dirty,
                test_guards_anchor_off_cwd,
                test_waiting, test_a_lead_park_counts_only_while_its_watcher_lives,
+               test_a_crawler_parked_on_its_own_waiter_is_waiting,
                test_a_lead_park_until_counts_only_before_its_deadline,
                test_work_since_block,
                test_unconfigured_checks,

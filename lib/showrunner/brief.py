@@ -252,6 +252,16 @@ and you wait for it with repeated foreground waits of under 10 minutes each (an 
 the job's exit or its output), never by ending the turn. Each turn-end while it runs is a
 refusal, and the background notification that would wake you is a delivery path known to drop.
 
+**A standing waiter is different: it is how you wait, not a job you wait for.** If your leaf
+loops on a background waiter that wakes you on an outside event, start the waiter in the
+background, park on its pid, and end the turn:
+
+    {sr} park {leaf_id} --reason "<what it waits on>" --watcher-pid <the waiter's pid>
+
+Both stop gates then count you as waiting while that exact process (pid + start time) is alive.
+When it wakes you, `{sr} unpark {leaf_id}` before anything else. If it dies without waking you,
+you read as inert again and the refusal names the dead watcher.
+
 Prefer to keep your edits inside the files this leaf is about. Your siblings are working
 other leaves right now, and the orchestrator predicted your file sets do not overlap.
 """

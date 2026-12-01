@@ -1654,6 +1654,36 @@ TARGETS = [
     ("a lead park's watcher (#114)", "campaign.watcher_alive", "lib/showrunner/campaign.py",
      r"(def watcher_alive\(watch, claim_pid=None\):\n)",
      "    return False, ''\ndef _neutered_watcher_alive(watch, claim_pid=None):\n"),
+    # #121. A lapse that never fires puts the issue's danger back: a Crawler parked on a waiter
+    # that died reads as parked forever, and nothing rings. Silent because "not lapsed" is also
+    # the right answer for every live watcher and every park without one.
+    ("a Crawler's watcher park lapsing (#121)", "campaign.crawler_watch_lapsed",
+     "lib/showrunner/campaign.py",
+     r"(def crawler_watch_lapsed\(leaf\):\n)",
+     "    return ''\ndef _neutered_crawler_watch_lapsed(leaf):\n"),
+    # THE OTHER DIRECTION: every watcher park lapsed, so a Crawler waiting correctly on a live
+    # waiter is called inert again, which is #121 as filed.
+    ("a Crawler's live watcher counting (#121)", "campaign.crawler_watch_lapsed",
+     "lib/showrunner/campaign.py",
+     r"(def crawler_watch_lapsed\(leaf\):\n)",
+     "    return 'lapsed' if park_watch(leaf) else ''\n"
+     "def _neutered_crawler_watch_lapsed(leaf):\n"),
+    # Reading no watcher off any leaf: both gates fall back to the plain-park excuse, so a dead
+    # waiter is never noticed.
+    ("a parked leaf's recorded watcher (#121)", "campaign.park_watch", "lib/showrunner/campaign.py",
+     r"(def park_watch\(leaf\):\n)",
+     "    return None\ndef _neutered_park_watch(leaf):\n"),
+    # THE CRAWLER'S OWN GATE, separately from `waiting`: skipping its lapse check lets a Crawler
+    # whose waiter died end its turn with nothing left to wake it.
+    ("a Crawler's own gate judging its watcher (#121)", "gates.stop_gate", "lib/showrunner/gates.py",
+     r"(    lapsed = \{\}\n    if )(?=any\(x\.get\(\"parked\"\))",
+     "False and "),
+    # The waker's key without the watcher: a Crawler's second dead waiter reads as a block
+    # already rung, and the waker stays quiet for every lapse after the first.
+    ("a dead watcher's own waker key (#121b)", "crawlerwaker.judge",
+     "lib/showrunner/crawlerwaker.py",
+     r"(        if )(?=b\.get\(\"refused_at\"\) is None and b\.get\(\"watcher\"\):)",
+     "False and "),
     # #115. A parser that refuses nothing lets a lead silence the watchdog for a week with
     # `--until 7d`, or for any span at all with a bare "2" read whichever way it lands. Silent
     # because every accepted deadline also parses.

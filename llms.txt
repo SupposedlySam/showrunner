@@ -1582,7 +1582,31 @@ worktree. Do not respawn it: `spawn` cuts a NEW tree and abandons the uncommitte
 
 A parked leaf is excluded from `reap`, does not block `stop-gate`, and does not block the
 inert-Crawler gate either — but it is still reported, and the report says when a parked Crawler
-is ALSO inert so its owner learns the run is stalled.
+is ALSO inert so its owner learns the run is stalled. A Crawler parked with `--watcher-pid` is
+the exception: it is excused only while its watcher lives (next section).
+
+## A Crawler waiting on its own background waiter
+
+A Crawler whose leaf loops on a background waiter is idle on purpose, and none of the signals
+under "what counts as working since a block" sees a waiter started before the turn-end. So it
+names the waiter:
+
+```
+showrunner park <leaf> --reason "waiting on the next drop" --watcher-pid <the waiter's pid>
+# end the turn; when the waiter wakes you:
+showrunner unpark <leaf>
+```
+
+`park` records the pid with its start time, and refuses a pid that is not running, one whose start
+time cannot be read, the leaf's claim pid and the calling session's pid. While that process runs,
+`waiting --porcelain` lists the Crawler under `parked_crawlers` with its `watcher_pid`, the
+inert-Crawler gate passes, and the Crawler's own `stop-gate` lets its turn end. Once the watcher
+exits, or its pid is held by a process with another start time, the park is ignored: `waiting`
+lists the Crawler under `blocked_crawlers` with the dead watcher in its `why` (unless it has worked
+since a refusal, which makes it live), and its own `stop-gate` refuses, naming the watcher and
+`unpark`. `--until` is refused on a Crawler's leaf: its wake is a process it started, so it names
+that process. A Crawler park without `--watcher-pid` keeps the usage-limit meaning above.
+Re-parking replaces the recorded watcher; `unpark`, `release`, `close` and `claim` clear it.
 
 ## A lead waiting on an external event
 
@@ -1662,7 +1686,8 @@ showrunner stop-gate [--leaf <id>] [--tree <path>] # refuses a turn-end while YO
 ```
 
 `stop-gate` excludes epics (a container is expected to sit in progress while its children are worked)
-and parked leaves (accounted-for work, not abandoned work).
+and parked leaves (accounted-for work, not abandoned work), except a Crawler's leaf parked with
+`--watcher-pid` whose watcher is no longer running.
 
 **A refusal names the caller's own running job.** When the session still has a Bash-tool job it
 started (a backgrounded suite or mutant sweep), the remedy line names it with its pid and says to
