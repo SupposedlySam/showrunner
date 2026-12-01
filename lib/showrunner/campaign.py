@@ -1639,8 +1639,8 @@ def watcher_alive(watch, claim_pid=None):
                        "waiting — re-park it with --watcher-pid <the process that will wake you>")
     pid = int(watch["pid"])
     if claim_pid and pid == int(claim_pid):
-        return False, ("its watcher pid %d is the lead's own claim pid, which is alive for as "
-                       "long as the lead is and so proves nothing" % pid)
+        return False, ("its watcher pid %d is the leaf's own claim pid, which is alive for as "
+                       "long as the session is and so proves nothing" % pid)
     if not pid_alive(pid):
         return False, "its watcher pid %d is not running" % pid
     started, recorded = process_started(pid), watch.get("started")
@@ -1652,6 +1652,35 @@ def watcher_alive(watch, claim_pid=None):
                        "record says %s) — the watcher is gone and the pid was recycled"
                        % (pid, int(started), int(float(recorded))))
     return True, "watcher pid %d is alive and is the process recorded at park time" % pid
+
+
+def park_watch(leaf):
+    """The watcher a parked leaf recorded, or None — a row with no column, or a mangled one,
+    reads as "no watcher", which is what it was before the column existed."""
+    try:
+        watch = json.loads((leaf or {}).get("park_watch") or "null")
+    except (TypeError, ValueError):
+        return None
+    return watch if isinstance(watch, dict) and watch.get("pid") else None
+
+
+def crawler_watch_lapsed(leaf):
+    """The reason a Crawler's watcher park no longer counts, or "" while it does (#121).
+
+    A CRAWLER WAITING ON ITS OWN BACKGROUND WAITER has stopped on purpose, and every signal
+    `work_since_block` reads is quiet: the waiter started before the turn-end, so it is not a
+    child "started after the block". Recording the waiter's pid at park time makes the wait a
+    fact the record holds, judged exactly as a lead's watcher is (#114).
+
+    "" for a Crawler park with NO watcher: that one keeps its meaning — a usage-limit pause that
+    counts as parked unconditionally — and only a park that NAMED a process is held to it.
+    """
+    watch = park_watch(leaf)
+    if not watch:
+        return ""
+    counts, why = watcher_alive(watch, (leaf or {}).get("claim_pid"))
+    return "" if counts else ("parked on its own waiter, but %s — it is waiting on nothing; "
+                              "unpark it and carry on, or re-park on a live waiter" % why)
 
 
 # THE FORMS game_loop's `authorize --expires` TAKES, plus epoch seconds, because drops' deadline
@@ -1791,7 +1820,18 @@ def waiting(cfg, graph, base="HEAD", record=True):
             worked, why_worked = work_since_block(cfg, f["crawler"], f.get("branch"),
                                                   f.get("worktree") or "", f.get("scratch"),
                                                   session=f.get("session"), pid=f.get("pid"))
+        # A WATCHER PARK COUNTS ONLY WHILE ITS WATCHER LIVES (#121). Once it does not, the park
+        # is ignored and the Crawler is judged as an unparked one, with the dead watcher named.
+        watch, lapsed = None, ""
         if f["parked"]:
+            try:
+                _pl = graph.show(f["leaf"]) if f.get("leaf") else None
+            except Exception:                                   # noqa: BLE001
+                _pl = None
+            watch, lapsed = park_watch(_pl), crawler_watch_lapsed(_pl)
+        if lapsed:
+            why_worked = lapsed + (" — " + why_worked if why_worked else "")
+        if f["parked"] and not lapsed:
             # PARKED IS CHECKED FIRST, and that ordering is the whole bug (#62). It used to sit
             # after `blocked`, so a Crawler that was parked AND refused at a turn-end never
             # reached this branch — it was reported as blocked, and the inert-Crawler gate
@@ -1804,12 +1844,18 @@ def waiting(cfg, graph, base="HEAD", record=True):
             # the owner learns their run is stalled — the gate's purpose was never the refusal,
             # it was the noticing.
             parked.append({"crawler": f["crawler"], "leaf": f["leaf"],
-                           "why": ("parked, AND refused at a turn-end — accounted for, so it "
-                                   "blocks nobody, but it is doing nothing and only its owner "
-                                   "can restart it")
+                           "watcher_pid": (watch or {}).get("pid"),
+                           "why": ("parked on its own waiter: watcher pid %d is alive and is "
+                                   "the process recorded at park time" % watch["pid"])
+                           if watch else
+                           ("parked, AND refused at a turn-end — accounted for, so it "
+                            "blocks nobody, but it is doing nothing and only its owner "
+                            "can restart it")
                            if f["blocked"] else
                            "parked at a usage limit — not dead, and its claim survives"})
-        elif f["blocked"] and not worked:
+        elif (f["blocked"] and not worked) or (lapsed and f["alive"] and not worked):
+            # The second half: a Crawler whose watcher park passed its OWN gate has no refusal
+            # recorded, so without it a dead waiter would leave it reading "live" forever.
             # NOT WAITING. This orchestrator is not waiting on work it cannot hurry — it is
             # sitting next to a session that stopped and can only be restarted from outside.
             # Counting it as legitimate waiting is a false "waiting", which silences the
@@ -1834,11 +1880,12 @@ def waiting(cfg, graph, base="HEAD", record=True):
             # tell "a block I already saw" from "a new one" (the crawler waker) reads it here
             # rather than re-deriving it from a second source.
             blocked.append(dict({"crawler": f["crawler"], "leaf": f["leaf"],
-                                 "why": f["blocked_detail"] + (
-                                     " — " + why_worked if why_worked else ""),
+                                 "why": " — ".join(x for x in (f["blocked_detail"],
+                                                                why_worked) if x),
                                  "alive": f.get("alive"),
                                  "stood_down": f.get("stood_down"),
-                                 "refused_at": (f.get("refusal") or {}).get("since")}, **_who))
+                                 "refused_at": (f.get("refusal") or {}).get("since"),
+                                 "watcher": watch if lapsed else None}, **_who))
         elif f["blocked"] and worked and f["alive"]:
             # Blocked report, and the TREE disagrees. It is working without a phone line --
             # which is legitimate waiting, and the case that produced this issue.

@@ -173,6 +173,11 @@ def judge(cfg, sp, detail, seen, rung, now_ts, mtimes):
     ring, due = [], None
     for b in detail.get("blocked_crawlers") or []:
         key = block_key(b["crawler"], b.get("refused_at"), b.get("stood_down"))
+        if b.get("refused_at") is None and b.get("watcher"):
+            # A DEAD WATCHER WITH NO REFUSAL (#121) has no refusal time to tell one lapse from
+            # the next, so the watcher's own identity does: a Crawler that re-parks on a new
+            # waiter and loses that one too is a new block, not one already rung.
+            key += "|watcher %s@%s" % (b["watcher"].get("pid"), b["watcher"].get("started"))
         if key in seen or key in rung:
             continue
         if b.get("stood_down") and b.get("alive") is False:

@@ -256,8 +256,23 @@ def stop_gate(cfg, graph, leaf_id=None, tree=None, jobs=None):
         return top(a) == top(b)
 
     open_leaves = [x for x in graph.list(status="in_progress") if not x.is_epic]
-    parked = [x for x in open_leaves if x.get("parked")]
-    claimed = [x for x in open_leaves if not x.get("parked")]
+    # A CRAWLER PARKED ON ITS OWN WAITER (#121) is excused only while that waiter lives, so a
+    # turn-end after it exits is refused like any open claim, naming the dead watcher. A park
+    # with no watcher, and a lead's own park, are excused as before.
+    lapsed = {}
+    if any(x.get("parked") and x.get("park_watch") for x in open_leaves):
+        from . import campaign
+        try:
+            crawler_leaves = {c.get("leaf") for c in campaign.load(cfg).get("crawlers") or []}
+        except Exception:                                       # noqa: BLE001
+            crawler_leaves = set()
+        for x in open_leaves:
+            if x.get("parked") and x["id"] in crawler_leaves:
+                why = campaign.crawler_watch_lapsed(x)
+                if why:
+                    lapsed[x["id"]] = why
+    parked = [x for x in open_leaves if x.get("parked") and x["id"] not in lapsed]
+    claimed = [x for x in open_leaves if not x.get("parked") or x["id"] in lapsed]
 
     if leaf_id:
         # THE TREE IS CHECKED ON THIS PATH TOO. It was not, so `--tree` was inert whenever
@@ -307,7 +322,10 @@ def stop_gate(cfg, graph, leaf_id=None, tree=None, jobs=None):
                      "were claimed outside `spawn`" % ", ".join(x["id"] for x in unattributable))
 
     if mine:
-        detail = "\n".join("  - %s (%s) — %s" % (x["id"], x.get("actor") or "?", x.get("title", ""))
+        detail = "\n".join("  - %s (%s) — %s%s" % (x["id"], x.get("actor") or "?", x.get("title", ""),
+                                                   "\n    %s (`showrunner unpark %s`)"
+                                                   % (lapsed[x["id"]], x["id"])
+                                                   if x["id"] in lapsed else "")
                            for x in mine)
         if jobs:
             named = ", ".join("%s (pid %s)" % (c, p) for c, p in jobs)

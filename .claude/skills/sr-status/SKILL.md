@@ -161,7 +161,7 @@ in the same order — the ladder *is* the severity:
 | **HARNESS UNDETERMINED** | cannot tell whether its rules match | same posture, less information |
 | **BLOCKED** | **alive and inert** at a refused turn-end | send it a message in its room. Never wait |
 | **LIVE** | working | do not disturb |
-| **PARKED** | paused at a usage limit; the claim survives on purpose | nothing — `unpark` when the limit resets |
+| **PARKED** | paused at a usage limit, or waiting on its own waiter (`waiting` names its `watcher_pid`); the claim survives on purpose | nothing — `unpark` when the limit resets; a dead watcher shows up as BLOCKED |
 | **ABANDONED** | the owner is not alive and the work is not integrated — or the branch never received a commit | `showrunner reap` (dry run) — and read `uncommitted` before anyone proposes deleting a tree |
 | **MERGED** | contained in base | `showrunner reap --apply` to clean up |
 | **DONE BUT NOT INTEGRATED** | leaf closed, branch still standing | `showrunner integrate` |

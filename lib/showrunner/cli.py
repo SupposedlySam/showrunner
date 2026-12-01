@@ -1379,18 +1379,23 @@ def cmd_park(args):
     # A LEAD'S OWN CLAIM (#114) is a parked leaf no Crawler record names. `waiting` counts it
     # only while the watcher recorded here is alive, so the watcher is checked now, while the
     # caller can still fix it, rather than discovered dead by the probe.
+    #
+    # A CRAWLER WAITING ON ITS OWN BACKGROUND WAITER (#121) records it the same way: both stop
+    # gates then excuse the leaf only while that pid lives. `--until` stays refused for a
+    # Crawler: its wake is a process it started, and a self-declared deadline with no process
+    # behind it would silence the inert-Crawler alert while nothing is running at all.
     lead = args.id not in {c.get("leaf") for c in campaign.load(cfg).get("crawlers", [])}
     watch = None
-    for flag, given in (("--watcher-pid", args.watcher_pid), ("--until", args.until)):
-        if given and not lead:
-            die("%s is a Crawler's leaf, and a Crawler's park already counts as waiting — "
-                "%s is for a leaf the lead claimed itself" % (args.id, flag), code=2)
+    if args.until and not lead:
+        die("%s is a Crawler's leaf, and --until is for a leaf the lead claimed itself — a "
+            "Crawler waits on a process it started, so name it with --watcher-pid <its pid>"
+            % args.id, code=2)
     if args.watcher_pid:
         from .util import process_started, session_pid
         pid = args.watcher_pid
         if pid in (g.show(args.id).get("claim_pid"), session_pid()[0]):
-            die("watcher pid %d is this lead's own session, which is alive for as long as it "
-                "asks and so proves nothing — name the background watcher's pid" % pid, code=2)
+            die("watcher pid %d is the session holding this leaf, which is alive for as long as "
+                "it asks and so proves nothing — name the background watcher's pid" % pid, code=2)
         # `ps` answering for the pid is the liveness check: a pid nothing holds has no start time.
         started = process_started(pid)
         if started is None:
@@ -1417,6 +1422,10 @@ def cmd_park(args):
         print("parked %s — `waiting` counts it until %s%s, and stops counting once that passes."
               % (args.id, campaign._stamp(watch["until"]),
                  " and only while watcher pid %d is alive" % watch["pid"] if watch.get("pid") else ""))
+    elif watch and not lead:
+        print("parked %s — both stop gates count it as waiting while watcher pid %d is alive. "
+              "Once it exits the Crawler is inert again: unpark when it wakes you."
+              % (args.id, watch["pid"]))
     elif watch:
         print("parked %s — `waiting` counts it while watcher pid %d is alive, and stops the "
               "moment it exits." % (args.id, watch["pid"]))
@@ -4612,8 +4621,8 @@ def build_parser():
     s.add_argument("id")
     s.add_argument("--reason", required=True)
     s.add_argument("--watcher-pid", type=int,
-                   help="for a leaf the lead claimed itself: the background process it waits on "
-                        "(e.g. a `git ls-remote` loop). `waiting` counts the park only while "
+                   help="the background process this leaf waits on: a lead's `git ls-remote` "
+                        "loop, or a Crawler's own waiter. The park counts as waiting only while "
                         "that pid is alive and is the same process (pid + start time)")
     s.add_argument("--until", metavar="WHEN",
                    help="for a leaf the lead claimed itself, waiting on a scheduled slot: count "
