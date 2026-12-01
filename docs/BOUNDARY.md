@@ -77,7 +77,8 @@ An attribution that names branches lets the consumer recompute the answer; an at
 names filenames is a plausible string, which is the one thing a model produces for free.
 
 **Escape hatches are single-use, logged, and cost a sentence.** `authorize`, `--stale-proof-reason`,
-`--premise unverifiable`. None of them have an env-var override, because an advertised bypass
+`--premise unverifiable`. `authorize` is one use unless the grant itself asks for more
+(`--uses N`, optionally with `--expires`), which is the human's sentence deciding it once. None of them have an env-var override, because an advertised bypass
 is a bypass.
 
 **And a brief is not a human** (game_loop#68). Every Crawler here is dispatched by a document
@@ -156,7 +157,9 @@ provenance check firing on merges. A here-doc body fed to a known data reader is
 `tee`, `llm_chat`, `gh`, `jq`, `git commit -F -`, and showrunner's own `--<prose>-file -` flags
 (`reason`, `title`, `who`, `stale-proof-reason`, `note`, `prompt`). A body fed to any other
 program is scanned as shell, so a placeholder like `<tree>/path` in it reads as a redirect and
-is refused; the refusal says the text came from a reader the guard does not know and names
+is refused — except a body fed to `python3 -` that parses as Python, which is read in Python's
+grammar for its write calls instead. The refusal says the text came from a reader the guard does
+not know and names
 `cat > <file>` as the way through. That list of six is game_loop's copy of `PROSE_OPTS` in
 `lib/showrunner/cli.py`: a prose flag added here stays scanned there until game_loop lists it.
 
@@ -296,21 +299,21 @@ re-reading everything: the assumptions above cite `guard-writes-impl.sh`, `verif
 cannot have moved. That is the difference between a check being satisfied and a check being
 skipped, and it is worth writing down because the skip is the tempting one.
 
-<!-- game_loop-verified: 15c6b32c — payload digest. THIS is the gated value, and it moves only
+<!-- game_loop-verified: 9dfdc3c6 — payload digest. THIS is the gated value, and it moves only
      when the claims below have been re-read against that payload. It is not a claim about what
      is installed now; `.game_loop/VERSION` answers that and is not prose. -->
 
 
 - The commit gate resolves **per target tree** — the resolution lands in `commit_root`, and the
   no-harness branch then carries it in `_gl_unharnessed` — and denies in two cases: when that
-  tree carries no harness (`guard-writes-impl.sh:1863`, where the `undetermined:` resolution
+  tree carries no harness (`guard-writes-impl.sh:1871`, where the `undetermined:` resolution
   becomes `_gl_unharnessed`), and
   when the target is built from a **shell variable** so the gate cannot resolve it without
-  executing it (line 1844). The second is newer than the first — it used to pass silently,
+  executing it (line 1852). The second is newer than the first — it used to pass silently,
   which is the default shape under fan-out.
 - A **FOURTH** denial, newest of all and the only one keyed on a *mandate* rather than on a
   path: a Bash `rm` carrying BOTH recursive and force, while a mandate is active and not parked
-  (`guard-writes-impl.sh:1175`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
+  (`guard-writes-impl.sh:1183`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
   interactive approval is the one hazard in an unattended run that fails SILENT: no timeout, no
   log line, and the watchdog cannot answer it because a run blocked on a prompt is not idle.
   Both flags are required, in any spelling (`-rf`, `-r -f`, `--recursive --force`), and the
@@ -325,23 +328,28 @@ skipped, and it is worth writing down because the skip is the tempting one.
   day it is written.
 
 - A **third** denial, newer than both and not on the commit path at all: a Write or Edit to
-  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 697).
+  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 705).
   The discriminator is existence, so seeding an absent one is provisioning and passes —
   verified here in a real tree by moving the file aside and re-running the same payload, since
   an orchestrator that provisions worktrees is the party that breaks if that arm is wrong.
   It **now also covers `config.local.json`, and that one is denied whether or not it exists**
-  (line 703) —
+  (line 711) —
   nothing seeds it, so creating one is the same act as editing one. Written down because the
   sentence here said the opposite for exactly one commit: showrunner found that file merged
   into the same policy with UNION semantics on the trust lists, reported it upstream rather
   than shadowing it with a comparison of its own, and game_loop closed it the same day. A
   boundary note is a measurement, and this one aged in hours.
 
+  The same files are refused on the Bash path too — a redirect, `sed -i`, `tee`, `cp`/`mv`, and a
+  write call inside an inline interpreter program (`python3 -c`, a `python3 -` here-doc, `node -e`,
+  `ruby -e`, `perl -e`), all resolved through `policy_name`. Only `authorize` clears these; the
+  repeat-the-command override that clears other interpreter-write refusals is not offered here.
+
   The asymmetry that makes it usable: the guard is a PreToolUse hook on a *session's* tool
   calls, so showrunner writing that file into a worktree from its own process is unaffected.
   Verified here, same path both ways — the orchestrator's write lands, the session's is denied.
 - A **fifth** denial, and the one that reaches into showrunner's own tree: a Write, Edit or shell
-  write to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:802`, and line 2930
+  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:810`, and line 2978
   for the shell path). Here that is `.showrunner/hooks/waiting-probe.sh`. The guard resolves the
   script from the config value rather than by name, and refuses it because a probe that exits 0
   tells the watchdog the run is waiting, so a session that edits it decides when its own idle
@@ -355,17 +363,17 @@ skipped, and it is worth writing down because the skip is the tempting one.
   suite's `waiting` group instead.
 - A **sixth** denial, and the only one a project has to switch on: a write matching a
   `require_read` rule's globs, when the file that rule names has not been read since the
-  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:890`) and
-  shell writes (line 2917), both calling `require_read_gate` — and hands the targets the guard
+  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:898`) and
+  shell writes (line 2965), both calling `require_read_gate` — and hands the targets the guard
   already resolved to `game_loop readcheck`, so there is one parser of where a command writes.
   It costs nothing unconfigured and fails open on any error. This repo configures no
   `require_read` rule, so nothing here is refused by it.
 - The edited-file set is scoped to the **session**, not the tree — one session is one session
-  however many trees it touches. (`EDITED_F` at line 353.)
+  however many trees it touches. (`EDITED_F` at line 361.)
 - The blast-radius check is a **warning, never a denial** — `blast_note` reaches `commit_note`
-  and nothing else (`blast_note` assigned at 1991, consumed at 3395) — and is silent when the
-  session's `edited` set is empty, which is no evidence rather than a clean bill (line 2008,
-  with the set's design stated at 463).
+  and nothing else (`blast_note` assigned at 1999, consumed at 3508) — and is silent when the
+  session's `edited` set is empty, which is no evidence rather than a clean bill (line 2016,
+  with the set's design stated at 471).
 **The two below cite `install.sh` by ANCHOR, not by line, and that is a correction.** It is
 the one file here that is not vendored — it lives in game_loop's own checkout — so the payload
 digest does not move when it changes and the cited-line check cannot read it. They carried line
