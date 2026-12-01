@@ -2071,6 +2071,37 @@ PAYLOAD_TARGETS = [
      ".game_loop/bin/_gl_impl.py",
      r"(\n)(?=WORKTREE_EXIT = \{)",
      "_UNDECLARED = "),
+    # One blank line above `EDITED_F=` slides every guard citation from 361 on by one, which is
+    # the shape of every real slide here — an upstream insertion, with the prose untouched.
+    ("a guard line inserted above every citation", "payload.guard-line-shift",
+     ".game_loop/bin/guard-writes-impl.sh",
+     r"(\n)(?=EDITED_F=)",
+     "\n"),
+]
+
+
+# MUTANTS OF THE CLAIMS THAT CITE THE PAYLOAD: one BOUNDARY.md citation moved by one line, each
+# in a form the cited-line check once did not read — an ungoverned bullet (705, 711), "at N"
+# (1999, 3508, 471) and an unanchored one (1183). All six were eight lines stale at once and the
+# check passed. The match consumes the last digit, so the stub replaces it rather than appends.
+# EACH SCORES 3 AND IS REALLY 2. The third kill is run.py's check that every anchor here still
+# matches its file — which a mutated BOUNDARY.md no longer does — so it measures the sweep, not
+# the claim. The two real ones are the cited-line assertion naming the moved number and the
+# shift-by-one control finding the citation's true line one away. ACCEPTED AS THIN, declared
+# rather than inflated: both are the one rule, and a single slid number has no third behaviour.
+PAYLOAD_TARGETS += [
+    ("BOUNDARY cites 705 as 706", "boundary.cite.705", "docs/BOUNDARY.md",
+     r"(\(line 70)5\)", "6)"),
+    ("BOUNDARY cites 711 as 712", "boundary.cite.711", "docs/BOUNDARY.md",
+     r"(\(line 71)1,", "2,"),
+    ("BOUNDARY cites 1999 as 1998", "boundary.cite.1999", "docs/BOUNDARY.md",
+     r"(assigned at 199)9", "8"),
+    ("BOUNDARY cites 3508 as 3509", "boundary.cite.3508", "docs/BOUNDARY.md",
+     r"(consumed at 350)8", "9"),
+    ("BOUNDARY cites 471 as 472", "boundary.cite.471", "docs/BOUNDARY.md",
+     r"(stated at 47)1", "2"),
+    ("BOUNDARY cites 1183 as 1184", "boundary.cite.1183", "docs/BOUNDARY.md",
+     r"(guard-writes-impl\.sh:118)3", "4"),
 ]
 
 

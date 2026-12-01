@@ -12977,6 +12977,50 @@ def installed_exit_map(root):
             {os.path.relpath(f[1], root) for f in maps})
     return maps[0][0], os.path.relpath(maps[0][1], root), searched, maps[0][2], ""
 
+
+# THE GUARD SECTION of BOUNDARY.md, bounded by its own heading and by the paragraph that starts
+# the install.sh claims. Bounded by prose rather than by bullet shape because the bullet filter
+# this replaced was the hole: a bullet that named neither the file nor one of two identifiers was
+# not "governed", so its citations were never read.
+_CITE_START = "## What showrunner assumes about game_loop today"
+_CITE_END = "**The two below cite `install.sh` by ANCHOR"
+# Every form a citation is written in here: `guard-writes-impl.sh:N`, "line N", "lines N" and
+# "at N". The third and fourth were missed for a whole re-verify — 1999, 3508 and 471 slid by
+# eight lines and nothing said so.
+_CITE_FORMS = re.compile(r"(?:guard-writes-impl\.sh:|\blines? |\bat )(\d+)")
+# The INDEPENDENT count: every free-standing integer in the section, with no idea what a citation
+# looks like. It shares no belief with _CITE_FORMS, which is the point — a new phrasing the forms
+# miss shows up here as a number nobody examined.
+_BARE_NUMBER = re.compile(r"(?<![\w.])\d{2,}(?!\w|\.\w)")
+
+
+def guard_citations(boundary, impl_lines):
+    """Every guard citation in BOUNDARY.md's guard section, checked against the guard's lines.
+
+    Returns (examined, bare, unanchored, wrong, section_found). `examined` is the list of
+    (number, anchors) the forms found; `bare` is the independent list of every integer in the
+    section. A citation must land EXACTLY on a line containing one of its bullet's backticked
+    anchors — a window of a few lines passed a citation shifted by one, and an eight-line slide
+    is only eight shifts by one.
+    """
+    start, end = boundary.find(_CITE_START), boundary.find(_CITE_END)
+    if start < 0 or end <= start:
+        return [], [], [], [], False
+    section = boundary[start:end]
+    examined, unanchored, wrong = [], [], []
+    for bullet in re.split(r"\n- ", section):
+        # Phrases count, not just identifiers: the install.sh claims below already anchor on a
+        # phrase, and "the deny on `recursive+force`" is the only text that line has to offer.
+        anchors = [a for a in re.findall(r"`([^`\n]{3,})`", bullet)
+                   if not re.search(r":\d", a) and not a.endswith(".md")]
+        for num in [int(n) for n in _CITE_FORMS.findall(bullet)]:
+            examined.append((num, anchors))
+            if not anchors:
+                unanchored.append("line %d, in the bullet beginning %r" % (num, bullet[:60]))
+            elif not (0 < num <= len(impl_lines) and any(a in impl_lines[num - 1] for a in anchors)):
+                wrong.append("line %d cites %s, and that line has none of them" % (num, anchors))
+    return examined, [int(n) for n in _BARE_NUMBER.findall(section)], unanchored, wrong, True
+
 def test_claims_about_the_layer_below():
     group("Claims about game_loop, and whether they still describe what is installed")
     if not have("git"):
@@ -13285,10 +13329,10 @@ def test_claims_about_the_layer_below():
     #
     # The anchor is taken from the PROSE rather than from a table kept here, because a table of
     # expected tokens is one more thing to rot beside the thing it is checking. Each bullet
-    # already names its subject in backticks — `blast_note`, `EDITED_F`, `config.local.json` —
-    # so the rule is: that identifier must appear within a few lines of the number the bullet
-    # cites. A bullet naming no identifier is not wrong, it is unanchored, and those are
-    # COUNTED rather than skipped in silence.
+    # names its subject in backticks — `blast_note`, `EDITED_F`, `THE LOCAL OVERRIDE` — and the
+    # rule is that one of them must be ON the line the bullet cites. A citation with no anchor
+    # is a FAILURE naming it, not a count: this check used to tally those and pass, and six of
+    # fourteen citations went unexamined while every one of them was eight lines stale.
     impl = os.path.join(ROOT, ".game_loop", "bin", "guard-writes-impl.sh")
     with open(os.path.join(ROOT, "docs", "BOUNDARY.md")) as fh:
         boundary = fh.read()
@@ -13296,43 +13340,55 @@ def test_claims_about_the_layer_below():
     if os.path.exists(impl):
         with open(impl, errors="ignore") as fh:
             impl_lines = fh.read().splitlines()
-    # Only bullets governed by the vendored guard. install.sh lives in game_loop's own repo and
-    # is not vendored here, so its citations cannot be checked from this side at all — named as
-    # a hole rather than quietly passing with the rest.
-    governed = [b for b in re.split(r"\n- ", boundary)
-                if "guard-writes-impl.sh" in b or "blast_note" in b or "EDITED_F" in b]
-    def lands_near(num, anchors):
-        window = "\n".join(impl_lines[max(0, num - 4):num + 3])
-        return any(a in window for a in anchors)
-
-    checked, unanchored, wrong = 0, 0, []
-    for bullet in governed:
-        anchors = [t for t in re.findall(r"`([A-Za-z_][A-Za-z0-9_.]{2,})`", bullet)
-                   if not t.endswith(".md")]
-        for num in [int(n) for n in re.findall(r"(?:guard-writes-impl\.sh:|lines? )(\d+)", bullet)]:
-            if not anchors:
-                unanchored += 1
-                continue
-            checked += 1
-            if not lands_near(num, anchors):
-                wrong.append("line %d cites %s, window has none of them" % (num, anchors))
+    # install.sh lives in game_loop's own repo and is not vendored here, so its claims cite by
+    # phrase and sit outside the section this reads — named as a hole rather than quietly
+    # passing with the rest.
+    examined, bare, unanchored, wrong, found = guard_citations(boundary, impl_lines)
+    ok("BOUNDARY.md still has the guard section this check reads, between its heading and the "
+       "install.sh paragraph — a renamed heading would otherwise read as zero citations",
+       found, (_CITE_START, _CITE_END))
+    ok("every guard citation in BOUNDARY.md carries an anchor — a number with nothing to land "
+       "on cannot be checked, and counting it instead of failing is how six went unread",
+       not unanchored, unanchored)
+    # THE COVERAGE COMPANION. "Nothing wrong" is also what a citation form the regex does not
+    # match returns, so the examined set is held against an independent count of every number
+    # in the section. A new phrasing fails HERE, naming the number nobody examined.
+    ok("the cited-line check examined every number in the guard section, by an independent "
+       "count — a form the citation regex misses is a citation it silently passes",
+       found and sorted(n for n, _ in examined) == sorted(bare),
+       {"examined": sorted(n for n, _ in examined), "independent": sorted(bare)})
     if not impl_lines:
         skip("the cited-line check", "no vendored guard-writes-impl.sh to read")
     else:
-        ok("every line this repo cites into the guard still lands within reach of the thing "
-           "the sentence is about — a number that slid is a citation nobody can follow back",
+        ok("every line this repo cites into the guard still holds the thing the sentence is "
+           "about — a number that slid is a citation nobody can follow back",
            not wrong, wrong)
-        ok("...and it checked citations rather than finding none, which is what a regex that "
-           "stopped matching also returns", checked >= 4, (checked, unanchored))
         # The positive control, because the assertion above passes identically whether the rule
-        # works or the window is so wide that everything lands in it. Same rule, same anchor,
-        # a number known to be wrong.
+        # works or never matches anything. Every citation, moved one line either way in a copy
+        # of the text, must be reported and NAMED; a rule with any slack lets a shift through.
+        slack = []
+        for num, _anchors in examined:
+            for moved in (num - 1, num + 1):
+                # Rewritten in its own textual form, wherever it occurs, so the copy keeps every
+                # other citation exact and the only wrong number is this one.
+                shifted = re.sub(r"((?:guard-writes-impl\.sh:|\blines? |\bat ))%d\b" % num,
+                                 lambda m: m.group(1) + str(moved), boundary)
+                named = guard_citations(shifted, impl_lines)[3]
+                if not any(w.startswith("line %d " % moved) for w in named):
+                    slack.append("%d -> %d" % (num, moved))
+        ok("...and EVERY citation, shifted one line either way in a copy, is reported by number "
+           "— a check with a window of slack passes a slide one line at a time",
+           examined and not slack, slack)
         real = next((i + 1 for i, l in enumerate(impl_lines) if l.startswith("EDITED_F=")), None)
         ok("the rule finds the anchor at the line that really holds it", real and
-           lands_near(real, ["EDITED_F"]), real)
-        ok("...and REPORTS A MISS when pointed somewhere else — without this, a window that "
-           "matched everything would read exactly like citations that were all correct",
-           real and not lands_near(real + 200, ["EDITED_F"]), real)
+           not guard_citations("%s\n- (`EDITED_F` at line %d)\n%s" % (_CITE_START, real, _CITE_END),
+                               impl_lines)[3], real)
+        # The unanchored arm, fed a citation with nothing in backticks. Without this the
+        # refusal above is a branch nobody has seen take.
+        orphan = guard_citations("%s\n- a denial with no name (line %d)\n%s"
+                                 % (_CITE_START, real or 1, _CITE_END), impl_lines)[2]
+        ok("...and a citation with no anchor is REPORTED by number, not tallied and passed",
+           len(orphan) == 1 and orphan[0].startswith("line %d," % (real or 1)), orphan)
 
 
 def test_observability():

@@ -309,11 +309,11 @@ skipped, and it is worth writing down because the skip is the tempting one.
   tree carries no harness (`guard-writes-impl.sh:1871`, where the `undetermined:` resolution
   becomes `_gl_unharnessed`), and
   when the target is built from a **shell variable** so the gate cannot resolve it without
-  executing it (line 1852). The second is newer than the first — it used to pass silently,
+  executing it (line 1852, the deny saying the target `is built from a variable`). The second is newer than the first — it used to pass silently,
   which is the default shape under fan-out.
 - A **FOURTH** denial, newest of all and the only one keyed on a *mandate* rather than on a
   path: a Bash `rm` carrying BOTH recursive and force, while a mandate is active and not parked
-  (`guard-writes-impl.sh:1183`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
+  (`guard-writes-impl.sh:1183`, the deny on `recursive+force`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
   interactive approval is the one hazard in an unattended run that fails SILENT: no timeout, no
   log line, and the watchdog cannot answer it because a run blocked on a prompt is not idle.
   Both flags are required, in any spelling (`-rf`, `-r -f`, `--recursive --force`), and the
@@ -333,7 +333,7 @@ skipped, and it is worth writing down because the skip is the tempting one.
   verified here in a real tree by moving the file aside and re-running the same payload, since
   an orchestrator that provisions worktrees is the party that breaks if that arm is wrong.
   It **now also covers `config.local.json`, and that one is denied whether or not it exists**
-  (line 711) —
+  (line 711, `THE LOCAL OVERRIDE`) —
   nothing seeds it, so creating one is the same act as editing one. Written down because the
   sentence here said the opposite for exactly one commit: showrunner found that file merged
   into the same policy with UNION semantics on the trust lists, reported it upstream rather
@@ -349,7 +349,7 @@ skipped, and it is worth writing down because the skip is the tempting one.
   calls, so showrunner writing that file into a worktree from its own process is unaffected.
   Verified here, same path both ways — the orchestrator's write lands, the session's is denied.
 - A **fifth** denial, and the one that reaches into showrunner's own tree: a Write, Edit or shell
-  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:810`, and line 2978
+  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:810`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 2978
   for the shell path). Here that is `.showrunner/hooks/waiting-probe.sh`. The guard resolves the
   script from the config value rather than by name, and refuses it because a probe that exits 0
   tells the watchdog the run is waiting, so a session that edits it decides when its own idle
@@ -372,8 +372,8 @@ skipped, and it is worth writing down because the skip is the tempting one.
   however many trees it touches. (`EDITED_F` at line 361.)
 - The blast-radius check is a **warning, never a denial** — `blast_note` reaches `commit_note`
   and nothing else (`blast_note` assigned at 1999, consumed at 3508) — and is silent when the
-  session's `edited` set is empty, which is no evidence rather than a clean bill (line 2016,
-  with the set's design stated at 471).
+  session's edited set is empty, which is no evidence rather than a clean bill (line 2016,
+  `nothing observed at all`, with the set's design stated at 471, `BEFORE the write lands`).
 **The two below cite `install.sh` by ANCHOR, not by line, and that is a correction.** It is
 the one file here that is not vendored — it lives in game_loop's own checkout — so the payload
 digest does not move when it changes and the cited-line check cannot read it. They carried line
