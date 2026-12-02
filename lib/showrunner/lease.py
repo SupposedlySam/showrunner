@@ -422,6 +422,171 @@ def own_command(command):
     return bool(_OWN_VERB.match(command))
 
 
+# THE ESCAPE FOR A HAND-MADE TREE, read from the COMMAND TEXT and nowhere else: a prefix on the
+# `git` argv (`SHOWRUNNER_HAND_WORKTREE=1 git worktree add ..`), through `env`, or an `export`
+# earlier in the same command string. NOT from the hook's own environment. That is the
+# harness's environment, fixed when the session was launched and invisible in the transcript,
+# so honouring it would be a session-wide off switch nobody could see being thrown — and an
+# `export` in an earlier Bash call does not reach it anyway, because the hook is not a child of
+# the Bash tool's shell. Spelled on the call, it is one call's decision and it is on the record.
+HAND_WORKTREE_ESCAPE = "SHOWRUNNER_HAND_WORKTREE"
+
+# git's own options that take a SEPARATE value, before the subcommand and inside `worktree add`.
+_GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+               "--config-env", "--exec-path"}
+_ADD_VALUED = {"-b", "-B", "--reason"}
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_UNFOLLOWABLE = re.compile(r"[$`*?]|^-$|^~[^/]")
+
+
+def _escape_in(assignments):
+    return assignments.get(HAND_WORKTREE_ESCAPE) == "1"
+
+
+def _worktree_add(argv):
+    """(dirs, path, commitish) for a `git [..] worktree add` argv, or None for anything else.
+
+    `dirs` are the `-C` values in order — git applies them cumulatively, and a relative `<path>`
+    resolves against where the last one leaves it, exactly as it would against the cwd.
+    """
+    if not argv or os.path.basename(argv[0]) != "git":
+        return None
+    dirs, i = [], 1
+    while i < len(argv) and argv[i].startswith("-"):
+        opt = argv[i]
+        if opt in _GIT_VALUED:
+            if opt == "-C" and i + 1 < len(argv):
+                dirs.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+    if argv[i:i + 2] != ["worktree", "add"]:
+        return None
+    rest, positional, i = argv[i + 2:], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            positional.extend(rest[i + 1:])
+            break
+        if a in _ADD_VALUED:
+            i += 2
+            continue
+        if not a.startswith("-") or a == "-":
+            positional.append(a)
+        i += 1
+    if not positional:
+        return None
+    return dirs, positional[0], (positional[1] if len(positional) > 1 else None)
+
+
+def hand_worktree(cfg, command, cwd=None):
+    """A `git worktree add` whose target lands inside the worktree root (#122).
+
+    Returns (refused, unresolved). `refused` is [(spelled, resolved, commitish)] for each add
+    that resolves inside `cfg.worktree_root` and does not carry the escape; `unresolved` is
+    [(spelled, why)] for each add whose target cannot be worked out without running something.
+
+    WHY A REFUSAL, when `reach` only ever advises on the same command: a tree in the managed
+    root LOOKS like one `spawn` made and has none of what makes it one — no lease, no claim, no
+    scratch, no harness — and the next thing to notice is the refusal of its first commit, by
+    which time the session is mid-task and `--no-verify` is the nearest exit. That is what was reported. A
+    tree OUTSIDE the root is still legitimate somewhere, and keeps `reach`'s notice.
+
+    RESOLVED THE WAY GIT DOES IT: the cwd, then every `cd` earlier in the command that names a
+    literal path, then each `-C` in turn. A `cd` this cannot follow (a variable, a
+    substitution, `cd -`) makes a later relative target UNRESOLVED, and so does a variable in
+    the target or a `-C` — reported to the caller as a notice, never a silent pass and never a
+    refusal of a path this did not actually work out.
+    """
+    if not command or not cfg.worktree_root:
+        return [], []
+    root = os.path.realpath(cfg.worktree_root)
+    here, lost = os.path.realpath(cwd or os.getcwd()), None
+    exported = {}
+    refused, unresolved = [], []
+    for argv in _argvs(command):
+        argv = list(argv)
+        argv[0] = argv[0].lstrip("({")
+        if not argv[0]:
+            argv = argv[1:]
+        prefix = {}
+        while argv and _ASSIGN.match(argv[0]):
+            k, v = _ASSIGN.match(argv[0]).groups()
+            prefix[k] = v
+            argv = argv[1:]
+        if argv and argv[0] == "export":
+            for a in argv[1:]:
+                m = _ASSIGN.match(a)
+                if m:
+                    exported[m.group(1)] = m.group(2)
+            continue
+        if argv and argv[0] == "env":
+            argv = argv[1:]
+            while argv and (_ASSIGN.match(argv[0]) or argv[0].startswith("-")):
+                m = _ASSIGN.match(argv[0])
+                if m:
+                    prefix[m.group(1)] = m.group(2)
+                argv = argv[1:]
+        if not argv:
+            continue
+        if argv[0] in ("cd", "pushd"):
+            operands = [a for a in argv[1:] if not a.startswith("-") or a == "-"]
+            target = operands[0] if operands else "~"
+            if _UNFOLLOWABLE.search(target):
+                lost = "`%s %s`" % (argv[0], target)
+            elif os.path.isabs(os.path.expanduser(target)):
+                here, lost = os.path.realpath(os.path.expanduser(target)), None
+            elif lost is None:
+                here = os.path.realpath(os.path.join(here, target))
+            continue
+        add = _worktree_add(argv)
+        if not add:
+            continue
+        dirs, path, commitish = add
+        if _escape_in(dict(exported, **prefix)):
+            continue
+        spelled = " ".join(argv)
+        parts = dirs + [path]
+        bad = next((p for p in parts if _UNFOLLOWABLE.search(p)), None)
+        if bad is not None:
+            unresolved.append((spelled, "`%s` is not a literal path" % bad))
+            continue
+        base = here
+        absolute = any(os.path.isabs(os.path.expanduser(p)) for p in parts)
+        if lost and not absolute:
+            unresolved.append((spelled, "it runs after %s, which this cannot follow" % lost))
+            continue
+        for p in parts:
+            base = os.path.join(base, os.path.expanduser(p))
+        resolved = os.path.realpath(base)
+        if resolved == root or resolved.startswith(root + os.sep):
+            refused.append((spelled, resolved, commitish))
+    return refused, unresolved
+
+
+HAND_WORKTREE_DENIED = """\
+showrunner: DENIED — `git worktree add` into the managed worktree root {root}.
+
+  {spelled}
+  -> {resolved}
+
+A tree here looks like one `spawn` made and has none of what makes it one: no lease, so a
+second session can write into it; no claim, so `ready` cannot see the work; no scratch, and no
+harness, so the first commit is refused by a gate you will then be tempted to `--no-verify`.
+
+Make the tree the supported way — the same tree and branch, with all of the above:
+
+    {sr} add "<title>"
+    {sr} spawn <leaf> --actor <your name>{base}
+
+Without `--launch`, `spawn` creates the tree and starts nothing: you work in it yourself.
+
+For the rare tree that really must be made by hand, say so on the command:
+
+    {escape}=1 git worktree add ...
+"""
+
+
 # Absolute-path-looking tokens in a shell command. NOT for denying on — see `guard` — only for
 # saying that a command NAMES somebody else's tree. Quoted or bare, and anything that is not an
 # absolute path is ignored: a relative path resolves against a cwd the guard already inspects.
@@ -473,8 +638,9 @@ def command_paths(command):
 def guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):
     """PreToolUse verdict: (allow, message, detail). The teeth `enter` deliberately lacks.
 
-    Denies on exactly one condition — `held_by_other` — which is the narrowest of the four
-    states and the only one that licenses refusing somebody. FREE, STALE and UNREADABLE all
+    Of the four lease states it denies on exactly one — `held_by_other` — which is the
+    narrowest and the only one that licenses refusing somebody. Separately, these shell commands
+    are refused on USE whatever the lease says: `scratch_destruction` and `hand_worktree`. FREE, STALE and UNREADABLE all
     ALLOW, and that is not an oversight in any of the three: a free tree has no holder to
     protect, a stale one's holder is proved dead, and an UNREADABLE one cannot be adjudicated
     from here at all. Turning "I cannot tell" into a refusal would wedge a tree on a partial
@@ -533,6 +699,20 @@ def guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):
             % "\n".join("  %s -> %s" % (o, p) for o, p in doomed)), {
                 "scratch_destruction": [p for _, p in doomed], "tree": None, "holder": None}
 
+    # A HAND-MADE TREE IN THE MANAGED ROOT (#122). Any session, held or not: the hazard is the
+    # tree that has no lease, so whether this session holds one is not the question.
+    hand, unfollowed = hand_worktree(cfg, command, cwd)
+    if hand:
+        spelled, resolved, commitish = hand[0]
+        if sr is None:
+            from .brief import sr_bin
+            sr = sr_bin(cfg)
+        return False, HAND_WORKTREE_DENIED.format(
+            root=os.path.realpath(cfg.worktree_root), spelled=spelled, resolved=resolved,
+            sr=sr, base=(" --base %s" % commitish) if commitish else " [--base <ref>]",
+            escape=HAND_WORKTREE_ESCAPE), {"hand_worktree": [r for _, r, _ in hand],
+                                           "tree": None, "holder": None}
+
     # A COMMAND THAT NAMES SOMEBODY ELSE'S TREE: reported, never refused (#58). Until now the
     # command string was not read at all, so `cd /tmp && python3 -c "open('/repo/.worktrees/
     # other/f','w')"` was invisible — the guard's precondition was where the shell stood while
@@ -556,6 +736,16 @@ def guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):
                 foreign.append(t)
 
     def _noticed(msg, detail):
+        if unfollowed:
+            # SAID TO THE AGENT, not only printed: a plain stdout line on an allow does not
+            # reach its context, and "could not tell" folded into silence is a pass.
+            note = ("showrunner: a `git worktree add` here was NOT CHECKED against the worktree "
+                    "root %s — %s. Inside that root it would be refused; use `showrunner spawn "
+                    "<leaf> --actor <name>` (no `--launch`), or put %s=1 on the command if the "
+                    "tree really must be made by hand."
+                    % (os.path.realpath(cfg.worktree_root), "; ".join(
+                        "%s: %s" % (s, why) for s, why in unfollowed), HAND_WORKTREE_ESCAPE))
+            msg, detail = msg + "\n  " + note, dict(detail, notice=note)
         if not foreign:
             return True, msg, detail
         d = dict(detail)

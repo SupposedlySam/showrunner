@@ -2598,8 +2598,9 @@ def _gc_idle(cfg, args):
               "know as a worktree; showrunner never removes it" % (YEL, OFF, rel(path, cfg.root)))
     print("%d idle, %d kept, %d unregistered%s"
           % (len(found), len(kept), len(unregistered),
-             ". Restore one: `git worktree add <path> <branch>`, then `git apply` its .patch "
-             "and untar its .untracked.tgz from the archive" if found else ""))
+             ". Restore one: `SHOWRUNNER_HAND_WORKTREE=1 git worktree add <path> <branch>` (the "
+             "worktree guard refuses a hand-made tree in the root without it), then `git apply` "
+             "its .patch and untar its .untracked.tgz from the archive" if found else ""))
     return 2 if failed else 0
 
 
@@ -2685,6 +2686,12 @@ def cmd_worktree_guard(args):
         if detail.get("degraded"):
             return _allow_loudly(message, guard="worktree", cause="degraded",
                                  detail=str(detail.get("degraded")))
+        if detail.get("notice"):
+            # The guard ran and could not settle one part of the call — not a fail-open, so it
+            # is not ledgered, but it is said where the agent reads.
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                     "additionalContext": detail["notice"]}}))
+            return 0
         print(message)
         return 0
 
@@ -2695,7 +2702,8 @@ def cmd_worktree_guard(args):
             "tree": detail.get("tree"), "intruder_session": session, "tool": tool,
             "holder_session": (detail.get("holder") or {}).get("session"),
             "holder_pid": (detail.get("holder") or {}).get("pid"),
-            "holder": (detail.get("holder") or {}).get("who")})
+            "holder": (detail.get("holder") or {}).get("who"),
+            "hand_worktree": detail.get("hand_worktree")})
     except Exception:                                           # noqa: BLE001
         # A journal that will not accept a line must not turn a correct refusal into a crash,
         # and must not turn it into an allow either. The denial stands; the record is what is

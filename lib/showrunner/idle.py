@@ -22,8 +22,9 @@ A TREE IS KEPT when any of these holds — each is a reason printed beside it:
 Anything else is IDLE. Unknown is never idle: a tree whose activity cannot be read is kept.
 
 WHAT THIS CANNOT SEE: an agent that went quiet and means to come back. The archive is the answer
-to that — `git worktree add <path> <branch>`, then `git apply <name>.patch` and untar the
-untracked files — rather than a guess about intent.
+to that — `SHOWRUNNER_HAND_WORKTREE=1 git worktree add <path> <branch>`, then `git apply
+<name>.patch` and untar the untracked files — rather than a guess about intent. The escape is
+part of the remedy: the worktree guard refuses a hand-made tree inside the root without it.
 """
 import json
 import os

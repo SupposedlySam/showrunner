@@ -412,8 +412,11 @@ does not stop working; it reaches for what it knows — `git worktree add`, a pr
 note in a memory file — and each of those produces a plausible result, which is why nothing ever
 objected. A PreToolUse hook reads the payload and, when it has something specific, says which
 verb serves that intent. It is advice and never a refusal, because every reach it names is
-legitimate somewhere and a gate that blocks a legitimate shape trains its own bypass; it is
-silent otherwise, because a notice on every call is an alarm that is always on. Rules naming
+legitimate somewhere and a gate that blocks a legitimate shape trains its own bypass. The one
+place a reach is not legitimate is refused by a different hook: a `git worktree add` into
+`worktree_root` is denied by the worktree guard, which names `showrunner spawn <leaf> --actor
+<name>` without `--launch` instead (`SHOWRUNNER_HAND_WORKTREE=1` on the command lets one through).
+The notice is silent otherwise, because a notice on every call is an alarm that is always on. Rules naming
 game_loop's `harden` stay quiet in repos without game_loop, and every verb a rule names is
 verified against the parser by the suite.
 
