@@ -78,7 +78,8 @@ names filenames is a plausible string, which is the one thing a model produces f
 
 **Escape hatches are single-use, logged, and cost a sentence.** `authorize`, `--stale-proof-reason`,
 `--premise unverifiable`. `authorize` is one use unless the grant itself asks for more
-(`--uses N`, optionally with `--expires`), which is the human's sentence deciding it once. A
+(`--uses N`, optionally with `--expires`), which is the human's sentence deciding it once. When
+several live grants cover the same act, the newest is spent and the older ones stay armed. A
 command that needs several grants spends them all or none. The one standing alternative for an
 outward `gh` write is a rule, not a hatch: `gh_standing_writes`, a per-repo list in the
 protected config, described with the guard below. None of them have an env-var override, because an advertised bypass
@@ -235,10 +236,10 @@ game_loop's to change; a local edit would be overwritten by the next installer r
 
 ## Two corrections showrunner had to make to itself
 
-**Never copy the hook-registration file.** `install.sh` *merges* its hooks into
-`.claude/settings.json`, preserving the project's `statusLine`, permissions and unrelated
-hooks — and it warns about pre-existing **non-game_loop** hooks on the events it manages,
-because a stray `Stop` hook from an older harness runs alongside and the two fight over
+**Never copy the hook-registration file.** `install.sh` *merges* its hooks into the project's
+settings file (`.claude/settings.json`, or `settings.local.json` under `--local`), preserving the
+project's `statusLine`, permissions and unrelated hooks — and it warns about pre-existing
+**non-game_loop** hooks on `Stop`, `PreToolUse`, `PostToolUse` and `UserPromptSubmit`, because a stray `Stop` hook from an older harness runs alongside and the two fight over
 turn-ends. That presents as "the orchestrator is mysteriously flaky." A wholesale copy
 discarded the settings and silently dropped the warning.
 
@@ -302,21 +303,21 @@ re-reading everything: the assumptions above cite `guard-writes-impl.sh`, `verif
 cannot have moved. That is the difference between a check being satisfied and a check being
 skipped, and it is worth writing down because the skip is the tempting one.
 
-<!-- game_loop-verified: 047de412 — payload digest. THIS is the gated value, and it moves only
+<!-- game_loop-verified: 85844511 — payload digest. THIS is the gated value, and it moves only
      when the claims below have been re-read against that payload. It is not a claim about what
      is installed now; `.game_loop/VERSION` answers that and is not prose. -->
 
 
 - The commit gate resolves **per target tree** — the resolution lands in `commit_root`, and the
   no-harness branch then carries it in `_gl_unharnessed` — and denies in two cases: when that
-  tree carries no harness (`guard-writes-impl.sh:1889`, where the `undetermined:` resolution
+  tree carries no harness (`guard-writes-impl.sh:1897`, where the `undetermined:` resolution
   becomes `_gl_unharnessed`), and
   when the target is built from a **shell variable** so the gate cannot resolve it without
-  executing it (line 1870, the deny saying the target `is built from a variable`). The second is newer than the first — it used to pass silently,
+  executing it (line 1878, the deny saying the target `is built from a variable`). The second is newer than the first — it used to pass silently,
   which is the default shape under fan-out.
 - A **FOURTH** denial, newest of all and the only one keyed on a *mandate* rather than on a
   path: a Bash `rm` carrying BOTH recursive and force, while a mandate is active and not parked
-  (`guard-writes-impl.sh:1201`, the deny on `recursive+force`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
+  (`guard-writes-impl.sh:1209`, the deny on `recursive+force`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
   interactive approval is the one hazard in an unattended run that fails SILENT: no timeout, no
   log line, and the watchdog cannot answer it because a run blocked on a prompt is not idle.
   Both flags are required, in any spelling (`-rf`, `-r -f`, `--recursive --force`), and the
@@ -331,12 +332,12 @@ skipped, and it is worth writing down because the skip is the tempting one.
   day it is written.
 
 - A **third** denial, newer than both and not on the commit path at all: a Write or Edit to
-  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 723).
+  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 731).
   The discriminator is existence, so seeding an absent one is provisioning and passes —
   verified here in a real tree by moving the file aside and re-running the same payload, since
   an orchestrator that provisions worktrees is the party that breaks if that arm is wrong.
   It **now also covers `config.local.json`, and that one is denied whether or not it exists**
-  (line 729, `THE LOCAL OVERRIDE`) —
+  (line 737, `THE LOCAL OVERRIDE`) —
   nothing seeds it, so creating one is the same act as editing one. Written down because the
   sentence here said the opposite for exactly one commit: showrunner found that file merged
   into the same policy with UNION semantics on the trust lists, reported it upstream rather
@@ -352,7 +353,7 @@ skipped, and it is worth writing down because the skip is the tempting one.
   calls, so showrunner writing that file into a worktree from its own process is unaffected.
   Verified here, same path both ways — the orchestrator's write lands, the session's is denied.
 - A **fifth** denial, and the one that reaches into showrunner's own tree: a Write, Edit or shell
-  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:828`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3028
+  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:836`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3036
   for the shell path). Here that is `.showrunner/hooks/waiting-probe.sh`. The guard resolves the
   script from the config value rather than by name, and refuses it because a probe that exits 0
   tells the watchdog the run is waiting, so a session that edits it decides when its own idle
@@ -366,15 +367,15 @@ skipped, and it is worth writing down because the skip is the tempting one.
   suite's `waiting` group instead.
 - A **sixth** denial, and the only one a project has to switch on: a write matching a
   `require_read` rule's globs, when the file that rule names has not been read since the
-  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:916`) and
-  shell writes (line 3015), both calling `require_read_gate` — and hands the targets the guard
+  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:924`) and
+  shell writes (line 3023), both calling `require_read_gate` — and hands the targets the guard
   already resolved to `game_loop readcheck`, so there is one parser of where a command writes.
   It costs nothing unconfigured and fails open on any error. This repo configures no
   `require_read` rule, so nothing here is refused by it.
 - An **outward `gh` write** at command position — an issue or PR write, a release, repo or gist
   write, or gh api with a mutating method — is judged piece by piece: `gh_door` returns EVERY
-  outward piece of a chained command with the repo it targets (line 2367), and the command runs
-  only when each one is covered (line 2403, `EVERY write in the command must be covered`). A
+  outward piece of a chained command with the repo it targets (line 2375), and the command runs
+  only when each one is covered (line 2411, `EVERY write in the command must be covered`). A
   piece is covered standing by the config key `gh_standing_writes` (`"owner/name": [verbs]`)
   when its repo is READ — `--repo` (or -R), then `GH_REPO`, then a `repos/<o>/<n>/` endpoint, then
   the cwd's one GitHub remote or gh's set-default; a cd earlier in the command, another host
@@ -382,12 +383,12 @@ skipped, and it is worth writing down because the skip is the tempting one.
   release and gist verb, and `gh api -X DELETE`; a key with any invalid entry is refused whole.
   Every uncovered piece needs its own `authorize` grant, and the command spends them
   all or none. A standing write is logged as `standing_gh_write` with the repo, the grant and
-  how the repo was read (line 2438).
+  how the repo was read (line 2446).
 - The edited-file set is scoped to the **session**, not the tree — one session is one session
   however many trees it touches. (`EDITED_F` at line 361.)
 - The blast-radius check is a **warning, never a denial** — `blast_note` reaches `commit_note`
-  and nothing else (`blast_note` assigned at 2017, consumed at 3558) — and is silent when the
-  session's edited set is empty, which is no evidence rather than a clean bill (line 2034,
+  and nothing else (`blast_note` assigned at 2025, consumed at 3566) — and is silent when the
+  session's edited set is empty, which is no evidence rather than a clean bill (line 2042,
   `nothing observed at all`, with the set's design stated at 471, `BEFORE the write lands`).
 **The two below cite `install.sh` by ANCHOR, not by line, and that is a correction.** It is
 the one file here that is not vendored — it lives in game_loop's own checkout — so the payload

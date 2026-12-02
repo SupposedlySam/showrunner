@@ -13019,7 +13019,10 @@ def guard_citations(boundary, impl_lines):
                 unanchored.append("line %d, in the bullet beginning %r" % (num, bullet[:60]))
             elif not (0 < num <= len(impl_lines) and any(a in impl_lines[num - 1] for a in anchors)):
                 wrong.append("line %d cites %s, and that line has none of them" % (num, anchors))
-    return examined, [int(n) for n in _BARE_NUMBER.findall(section)], unanchored, wrong, True
+    # The payload stamp lives in this section and is hex, so a digest that happens to be all
+    # digits reads as a bare number. It is a hash, not a line, and the stamp check owns it.
+    unstamped = re.sub(r"game_loop-verified:\s*[0-9a-f]{8}", "", section)
+    return examined, [int(n) for n in _BARE_NUMBER.findall(unstamped)], unanchored, wrong, True
 
 def test_claims_about_the_layer_below():
     group("Claims about game_loop, and whether they still describe what is installed")
