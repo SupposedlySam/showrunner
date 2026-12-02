@@ -70,7 +70,9 @@ RULES = [
      "Preferences, and facts about a person or a project, belong here and need no hardening."),
 
     # A WORKTREE BY HAND IS THE 42-DISPATCH FAILURE IN ITS OTHER SPELLING. The tree appears, the
-    # branch appears, and none of the guarantees do.
+    # branch appears, and none of the guarantees do. Inside the managed worktree root it is not
+    # this notice's to handle: the worktree guard REFUSES it there (`lease.hand_worktree`), and
+    # this advice is what a tree anywhere else still gets.
     ("worktree-by-hand",
      ("Bash",),
      r"git\s+(-C\s+\S+\s+)?worktree\s+add",

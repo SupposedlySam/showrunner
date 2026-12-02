@@ -556,10 +556,23 @@ showrunner role roster               # every seat, its state, and its holder's l
 ```
 
 `enter` never blocks — a SessionStart hook cannot — so it is where the *prompt* lives. `guard` is
-where the *enforcement* lives, and it denies on exactly one condition: the lease is HELD by a
-**different live session**. FREE, STALE and UNREADABLE all allow, and none of the three is an
-oversight — a stale holder is proved dead, and an unreadable one cannot be adjudicated at all, so
-refusing on it would wedge a tree on somebody's partial write.
+where the *enforcement* lives. Of the four lease states it denies on exactly one: the lease is
+HELD by a **different live session**. FREE, STALE and UNREADABLE all allow, and none of the three
+is an oversight — a stale holder is proved dead, and an unreadable one cannot be adjudicated at
+all, so refusing on it would wedge a tree on somebody's partial write.
+
+It also refuses on USE, whatever the lease says: a Crawler destroying campaign
+scratch it does not own, and **a `git worktree add` whose target lands inside `worktree_root`**.
+A tree there looks like one `spawn` made and has no lease, claim, scratch or harness, so its first
+commit meets a gate in the middle of a task. The refusal names the supported line —
+`showrunner add`, then `showrunner spawn <leaf> --actor <name> [--base <ref>]` without `--launch`,
+which creates the tree and starts nothing. The target is resolved as git resolves it: the cwd,
+each literal `cd` earlier in the command, then each `-C`. A target that cannot be worked out
+without running something (a variable, `cd -`) is allowed with a notice saying it was not
+checked. `SHOWRUNNER_HAND_WORKTREE=1` on that command — as a prefix, through `env`, or `export`ed
+earlier in the same command string — lets one hand-made tree through; it is read from the command
+text only, never from the hook's environment, so it is one call's decision and on the record. A
+target outside the root is not refused and keeps `reach`'s notice.
 
 **The guard is exactly as present as its registration.** It runs from a tracked shim,
 `.showrunner/hooks/worktree-guard.sh`, registered as a PreToolUse hook. `git worktree add`

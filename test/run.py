@@ -18015,6 +18015,142 @@ def test_a_crawler_cannot_shell_delete_scratch_it_does_not_own():
        "Delete only files you created" in text and "never a directory" in text)
 
 
+def test_a_hand_made_worktree_in_the_root_is_refused():
+    group("a `git worktree add` into the worktree root is REFUSED and names the spawn line; "
+          "the escape, a target outside the root and `spawn` itself still pass (#122)")
+    if not have("git"):
+        skip("the hand-worktree group", "git is not installed")
+        return
+    # REPORTED: an orchestrator ran `git worktree add -b showrunner/<x> .worktrees/<y>
+    # origin/main`, `reach` said "Not a refusal", the tree had no lease, claim or game_loop, and
+    # the commit gate's refusal sent it reaching for `--no-verify`.
+    cfg = make_repo()
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    root = os.path.realpath(cfg.worktree_root)
+    elsewhere = tmpdir("hand-wt-elsewhere")
+
+    def verdict(command, cwd=None, session="S-LEAD-122"):
+        return lease.guard(cfg, session, tool="Bash", tool_input={"command": command},
+                           cwd=cwd or cfg.root, sr="SR")
+
+    a, m, d = verdict("git worktree add .worktrees/foo")
+    ok("the issue's done-when — a bare `git worktree add .worktrees/foo` — is REFUSED",
+       a is False, m[:300])
+    spawn_line = re.search(r"^.*SR spawn .*$", m, re.M)
+    ok("...and the refusal names the spawn line, without --launch",
+       "SR add" in m and spawn_line is not None and "SR spawn <leaf> --actor" in
+       spawn_line.group(0) and "--launch" not in spawn_line.group(0), m)
+    ok("...naming the resolved target", os.path.join(root, "foo") in m, m[:300])
+    ok("...and records which tree it refused", d.get("hand_worktree") == [
+        os.path.join(root, "foo")], d)
+    a, m, _ = verdict("git worktree add -b showrunner/x .worktrees/y origin/main")
+    ok("the reported command is refused, and its commit-ish becomes the spawn's --base",
+       a is False and "--actor <your name> --base origin/main" in m, m)
+    for label, cmd, cwd in (
+            ("from elsewhere through -C", "git -C %s worktree add .worktrees/c" % cfg.root,
+             elsewhere),
+            ("through two cumulative -C", "git -C %s -C .worktrees worktree add c2"
+             % cfg.root, elsewhere),
+            ("after a literal cd", "cd %s && git worktree add .worktrees/d" % cfg.root,
+             elsewhere),
+            ("an absolute target", "git worktree add --detach %s" % os.path.join(root, "e"),
+             elsewhere),
+            ("with git's global options first", "git --no-pager -c x.y=1 worktree add "
+             "-f --lock --reason why .worktrees/f", None),
+            ("with no session id at all", "git worktree add .worktrees/g", None),
+            ("from inside a Crawler's tree", "git worktree add ../h",
+             os.path.join(root, "crawler-x")),
+            ("with the escape set to something other than 1",
+             "SHOWRUNNER_HAND_WORKTREE=0 git worktree add .worktrees/i", None),
+            ("after an unfollowable cd, when the target is absolute",
+             "cd $T && git worktree add %s" % os.path.join(root, "j"), None)):
+        a = lease.guard(cfg, None if "no session" in label else "S-LEAD-122", tool="Bash",
+                        tool_input={"command": cmd}, cwd=cwd or cfg.root, sr="SR")[0]
+        ok("...and so is one %s" % label, a is False, cmd)
+
+    # THE PAIRS. Without them every assertion above passes against a guard refusing all git.
+    for label, cmd in (
+            ("the escape as a prefix", "SHOWRUNNER_HAND_WORKTREE=1 git worktree add .worktrees/k"),
+            ("the escape through env", "env SHOWRUNNER_HAND_WORKTREE=1 git worktree add "
+             ".worktrees/k"),
+            ("the escape exported earlier in the command",
+             "export SHOWRUNNER_HAND_WORKTREE=1 && git worktree add .worktrees/k"),
+            ("a target outside the root", "git worktree add %s" % os.path.join(elsewhere, "k")),
+            ("a relative target outside the root", "git worktree add ../k"),
+            ("a mention inside quotes", 'echo "git worktree add .worktrees/k"'),
+            ("another worktree verb", "git worktree list && git worktree remove .worktrees/k"),
+            ("showrunner's own spawn line", "SR spawn L1 --actor me --base origin/main")):
+        ok("ALLOWED: %s" % label, verdict(cmd)[0] is True, cmd)
+    ok("the escape is NOT read from the hook's own environment",
+       _with_env(HAND=("SHOWRUNNER_HAND_WORKTREE", "1"),
+                 fn=lambda: verdict("git worktree add .worktrees/l")[0]) is False)
+    ok("outside the root `reach`'s notice still fires",
+       [n for n, _ in reach.advise("Bash", {"command": "git worktree add ../k"})]
+       == ["worktree-by-hand"])
+
+    # A TARGET IT CANNOT WORK OUT IS SAID, NOT PASSED IN SILENCE AND NOT REFUSED.
+    for cmd in ("cd $T && git worktree add .worktrees/m", "git worktree add $T/m",
+                "git -C $T worktree add m", "cd - && git worktree add .worktrees/m"):
+        a, m, d = verdict(cmd)
+        ok("unresolvable, allowed WITH a notice: %s" % cmd,
+           a is True and "NOT CHECKED" in (d.get("notice") or ""), (a, d))
+    ok("...and a resolvable call carries no such notice",
+       "notice" not in verdict("git worktree add ../k")[2])
+
+    # THE SAME VERDICT THROUGH THE HOOK'S OWN ENTRYPOINT, exit code and channel included.
+    def hook(command, env=None):
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, "bin", "showrunner"), "worktree", "guard"],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command},
+                              "cwd": cfg.root, "session_id": "S-LEAD-122"}),
+            capture_output=True, text=True, cwd=cfg.root, env=dict(os.environ, **(env or {})))
+    p = hook("git worktree add .worktrees/foo")
+    ok("the CLI guard exits 2 with the spawn line on stderr",
+       p.returncode == 2 and "spawn <leaf> --actor" in p.stderr, (p.returncode, p.stderr[:300]))
+    p = hook("git worktree add .worktrees/foo", env={"SHOWRUNNER_HAND_WORKTREE": "1"})
+    ok("...and the hook's environment does not open it", p.returncode == 2, p.returncode)
+    p = hook("cd $T && git worktree add .worktrees/foo")
+    try:
+        said = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+    except (ValueError, KeyError, TypeError):
+        said = ""
+    ok("an unresolvable target reaches the agent as additionalContext",
+       p.returncode == 0 and "NOT CHECKED" in said, p.stdout[:300])
+
+    # SPAWN STILL MAKES ITS TREE in the root this refuses — through git directly, never a tool
+    # call — so the supported line the refusal names is one that works.
+    g = new_graph(cfg)
+    g.add("a leaf", leaf_id="H1")
+    rec = worktree.spawn(cfg, g.show("H1"), actor="me")
+    ok("`spawn` creates its tree inside the worktree root",
+       os.path.isdir(rec["worktree"])
+       and os.path.realpath(rec["worktree"]).startswith(root + os.sep)
+       and sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], rec["worktree"]).stdout.strip()
+       == rec["branch"], rec)
+    # AN ABSOLUTE worktree_root is honoured as configured, not re-derived from `.worktrees`.
+    cfg.data["worktree_root"] = os.path.join(cfg.root, "trees")
+    ok("a configured ABSOLUTE worktree_root is the one refused",
+       verdict("git worktree add trees/n")[0] is False
+       and verdict("git worktree add .worktrees/n")[0] is True)
+    ok("...and the idle-reclaim restore remedy carries the escape, so it is not refused",
+       "SHOWRUNNER_HAND_WORKTREE=1 git worktree add <path> <branch>"
+       in open(os.path.join(ROOT, "lib", "showrunner", "cli.py")).read())
+
+
+def _with_env(HAND, fn):
+    """fn() with one environment variable set, restored after."""
+    key, value = HAND
+    old = os.environ.get(key)
+    os.environ[key] = value
+    try:
+        return fn()
+    finally:
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
 def test_shared_brief_boilerplate_does_not_make_every_pair_collide():
     group("prose-word overlap from shared brief boilerplate is REPORTED, not a live-collision "
           "refusal; named paths and backticked symbols still block (#96)")
@@ -23689,7 +23825,7 @@ def test_never_integrated_leaves_do_not_collide():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
