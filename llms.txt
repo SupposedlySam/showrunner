@@ -1542,7 +1542,13 @@ your scratch can be written and removed (the guard's same-repository rule alone 
 repo). A sibling's nested repo is still refused. Nothing else from the main checkout's
 `config.local.json` is copied into your tree. The tree check reads that one entry as clean,
 judged from game_loop's own key list (`local_override.keys`) or, on an older game_loop, by
-recomputing the file; any other key, and any drifted harness script, is still reported. Commit messages,
+recomputing the file; any other key, and any drifted harness script, is still reported. If the
+campaign declares `dispatch.crawler_standing_writes` (a human, in the project's
+`.showrunner/config.json`), spawn also puts it in that file as `gh_standing_writes`, so opening your
+PR on the campaign repo needs no authorize; `spawn` output says `standing writes:` when it did.
+Any other repo is still refused. Do not edit that file to widen it: the tree check reports any
+`gh_standing_writes` that is not exactly the declared allowance. Nothing is seeded for posting in
+your room. Commit messages,
 captured output, fixtures, before/after artifacts. Not a shared temp dir: two Crawlers that pick
 the same obvious filename there can commit one's message onto the other's changes — a real
 commit, plausible message, describing work it does not contain, every gate green. You and your siblings are the same model solving similar tasks from similar prompts, so

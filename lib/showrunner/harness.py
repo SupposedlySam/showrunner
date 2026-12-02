@@ -67,6 +67,7 @@ import fnmatch
 import json
 import os
 import shutil
+import subprocess
 
 from .util import run
 
@@ -388,6 +389,109 @@ def provision_scratch_root(worktree_path, scratch, main_root=None):
             % (root, SCRATCH_HARNESS, LOCAL_OVERRIDE, WRITE_ROOTS_KEY, dropped)), None
 
 
+# ------------------------------------------------------------ the Crawler's standing gh writes
+# The other key of the layer below that spawn writes, for the outward write nearly every leaf ends
+# with: opening its PR. Without it the Crawler spends a one-use authorize, or edits its own tree's
+# policy, which is the sidestep the gate exists to stop. So a HUMAN declares the allowance in the
+# project's .showrunner/config.json and spawn copies it into the tree's gitignored layer.
+#
+# WHAT IT CANNOT COVER: posting in the Crawler's own room. game_loop's MCP door grants per tool, so
+# `mcp__llm_chat__say` would cover every room, and its Bash door does not gate `llm_chat say` at
+# all. Neither can be held to one room with what game_loop ships, so nothing is seeded for it.
+STANDING_KEY = "crawler_standing_writes"
+GH_STANDING_KEY = "gh_standing_writes"
+
+
+def _gh_policy_errors(cfg, allowance):
+    """game_loop's own verdict on `allowance` as a gh_standing_writes value: (errors, problem).
+
+    ASKED OF game_loop, NOT RESTATED. Which gh verbs may ever be standing is its table
+    (GH_OUTWARD, GH_STANDING_NEVER_*), and a copy here would drift from the one the guard reads.
+    `problem` is set when game_loop could not be asked, which is never the same as "no errors".
+    """
+    bindir = os.path.join(cfg.root, SCRATCH_HARNESS, "bin")
+    code = ("import json, sys\nsys.path.insert(0, sys.argv[1])\nimport _gl_impl as gl\n"
+            "print(json.dumps(gl.gh_standing_policy({%r: json.load(sys.stdin)})[1]))"
+            % GH_STANDING_KEY)
+    try:
+        r = subprocess.run(["python3", "-B", "-c", code, bindir], input=json.dumps(allowance),
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout), None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, ("game_loop's gh_standing_policy could not be asked (%s): this game_loop "
+                      "cannot say which gh verbs may be standing, so %s cannot be checked"
+                      % (bindir, STANDING_KEY))
+
+
+def crawler_standing_allowance(cfg):
+    """(allowance, problem) for dispatch.crawler_standing_writes. (None, None) when undeclared.
+
+    allowance is {"owner/name": [grants]}, the shape of game_loop's gh_standing_writes, and must
+    name ONLY the campaign's own repo (its GitHub remote, origin or the only one), with grants
+    game_loop accepts. Anything else is a problem, never a silently narrowed grant: a Crawler that
+    was meant to have it would spend its authorize without anybody learning why.
+
+    Read from the project's .showrunner/config.json in the MAIN checkout. A user or local layer
+    that changes it is refused: those are not where a human reviews a grant to an agent.
+    """
+    from . import ownstate
+    from .config import read_config_file
+    value = (cfg.get("dispatch") or {}).get(STANDING_KEY)
+    if value is None:
+        return None, None
+    where = "dispatch.%s" % STANDING_KEY
+    project = ((read_config_file(cfg.path) or {}).get("dispatch") or {}).get(STANDING_KEY)
+    if value != project:
+        return None, ("%s is set or changed outside the project's .showrunner/config.json (a "
+                      "user or config.local.json layer). A standing grant to a Crawler belongs "
+                      "in the file a human reviews, so spawn refuses it" % where)
+    if not isinstance(value, dict) or not value:
+        return None, ('%s must be an object of "owner/name": [gh grants], e.g. '
+                      '{"owner/name": ["pr create"]}' % where)
+    if SCRATCH_HARNESS not in spec(cfg)["dirs"] or not os.path.isdir(
+            os.path.join(cfg.root, SCRATCH_HARNESS)):
+        return None, ("%s is declared but this project has no %s harness to carry it, so the "
+                      "Crawler would not get it" % (where, SCRATCH_HARNESS))
+    own = ownstate.remote_repo(cfg.root)
+    if not own:
+        return None, ("%s is declared but the campaign repo has no GitHub remote (origin, or "
+                      "the only one), so there is no own repo to limit it to" % where)
+    other = [r for r in value if not isinstance(r, str) or r.lower() != own.lower()]
+    if other:
+        return None, ("%s names %s, which is not the campaign's own repo (%s). A Crawler's "
+                      "standing writes are limited to that one repo"
+                      % (where, ", ".join(repr(r) for r in other), own))
+    errors, problem = _gh_policy_errors(cfg, value)
+    if problem:
+        return None, problem
+    if errors:
+        return None, "%s is refused by game_loop's gh_standing_policy: %s" % (
+            where, "; ".join(str(e) for e in errors))
+    return value, None
+
+
+def provision_standing_writes(worktree_path, allowance):
+    """Write `allowance` as the tree's gh_standing_writes. Returns (action, problem).
+
+    Runs AFTER provision_scratch_root, which has already replaced a copy of main's file, so this
+    only sets its one key. The key is set, not merged: the tree's layer holds spawn's grant and
+    nothing a human gave the main checkout.
+    """
+    path = os.path.join(worktree_path, SCRATCH_HARNESS, LOCAL_OVERRIDE)
+    data = _load_local(worktree_path)
+    if data is None and os.path.exists(path):
+        return None, ("%s/%s cannot be read as a JSON object, so the Crawler's standing writes "
+                      "were NOT seeded" % (SCRATCH_HARNESS, LOCAL_OVERRIDE))
+    data = dict(data or {}, **{GH_STANDING_KEY: allowance})
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    return ("standing writes: dispatch.%s seeded into %s/%s -> %s: %s, so this Crawler can do "
+            "exactly that on its own repo with no authorize, and nothing on any other"
+            % (STANDING_KEY, SCRATCH_HARNESS, LOCAL_OVERRIDE, GH_STANDING_KEY,
+               json.dumps(allowance, sort_keys=True))), None
+
+
 def _load_local(tree):
     try:
         with open(os.path.join(tree, SCRATCH_HARNESS, LOCAL_OVERRIDE)) as fh:
@@ -402,7 +506,8 @@ def local_drift_is_scratch_only(cfg, worktree_path):
 
     The entry spawn wrote is recomputed, not read back from the tree: scratch_root/<the
     worktree's name>, which is how spawn names both. The tree's file, with that one entry taken
-    out, must then be empty, because spawn writes it from nothing. That is narrower than "equal to
+    out, must then be empty, because spawn writes it from nothing, or hold only the
+    gh_standing_writes spawn seeds, recomputed from the declared allowance the same way. That is narrower than "equal to
     main's with the key removed": main's own keys reaching a Crawler is the drift that must stay
     visible. Anything else the tree carries is a difference this does not excuse.
     """
@@ -419,7 +524,14 @@ def local_drift_is_scratch_only(cfg, worktree_path):
         rest[WRITE_ROOTS_KEY] = left
     else:
         rest.pop(WRITE_ROOTS_KEY)
+    if GH_STANDING_KEY in rest and rest[GH_STANDING_KEY] == _seeded_standing(cfg):
+        rest.pop(GH_STANDING_KEY)
     return rest == {}
+
+
+def _seeded_standing(cfg):
+    """The gh_standing_writes spawn seeds into a tree: the VALID allowance, or None."""
+    return crawler_standing_allowance(cfg)[0]
 
 
 def _scratch_entry(cfg, worktree_path):
@@ -441,6 +553,9 @@ def keys_say_scratch_only(cfg, worktree_path, keys):
     What the list cannot show: game_loop leaves out keys equal on both sides, so a key this tree
     inherited from main verbatim is not in it. Identical keys are the same policy, so that is not
     drift; provision_scratch_root is what refuses to inherit them.
+
+    gh_standing_writes is excused the same way when this tree's value is exactly the allowance
+    spawn seeds (crawler_standing_allowance), whatever main holds for it.
     """
     if not isinstance(keys, dict) or not keys or "unparsed" in keys:
         return False
@@ -453,6 +568,11 @@ def keys_say_scratch_only(cfg, worktree_path, keys):
                 if v["only_here"] != [ours] or not isinstance(v["only_there"], list):
                     return False
             elif v != {"here": [ours], "there": None, "present": "here"}:
+                return False
+        elif k == GH_STANDING_KEY and v.get("here") is not None:
+            # spawn's grant, recomputed from config: main's own value on the other side is
+            # main's decision and was not copied, as for only_there above.
+            if v["here"] != _seeded_standing(cfg):
                 return False
         elif not (set(v) == {"here", "there", "present"} and v["present"] == "there"
                   and v["here"] is None):
@@ -491,12 +611,15 @@ def _excuse_scratch_root(cfg, worktree_path, rc, payload):
                   "the differing keys")
     return CLEAN, dict(payload, status="clean", detail=(
         "every owned file and harness script matches the main checkout; %s differs only by the "
-        "Crawler's scratch write root that spawn added (game_loop reported it as notes-drifted; "
-        "%s)" % (LOCAL_OVERRIDE, judged)))
+        "Crawler's scratch write root that spawn added%s (game_loop reported it as notes-drifted; "
+        "%s)" % (LOCAL_OVERRIDE, " and the standing writes it seeded"
+                 if GH_STANDING_KEY in (_load_local(worktree_path) or {}) else "", judged)))
 
 
-def provision(cfg, worktree_path, scratch=None):
-    """Make the worktree carry the SAME harness. Returns (actions, problems, warnings)."""
+def provision(cfg, worktree_path, scratch=None, standing=None):
+    """Make the worktree carry the SAME harness. Returns (actions, problems, warnings).
+
+    `standing` is a validated crawler_standing_allowance, seeded only by spawn."""
     sp = spec(cfg)
     actions, problems, warnings = [], [], []
     if sp["provision"] == "off" or not sp["dirs"]:
@@ -543,6 +666,12 @@ def provision(cfg, worktree_path, scratch=None):
 
         if dirname == SCRATCH_HARNESS and scratch:
             act, prob = provision_scratch_root(worktree_path, scratch, cfg.root)
+            if act:
+                actions.append(act)
+            if prob:
+                problems.append(prob)
+        if dirname == SCRATCH_HARNESS and standing:
+            act, prob = provision_standing_writes(worktree_path, standing)
             if act:
                 actions.append(act)
             if prob:

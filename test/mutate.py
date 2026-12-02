@@ -1560,6 +1560,26 @@ TARGETS = [
      "lib/showrunner/harness.py",
      r"(    for k, v in keys.items\(\):\n)",
      "        if k != WRITE_ROOTS_KEY:\n            continue\n"),
+    # #123. The repo check widened: an allowance naming any repo is seeded, so a Crawler gets
+    # standing PR writes on a repository the campaign is not about.
+    ("standing writes: only the campaign's own repo", "harness.crawler_standing_allowance",
+     "lib/showrunner/harness.py",
+     r"(    other = \[r for r in value if not isinstance\(r, str\) or r.lower\(\) != own.lower\(\)\]\n)",
+     "    other = []\n"),
+    # Neutered, spawn seeds nothing and says nothing: the Crawler is back to the authorize hatch.
+    ("standing writes seeding", "harness.provision_standing_writes", "lib/showrunner/harness.py",
+     r"(def provision_standing_writes\(worktree_path, allowance\):\n)",
+     "    return None, None\ndef _neutered_provision_standing_writes(worktree_path, allowance):\n"),
+    # game_loop's verdict replaced by "no errors": a verb it never lets stand is seeded anyway.
+    ("standing writes: game_loop's verb verdict", "harness._gh_policy_errors",
+     "lib/showrunner/harness.py",
+     r"(def _gh_policy_errors\(cfg, allowance\):\n)",
+     "    return [], None\ndef _neutered_gh_policy_errors(cfg, allowance):\n"),
+    # Any gh_standing_writes in a tree excused: a Crawler that widened its own grant reads clean.
+    ("scratch key list: gh grant must be spawn's", "harness.keys_say_scratch_only",
+     "lib/showrunner/harness.py",
+     r"(            if v\[\"here\"\] != _seeded_standing\(cfg\):\n)",
+     "                continue\n"),
     # The script check dropped: on a game_loop older than df5eed5, a drifted harness script next
     # to the scratch entry came back notes-drifted, and the excuse turned it into clean.
     ("scratch key list: a drifted script is never excused", "harness._excuse_scratch_root",
