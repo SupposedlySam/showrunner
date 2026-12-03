@@ -619,6 +619,17 @@ and `spawn` refuses when it has drifted from the stored body.
 `showrunner spawn <leaf> --despite-stale-body` proceeds on the stored copy. `status` lists leaves
 whose body file has drifted.
 
+**`add` and `spawn` name the merged PRs of every issue a leaf body cites.** An issue left open for
+a follow-up still reads as owed from its comments, while the PR that shipped it shows only in its
+timeline. For each `#N` (the base remote's repo: the remote of `spawn.default_base`, else origin)
+and `owner/repo#N`, one GitHub GraphQL call per repo reads the timeline's closing,
+cross-referencing and connected PRs, and stderr gets one line per issue: the merged PRs by number
+and title, `checked — no merged PR`, or `could NOT check` with the reason (gh missing or failing, a
+remote not on GitHub, the time budget spent). When the look fails, the commits on
+`<remote>/<default>` that mention `#N` are printed beside the failure, never in place of it. It
+prints and never refuses. At most 10 issues are looked up and the rest are named as not checked;
+each call has 15 seconds, and none starts after 30.
+
 **A base can also be behind in the other direction: the default branch may have deleted what the
 leaf is about to change.** An older base still has the file, so the Crawler changes it, tests it
 green and closes — for code that no longer exists on the default branch. `spawn` compares each

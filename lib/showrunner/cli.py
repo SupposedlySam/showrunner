@@ -1204,8 +1204,17 @@ def cmd_add(args):
                % (leaf_id, _d.get("lane"),
                   (", which owns resource %r — this leaf will queue for it" % _d.get("resource"))
                   if _d.get("resource") else "", leaf_id))
+    _cited_prs(cfg, body)
     print(leaf_id)
     return 0
+
+
+def _cited_prs(cfg, body):
+    """Name the merged PRs of every issue `body` cites, on stderr: `add` prints the leaf id on
+    stdout for a caller to capture. Prints, never refuses — see citedprs (#124)."""
+    from . import citedprs
+    for line in citedprs.report(cfg, body):
+        eprint("%scited %s%s" % (YEL, line, OFF))
 
 
 def cmd_dep(args):
@@ -3353,6 +3362,9 @@ def cmd_spawn(args):
 
     if not decision["matched"]:
         eprint("%sNOTE: %s%s" % (YEL, decision["why"], OFF))
+    # BEFORE anything is created and in the rehearsal too: the cost this saves is a Crawler
+    # dispatched on work that already landed, and that is decided here (#124).
+    _cited_prs(cfg, leaf.get("body") or "")
 
     # A REHEARSAL THAT BUILDS THE ROOM POISONS THE RUN IT REHEARSED. `--dry-run` documented
     # itself as "see the command and start nothing", and started no SESSION while still

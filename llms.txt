@@ -236,6 +236,8 @@ showrunner spawn <leaf> --actor <name> [--base <ref>] [--finding "<already check
                                      # fetched first. --despite-deleted <path> accepts it, per path.
                                      # A path CHANGED there is printed, not refused. Both go in
                                      # the brief, since the Crawler's tree cannot show either.
+                                     # Prints the merged PRs of issues the body cites, as `add`
+                                     # does (see The work graph); never refuses on them.
                                      # prepares the room: worktree, branch, scratch, brief, lock, claim
 showrunner spawn <leaf> --launch     # ...and STARTS a real Claude Code session in it, with its own
                                      # hooks, on the model its lane declares. --dry-run to see the
@@ -1786,6 +1788,15 @@ showrunner edit <leaf> [--title T] [--body-file F] [--path P ...]
                        [--label L] [--add-label L] [--remove-label L]
 showrunner list|show|ready|claim|release|park|unpark
 ```
+
+**`add` and `spawn` print the merged PRs of every issue the body cites**, on stderr (stdout
+stays the leaf id). A bare `#N` means the repo of the base remote (the remote of
+`spawn.default_base`, else origin); `owner/repo#N` means that repo. One GraphQL call per repo reads
+each issue's timeline for closing, cross-referencing and connected PRs. Every cited issue gets a
+line: the merged PRs by number and title, `checked — no merged PR closes or references it`, or
+`could NOT check — <why>` (gh absent or failing, a remote not on GitHub, the budget spent), with the
+commits on `<remote>/<default>` that mention `#N` beside a failure. It never refuses. Bounds: 10
+issues (the rest are named as not checked), 15 s per call, no call started after 30 s.
 
 **`edit` exists because the body IS the brief.** A leaf's body is interpolated into the document a
 Crawler works from, so a wrong one dispatches a wrong task — and without this verb there is no way

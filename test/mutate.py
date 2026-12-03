@@ -1795,6 +1795,30 @@ TARGETS = [
     ("an index line's purpose", "cli._index_purpose", "lib/showrunner/cli.py",
      r"(def _index_purpose\(purpose\):\n)",
      "    return ''\ndef _neutered_index_purpose(purpose):\n"),
+    # #124. Each restores the reported state or a quieter one: a leaf dispatched on an issue whose
+    # PR already merged, with nothing said. Dropping the print is the incident itself.
+    ("the cited-PR lines add and spawn print", "cli._cited_prs", "lib/showrunner/cli.py",
+     r"(def _cited_prs\(cfg, body\):\n)",
+     "    return None\ndef _neutered_cited_prs(cfg, body):\n"),
+    ("every cited issue's lookup", "citedprs.report", "lib/showrunner/citedprs.py",
+     r"(def report\(cfg, body\):\n)",
+     "    return []\ndef _neutered_report(cfg, body):\n"),
+    # NOT A STUB: a failed look turned into silence, which reads as "no merged PR".
+    ("a failed lookup said, not silent", "citedprs._lines", "lib/showrunner/citedprs.py",
+     r"(    if why:\n)",
+     "        return []\n"),
+    # {} reads every merged PR as none: "checked — no merged PR" for the incident's #308.
+    ("the merged PRs in one timeline", "citedprs._merged", "lib/showrunner/citedprs.py",
+     r"(def _merged\(node\):\n)",
+     "    return {}\ndef _neutered_merged(node):\n"),
+    # No default branch or no log: a failed look loses the commits that mention the issue.
+    ("the default branch the git fallback reads", "citedprs._default_branch",
+     "lib/showrunner/citedprs.py",
+     r"(def _default_branch\(cfg, remote\):\n)",
+     "    return None\ndef _neutered_default_branch(cfg, remote):\n"),
+    ("commits mentioning a cited issue", "citedprs._git_mentions", "lib/showrunner/citedprs.py",
+     r"(def _git_mentions\(cfg, ref, n\):\n)",
+     "    return None\ndef _neutered_git_mentions(cfg, ref, n):\n"),
 ]
 
 
