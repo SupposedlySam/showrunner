@@ -20555,6 +20555,18 @@ def test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance()
     ok("...by both readers of the excuse", not H.local_drift_is_scratch_only(cfg, wa))
     with open(local, "w") as fh:
         json.dump(mine, fh)
+    roots = {"here": [H._scratch_entry(cfg, wa)], "there": None, "present": "here"}
+    def keys(grant, there=None):
+        return {"allow_write_roots": roots,
+                "gh_standing_writes": {"here": grant, "there": there, "present": "here"}}
+    ok("game_loop's key list naming exactly the seeded grant is excused",
+       H.keys_say_scratch_only(cfg, wa, keys(allowance)))
+    wider = {"acme/widgets": ["pr create", "pr merge"]}
+    ok("...and naming a wider one is not", not H.keys_say_scratch_only(cfg, wa, keys(wider)))
+    ok("...not even when main holds that wider grant itself: main's policy was not copied",
+       not H.keys_say_scratch_only(cfg, wa, keys(wider, there=wider)))
+    ok("...nor one for another repo",
+       not H.keys_say_scratch_only(cfg, wa, keys({"acme/other": ["pr create"]})))
 
     env = dict(os.environ, CLAUDE_PROJECT_DIR=wa,
                GAME_LOOP_GLOBAL_CONFIG=os.path.join(cfg.root, "no-global-config.json"))
@@ -20620,6 +20632,14 @@ def test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance()
     res, msg = refusal("ST3")
     ok("a verb game_loop never lets stand makes spawn refuse with game_loop's own reason",
        res is None and "gh_standing_policy" in msg and "never standing" in msg, msg)
+    ok("...and created no tree carrying that grant",
+       not [n for n in os.listdir(cfg.worktree_root) if "st3" in n.lower()],
+       os.listdir(cfg.worktree_root))
+    dr = doctor()
+    ok("...and doctor reports it as an ERROR in game_loop's words, not as a seeded grant",
+       any("ERROR" in l and "gh_standing_policy" in l for l in dr.splitlines())
+       and not any("spawn seeds" in l for l in dr.splitlines()),
+       [l for l in dr.splitlines() if "standing" in l])
     declare({"acme/widgets": ["pr frobnicate"]})
     res, msg = refusal("ST3")
     ok("...and so does a verb game_loop does not know", res is None
