@@ -1102,6 +1102,12 @@ def spawn(cfg, leaf, actor="crawler", base="HEAD", branch=None, sparse=None, dri
     # only copy of a dead Crawler's work.
     rc, base_sha, _ = git(["rev-parse", "%s^{commit}" % base], cwd=cfg.root)
     base_sha = base_sha.strip() if rc == 0 else None
+    # BEFORE anything is created: a declared allowance spawn cannot honour as written is refused
+    # with its reason, never narrowed or dropped on the way into the Crawler's tree.
+    from . import harness
+    standing, standing_problem = harness.crawler_standing_allowance(cfg)
+    if standing_problem:
+        die("spawn refused: %s." % standing_problem, code=2)
     cone, cone_source = resolve_cone(cfg, leaf, sparse, base)
     path = create(cfg, name, branch, base, cone=cone)
     scratch = scratch_for(cfg, name)
@@ -1127,8 +1133,8 @@ def spawn(cfg, leaf, actor="crawler", base="HEAD", branch=None, sparse=None, dri
     if _mirrored:
         provisioned.append(_mirrored)
 
-    from . import harness
-    hp2, harness_problems, harness_warnings = harness.provision(cfg, path, scratch=scratch)
+    hp2, harness_problems, harness_warnings = harness.provision(cfg, path, scratch=scratch,
+                                                                standing=standing)
     provisioned += hp2
     provisioned += ["NOTE: %s" % w for w in harness_warnings]
     if harness_problems and harness.spec(cfg)["require"]:

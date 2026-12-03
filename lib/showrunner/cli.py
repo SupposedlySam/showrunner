@@ -400,6 +400,17 @@ def cmd_doctor(args):
 
     for line in harness.report(cfg):
         print("  %s %s" % (GRN + "ok   " + OFF, line))
+    # A GRANT TO EVERY CRAWLER is stated where the install is inspected, so it is never invisible.
+    _standing, _standing_problem = harness.crawler_standing_allowance(cfg)
+    if _standing_problem:
+        print("  %s %s; every `spawn` refuses until it is fixed or removed"
+              % (RED + "ERROR" + OFF, _standing_problem))
+        bad += 1
+    elif _standing:
+        print("  %s dispatch.%s: spawn seeds every Crawler tree's gh_standing_writes with %s, "
+              "so each one can do that on this repo with no authorize. It does not cover "
+              "posting in a room: game_loop cannot hold that to one room."
+              % (GRN + "ok   " + OFF, harness.STANDING_KEY, json.dumps(_standing, sort_keys=True)))
     gap = worktree.harness_gap(cfg)
     if gap and not harness.spec(cfg)["dirs"]:
         print("  %s %s" % (YEL + "warn " + OFF, gap))

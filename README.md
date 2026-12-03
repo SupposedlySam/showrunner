@@ -997,7 +997,19 @@ behaviour.
   tree may add only that entry to `allow_write_roots`, and may lack main's keys but hold none main
   lacks. An older game_loop names only the file, so the tree's file is recomputed instead, and the
   check's line says which judged it. A key the tree holds with main's exact value is not in that
-  list, because it is the same policy. A drifted harness script beside the entry is never excused. A long close
+  list, because it is the same policy. A drifted harness script beside the entry is never excused.
+- **Its PR, standing, when the campaign declares it.** A human writes
+  `dispatch.crawler_standing_writes` in the project's `.showrunner/config.json`, in the shape of
+  game_loop's `gh_standing_writes`: `{"owner/name": ["pr create"]}`. spawn copies it into the tree's
+  `.game_loop/config.local.json` as `gh_standing_writes` and reports it as `standing writes:`, so
+  the Crawler opens its PR with no authorize and is still refused on any other repo. It is read
+  from the main checkout's project file only. spawn refuses, with the reason and before creating
+  anything, when the value is set or changed in a user or local layer, names any repo but the
+  campaign's own GitHub remote, or holds a grant game_loop's `gh_standing_policy` rejects (that
+  check is game_loop's own, asked of it). `doctor` names the allowance, or the refusal. With none
+  declared the tree's file is unchanged. The tree check excuses `gh_standing_writes` only when it
+  equals the declared allowance. Posting in the Crawler's own room is not covered: game_loop grants
+  `mcp__llm_chat__say` per tool, which would be every room, so nothing is seeded for it. A long close
   reason still goes on
   stdin instead (`--reason-file -`), so no file needs writing at all. Two Crawlers reaching for
   `commitmsg.txt` in one shared temp dir means one can commit the other's commit message onto its
