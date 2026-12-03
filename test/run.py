@@ -16354,6 +16354,22 @@ def test_add_and_spawn_name_the_merged_prs_of_a_cited_issue():
        "acme/widget#308: MERGED PR #312" in out, out)
     ok("...and the unknown one is named as not existing, not as a failed look",
        "acme/widget#99999: GitHub has no issue or PR with that number" in out, out)
+    # ONE NUMBER UNREADABLE for any other reason is a failed look for that number alone, and it
+    # gets the same fallback a whole failed call does — read off a clone with no origin/HEAD,
+    # which is what a plain `git clone` of some hosts leaves.
+    sh(["git", "symbolic-ref", "--delete", "refs/remotes/origin/HEAD"], cfg.root)
+    world(widget, {308: None, 400: issue()},
+          errors=[{"type": "FORBIDDEN", "path": ["repository", "i308"],
+                   "message": "Resource not accessible by integration"}], code=1)
+    p, calls = sr("add", "forbidden", "--id", "C4b", "--body", "#308 and #400")
+    sh(["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], cfg.root)
+    out = "\n".join(cited_lines(p))
+    ok("a number GitHub would not answer is a failed look for it, quoting why",
+       "acme/widget#308: could NOT check" in out and "not accessible" in out, out)
+    ok("...and still gets the commits that mention it, from origin/main found without origin/HEAD",
+       "origin/main mentions #308" in out and "fix the owner call" in out, out)
+    ok("...while the number beside it keeps its own answer",
+       "acme/widget#400: checked — no merged PR" in out, out)
 
     # ---- NOT GITHUB: said, and gh is never asked.
     sh(["git", "config", "remote.origin.url", "https://gitlab.com/acme/widget.git"], cfg.root)
