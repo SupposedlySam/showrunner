@@ -24,7 +24,7 @@ Dependency arrow points one way: **showrunner → game_loop.** game_loop never l
 | Proving a **fix** on the merged trunk | showrunner | `fix --prove` is scoped to the session that proved it — deliberately, so a Crawler's branch-local proof can never satisfy the integrator's handback. Branch-green is not trunk-green, so the integrating session must exercise the fix's own consumer against the merge. `integrate` writes the merged-result checks out as a citable artifact. |
 | Whether **the resulting tree is verified** | game_loop | Amended — after per-tree commit gates this is already answered per tree. showrunner decides *when* to merge; game_loop decides whether what came out is verified. |
 | Where a Crawler may **write**, and what it gets | showrunner | Worktree placement, injection, scratch. |
-| The Crawler's scratch as a **game_loop write root** | showrunner writes, game_loop enforces | The one game_loop key showrunner writes by name: `allow_write_roots` in the tree's `.game_loop/config.local.json`, holding exactly that Crawler's scratch. game_loop deliberately has no verb that writes `allow_write_roots`: any session could call it and widen its own write roots, which is what `authorize` exists to stop. Its `worktree --porcelain` reports that entry as notes-drifted and names each differing key in `local_override.keys` (a list key as `only_here`/`only_there`, an unreadable copy as `unparsed`). showrunner does not read those keys: it recomputes its own entry and excuses only a file that holds nothing else. |
+| The Crawler's scratch as a **game_loop write root** | showrunner writes, game_loop enforces | The one game_loop key showrunner writes by name: `allow_write_roots` in the tree's `.game_loop/config.local.json`, holding exactly that Crawler's scratch. game_loop deliberately has no verb that writes `allow_write_roots`: any session could call it and widen its own write roots, which is what `authorize` exists to stop. Its `worktree --porcelain` reports that entry as notes-drifted whether or not the main checkout has a `config.local.json` (a missing file is compared as the empty policy), and names each differing key in `local_override.keys`: a list both sides hold as `only_here`/`only_there`, a key one side lacks as `{"here", "there", "present"}` with the missing side null, and a copy that is not a readable JSON object as `unparsed`. `local_override.absent` names the side(s) with no file. showrunner reads those keys and excuses only its own entry in `allow_write_roots` plus keys the main checkout has and the tree lacks (`keys_say_scratch_only` in `lib/showrunner/harness.py`). Without a key list it recomputes the tree's file by hand. |
 | What is **runtime state** vs. a **rule** inside the harness | game_loop | It is the thing that knows: `.game_loop/.gitignore` and `game_loop owned`. |
 | What a **new tree** must carry to run the harness as the parent runs it | game_loop, unanswered | `owned` answers for *home*, not *code*. With a pinned checkout the code lives in a gitignored dir wired through a gitignored settings file, so neither crosses a worktree. Raised in `#game_loop_owner`. |
 
@@ -184,8 +184,10 @@ which files are rules, or reimplement the hooks merge.
 Exit codes from `worktree`, consumed exactly as defined: **0** clean · **1** drifted — a
 determined finding that the trees enforce different things, whether the difference is in the
 rule files or in the harness's own scripts (abort the spawn) · **2** undetermined (abort —
-"could not tell" must never read as "clean") · **3** notes drifted (warn), which now also
-covers two trees that **both** carry local wiring and disagree about it. Nothing undetermined
+"could not tell" must never read as "clean") · **3** notes drifted (warn), which also covers
+local wiring: two trees that **both** carry it and disagree, a tree carrying keys its parent
+has no file for, and a copy that exists but cannot be read (the detail then says the effective
+policy is NOT known). Nothing undetermined
 shares a code with anything compared, which is the property that makes asking better than
 guessing.
 
@@ -193,8 +195,11 @@ guessing.
 blocks on 1 and 2 and never on 3, so a per-tree local override warns rather than stopping a
 merge. A worktree with no local wiring while its parent has some stays **clean** — the ordinary
 adopted case, and flagging it would make every worktree notes-drifted on day one, which is a
-check people stop believing. All four states walked here rather than read: neither, parent only,
-both-and-disagreeing, both-and-agreeing. And a drifted harness **script** wins over every notes
+check people stop believing. The opposite direction is not symmetric: a tree-only file is
+compared against `{}`, so every key it adds is named, and one holding no keys matches. These
+states were run against the installed payload, not just read: neither (0), parent only (0),
+both-and-agreeing (0), both-and-disagreeing (3), tree only with keys (3), tree only and empty (0),
+a copy that is not JSON (3, `unparsed`), and a copy that cannot be read (3). And a drifted harness **script** wins over every notes
 difference — a local override, and per-tree notes such as `LEDGER.md` — because the verb decides
 rules first, then every could-not-tell, then code, then notes. A ledger with notes in it beside a
 drifted script is `code-drifted`, exit 1; a ledger-only difference is `notes-drifted`, exit 3. A
@@ -303,7 +308,7 @@ re-reading everything: the assumptions above cite `guard-writes-impl.sh`, `verif
 cannot have moved. That is the difference between a check being satisfied and a check being
 skipped, and it is worth writing down because the skip is the tempting one.
 
-<!-- game_loop-verified: 85844511 — payload digest. THIS is the gated value, and it moves only
+<!-- game_loop-verified: bf37bd08 — payload digest. THIS is the gated value, and it moves only
      when the claims below have been re-read against that payload. It is not a claim about what
      is installed now; `.game_loop/VERSION` answers that and is not prose. -->
 
