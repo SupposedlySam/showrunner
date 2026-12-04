@@ -4276,6 +4276,37 @@ def test_worktree_lease():
         ok("...and a command naming no absolute path is not noticed, so the notice is coming "
            "from the paths rather than from the tool name",
            not (_d_plain.get("names_foreign_trees") or []), _d_plain)
+        # THROUGH THE VERB, because the notice in `_msg` is a plain stdout line, and a
+        # PreToolUse hook's plain stdout on an allow reaches the transcript, never the model.
+        # Only the structured field does, and it must be the ONLY thing on stdout or Claude
+        # Code reads the whole of it as plain text.
+        _gp = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"),
+                              "worktree", "guard", "--session", "session-B", "--command", _cmd],
+                             capture_output=True, text=True, cwd=cfg.root)
+        eq("the verb ALLOWS the call that names a foreign tree", _gp.returncode, 0)
+        ok("...and the guard hands the verb the NOTE as a notice, which is what the verb turns "
+           "into additionalContext; without it the verb falls back to plain stdout",
+           tree in (_detail.get("notice") or "") and "heredoc" in (_detail.get("notice") or ""),
+           _detail)
+        try:
+            _gj = json.loads(_gp.stdout)
+        except ValueError:
+            _gj = None
+        ok("...and the verb's stdout parses as JSON at all, rather than the plain `allow:` line "
+           "and NOTE Claude Code would read as text", _gj is not None, _gp.stdout[:200])
+        _gctx = ((_gj or {}).get("hookSpecificOutput") or {})
+        ok("...and its stdout is ONE JSON object carrying the NOTE as PreToolUse "
+           "additionalContext — the only shape that reaches the agent on an allow",
+           _gctx.get("hookEventName") == "PreToolUse"
+           and tree in (_gctx.get("additionalContext") or "")
+           and "worktree fork" in (_gctx.get("additionalContext") or ""), _gp.stdout[:300])
+        # THE PAIR: the holder naming its own tree is told nothing, so the JSON above is coming
+        # from the foreign tree and not from every allow.
+        _gq = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"),
+                              "worktree", "guard", "--session", "session-A", "--command", _cmd],
+                             capture_output=True, text=True, cwd=cfg.root)
+        ok("...while the holder's own allow carries no additionalContext",
+           _gq.returncode == 0 and "additionalContext" not in _gq.stdout, _gq.stdout[:300])
 
         # Paired with the case where it fires, because "returns False" and "never looked" are
         # the same observation from outside — the asymmetry worktree.unignored was rewritten

@@ -2707,11 +2707,14 @@ def cmd_worktree_guard(args):
             return _allow_loudly(message, guard="worktree", cause="degraded",
                                  detail=str(detail.get("degraded")))
         if detail.get("notice"):
-            # The guard ran and could not settle one part of the call — not a fail-open, so it
-            # is not ledgered, but it is said where the agent reads.
+            # The guard ran and has something to tell the agent — an unchecked `git worktree
+            # add`, a foreign tree the command names. Not a fail-open, so it is not ledgered,
+            # but it is said where the agent reads.
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                      "additionalContext": detail["notice"]}}))
             return 0
+        # LOG-ONLY: "allow: <trees> held by nobody else" tells the agent nothing it can act on,
+        # so it stays plain stdout, which is the transcript and not the model's context.
         print(message)
         return 0
 

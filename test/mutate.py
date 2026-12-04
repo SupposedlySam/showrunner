@@ -744,6 +744,11 @@ TARGETS = [
      r"(def guard\(cfg, session, tool=None, tool_input=None, cwd=None, sr=None\):\n)",
      "    return True, '', {}\n"
      "def _neutered_guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):\n"),
+    # The foreign-tree NOTE back on plain stdout: the guard still allows and still prints it,
+    # and on a PreToolUse allow that line reaches the transcript and never the agent.
+    ("guard NOTE as additionalContext", "lease.guard", "lib/showrunner/lease.py",
+     r'(                 notice="\\n"\.join\(n for n in \(detail\.get\("notice"\), note\) if n\)\)\n)',
+     '        d.pop("notice", None)\n'),
     # The carve-out, in the direction that switches the guard OFF rather than the one that
     # blocks a remedy. Always-True means every Bash command reads as showrunner's own verb.
     ("guard carve-out", "lease.own_command", "lib/showrunner/lease.py",
