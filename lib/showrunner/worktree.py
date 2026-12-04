@@ -454,6 +454,14 @@ def remove(cfg, name, force=False):
         # session left that could be asked.
         from .lease import Lease
         Lease(cfg, name).release(force=True)
+        # AND SO DOES ITS ROOM RESTRICTION (#123), or the next tree made at this path inherits
+        # it. Reported, not fatal: the tree is already gone.
+        from . import dispatch
+        lifted, why = dispatch.lift_restriction(cfg, path)
+        if not lifted:
+            eprint("WARNING: %s was removed but its llm_chat restriction was not lifted (%s).\n"
+                   "  A tree made at that path again would be confined to the old rooms. "
+                   "Lift it by hand: <chat cli> restrict --project %s --lift" % (path, why, path))
     return rc == 0, err.strip()
 
 

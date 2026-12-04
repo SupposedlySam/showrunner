@@ -680,6 +680,23 @@ generated before the room is opened, the join runs from inside the Crawler's wor
 recorded membership is read back rather than inferred from an exit code — a join that returns 0
 and records nothing is a "reported success" that did not happen.
 
+**A launched Crawler may post only in its own room.** Between opening the room and joining the
+Crawler, `spawn --launch` runs `<chat cli> restrict --project <worktree> --rooms <its room>` from
+the orchestrator's checkout (never from the tree: a restricted tree cannot run `restrict`, so a
+re-spawn run from it would be refused). Before the join, because `join` is itself a restricted verb
+and a re-spawn into a different room would otherwise be refused by the old list; running
+`restrict` again replaces the list. From the worktree, or any directory inside it, under any name,
+`say`, `join`, `open`, `topic`, `briefing`, `close`, `reopen`, `mode` and `delete` work only in
+that room; anything else exits 1 naming the room tried and the room allowed. Reads, `pending`,
+`owed`, `channels` and `leave` stay open, and the close notice posts in the Crawler's own room.
+`spawn` without `--launch` restricts nothing. `gc`, `gc --idle` and `integrate`'s reclaim lift the
+restriction after removing the tree (`--lift` on a missing path succeeds), so a tree made at that
+path again is not confined; a tree removed by hand keeps its entry until something lifts it. A failed `restrict` (an llm_chat older than
+aa071ba has none) degrades like a failed chat install: the dispatch report and the campaign entry's
+`restricted` field say it was not applied and why, and the dispatch goes on. Restrictions are
+machine-wide and CLI-only. Not stopped: a raw request to the chat server's local API, and a
+`CLAUDE_PROJECT_DIR=` override run from a directory outside the worktree.
+
 **A STALLED Crawler is the same family and a different detector.** It is not refused by
 anything — it simply stops producing, and a live pid cannot tell you so: `ps` reports `Ss` for a
 session parked at a prompt and one mid-computation alike, and `%CPU` is a lifetime average, so a

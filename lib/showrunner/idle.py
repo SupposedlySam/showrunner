@@ -277,4 +277,9 @@ def reclaim(cfg, row):
     if rc != 0 or os.path.isdir(row["path"]):
         return None, "archived at %s, but `git worktree remove` failed: %s" % (
             record["archive"], err.strip() or "the directory is still there")
+    # The room restriction goes with the tree (#123), as in `worktree.remove`.
+    from . import dispatch
+    lifted, why = dispatch.lift_restriction(cfg, row["path"])
+    if not lifted:
+        record["lift_failed"] = why
     return record, None

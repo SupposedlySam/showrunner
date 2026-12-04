@@ -190,6 +190,25 @@ TARGETS = [
     ("joining a Crawler to its own room", "dispatch.join_crawler", "lib/showrunner/dispatch.py",
      r"(def join_crawler\([^)]*\):\n)",
      "    return True, channel\ndef _neutered_join(cfg, record, channel):\n"),
+    # A launched Crawler's tree confined to its own room (#123). Three ways to lose it, each
+    # silent: claiming the restriction without running it, running it from the tree it
+    # confines (a re-spawn is then refused by the list it came to replace), and removing a
+    # tree without lifting it, so the next tree made at that path inherits the old rooms.
+    ("confining a launched Crawler to its room", "dispatch.restrict_crawler",
+     "lib/showrunner/dispatch.py",
+     r"(def restrict_crawler\(cfg, record, channel\):\n)",
+     "    return {'rooms': [channel], 'applied': True, 'detail': channel}\n"),
+    ("restricting from the orchestrator's checkout, not the tree",
+     "dispatch.restrict_crawler", "lib/showrunner/dispatch.py",
+     r"(def restrict_crawler\(cfg, record, channel\):\n)",
+     "    wt = cfg.abspath(record['worktree'])\n"
+     "    p = subprocess.run([chat_path(cfg, 'cli'), 'restrict', '--project', wt, '--rooms',"
+     " channel], capture_output=True, text=True, cwd=wt)\n"
+     "    return {'rooms': [channel], 'applied': p.returncode == 0, 'detail': channel}\n"),
+    ("lifting a removed tree's room restriction", "dispatch.lift_restriction",
+     "lib/showrunner/dispatch.py",
+     r"(def lift_restriction\(cfg, path\):\n)",
+     "    return True, 'neutered'\n"),
     # Handing a Crawler the inherited environment restores the defect exactly: its Bash keeps
     # the orchestrator's CLAUDE_PROJECT_DIR, so `llm_chat say` resolves the main checkout's
     # identity and refuses, while every hook still looks right because Claude Code overrides
