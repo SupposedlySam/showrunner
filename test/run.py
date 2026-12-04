@@ -38,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 
@@ -15605,6 +15606,200 @@ def test_a_crawler_is_joined_to_its_own_room():
        ch3 and opened3 and joined3 is False, (ch3, opened3, joined3))
 
 
+def _fake_restricting_chat(restrict_rc=None):
+    """A chat CLI whose `restrict` and room writes follow llm_chat's own rule (aa071ba).
+
+    FAITHFUL AT THE SEAM, not a recorder: restrictions are kept in one file keyed by the
+    realpath of the project; a room write (`say`, `join`, `open`, ...) is refused with exit 1
+    when the caller's CLAUDE_PROJECT_DIR OR cwd lies inside a restricted tree and the room is
+    not in its list; `restrict` itself is refused from inside a restricted tree; setting it
+    again REPLACES the list; `--lift` on a missing path exits 0. Every `restrict` call is logged
+    with the cwd it ran from, because which tree asked is half of what is being tested.
+
+    `restrict_rc` set makes `restrict` fail with that code, as an llm_chat that predates it does.
+    """
+    d = tmpdir("restrictchat")
+    installer = os.path.join(d, "install")
+    with open(installer, "w") as fh:
+        fh.write('#!/bin/sh\nmkdir -p "$1/.claude" && printf "{}" > "$1/.claude/settings.local.json"\n')
+    os.chmod(installer, 0o755)
+    store = os.path.join(d, "restrictions.json")
+    log = os.path.join(d, "restrict.log")
+    cli_path = os.path.join(d, "chat")
+    with open(cli_path, "w") as fh:
+        fh.write("#!%s\n" % sys.executable + textwrap.dedent('''
+            import json, os, sys
+            STORE, LOG, FAIL = %r, %r, %r
+            def load():
+                try:
+                    with open(STORE) as f:
+                        return {r: v for r, v in json.load(f).items() if os.path.isdir(r)}
+                except (OSError, ValueError):
+                    return {}
+            def held():
+                paths = [os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(), os.getcwd()]
+                for p in paths:
+                    real = os.path.realpath(p)
+                    for root, rooms in load().items():
+                        if real == root or real.startswith(root + os.sep):
+                            return root, rooms
+                return None
+            argv = sys.argv[1:]
+            verb = argv[0]
+            if verb == "restrict":
+                with open(LOG, "a") as f:
+                    f.write(json.dumps({"argv": argv, "cwd": os.path.realpath(os.getcwd())}) + "\\n")
+                if FAIL is not None:
+                    sys.stderr.write("llm_chat: invalid choice: 'restrict'\\n")
+                    sys.exit(FAIL)
+                if held():
+                    sys.exit("refused: this project is itself restricted")
+                project = argv[argv.index("--project") + 1]
+                root = os.path.realpath(project)
+                cur = load()
+                if "--lift" in argv:
+                    cur.pop(root, None)
+                else:
+                    cur[root] = argv[argv.index("--rooms") + 1].split(",")
+                with open(STORE, "w") as f:
+                    json.dump(cur, f)
+                sys.exit(0)
+            channel = argv[1] if len(argv) > 1 else None
+            h = held()
+            if verb in ("say", "join", "open", "topic", "briefing", "close", "reopen", "mode",
+                        "delete") and h and channel not in h[1]:
+                sys.exit("refused: %%s is restricted to %%s, and `%%s` names %%s"
+                         %% (h[0], ", ".join(h[1]), verb, channel))
+            if verb == "join":
+                ident = argv[argv.index("--as") + 1]
+                d = os.path.join(os.environ["CLAUDE_PROJECT_DIR"], ".llm_chat", "sessions",
+                                 os.environ["CLAUDE_CODE_SESSION_ID"])
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "joined.json"), "w") as f:
+                    json.dump({channel: {"identity": ident}}, f)
+            if verb == "say":
+                sys.stdin.read()
+            sys.exit(0)
+        ''' % (store, log, restrict_rc)))
+    os.chmod(cli_path, 0o755)
+
+    def restrictions():
+        try:
+            with open(store) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def calls():
+        try:
+            with open(log) as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        except OSError:
+            return []
+    return installer, cli_path, restrictions, calls
+
+
+def test_a_launched_crawler_may_post_only_in_its_own_room():
+    group("`spawn --launch` confines the Crawler's tree to its own room with llm_chat restrict, "
+          "and every path that removes the tree lifts it (#123)")
+    if not have("git"):
+        skip("the room-restriction group", "git is not installed")
+        return
+    installer, chat_cli, restrictions, calls = _fake_restricting_chat()
+    cfg = make_repo({"dispatch": {"chat": {"enabled": True, "channel_prefix": "sr",
+                                           "installer": installer, "cli": chat_cli}}})
+    g = new_graph(cfg)
+    rec = worktree.spawn(cfg, g.show(g.add("a confined crawler", leaf_id="RR1")), actor="c")
+    sid = "11111111-2222-3333-4444-555555555555"
+    wt = os.path.realpath(cfg.abspath(rec["worktree"]))
+    ch, opened, detail, joined = dispatch.open_channel(cfg, rec, session=sid)
+    ok("the room opens and the Crawler is joined, WITH the restriction in place before the join",
+       ch and opened and joined, (ch, opened, detail, joined))
+    eq("the launched Crawler's tree is restricted to exactly its own room",
+       restrictions().get(wt), [ch])
+    eq("...and the spawn record says so, which is what the dispatch report prints",
+       rec.get("restricted"), {"rooms": [ch], "applied": True, "detail": ch})
+    first = calls()[0] if calls() else {}
+    eq("restrict ran from the ORCHESTRATOR's checkout, never from the tree it confines",
+       first.get("cwd"), os.path.realpath(cfg.root))
+
+    env = dispatch.crawler_env(wt, sid)
+
+    def say(room, cwd):
+        return subprocess.run([chat_cli, "say", room, "--as", rec["crawler"], "--file", "-"],
+                              input="hi\n", capture_output=True, text=True, cwd=cwd, env=env)
+    own = say(ch, wt)
+    eq("from its tree the Crawler can say in its own room", own.returncode, 0)
+    other = say("sr_someone-else", wt)
+    ok("...and is REFUSED in another room, naming the room it may use",
+       other.returncode == 1 and "restricted to" in other.stderr and ch in other.stderr,
+       (other.returncode, other.stderr))
+    sub = os.path.join(wt, "lib")
+    os.makedirs(sub, exist_ok=True)
+    ok("...from a directory inside its tree too",
+       say("sr_someone-else", sub).returncode == 1)
+    told, told_detail = dispatch.announce_finished(cfg, {"channel": ch, "worktree": rec["worktree"],
+                                                         "session": sid, "crawler": rec["crawler"],
+                                                         "leaf": "RR1"}, "closed")
+    ok("the close notice, posted as the Crawler from its tree, still goes out", told, told_detail)
+
+    # A RE-SPAWN INTO A DIFFERENT ROOM. The join is itself a restricted verb, so a restriction
+    # replaced AFTER the join would refuse the re-spawn's own join against the old list.
+    cfg_b = copy.copy(cfg)
+    cfg_b.data = copy.deepcopy(cfg.data)
+    cfg_b.data["dispatch"]["chat"]["channel_prefix"] = "sr2"
+    ch2, opened2, detail2, joined2 = dispatch.open_channel(cfg_b, rec, session=sid)
+    ok("a re-spawn into a different room joins it — the list was replaced before the join",
+       ch2 != ch and opened2 and joined2, (ch2, opened2, detail2, joined2))
+    eq("...and the tree is now confined to the NEW room only", restrictions().get(wt), [ch2])
+
+    rec_n = worktree.spawn(cfg, g.show(g.add("an unlaunched tree", leaf_id="RR2")), actor="c2")
+    wt_n = os.path.realpath(cfg.abspath(rec_n["worktree"]))
+    ok("a spawn WITHOUT --launch is never restricted (its orchestrator keeps its rooms), in a "
+       "store where the launched tree beside it IS",
+       wt_n not in restrictions() and restrictions().get(wt) == [ch2], restrictions())
+    eq("...and from that tree a write to any room goes through",
+       subprocess.run([chat_cli, "say", "sr_anything", "--as", "x", "--file", "-"], input="hi",
+                      capture_output=True, text=True, cwd=wt_n,
+                      env=dispatch.crawler_env(wt_n, sid)).returncode, 0)
+
+    # gc's removal and idle reclaim both lift, from the orchestrator's checkout.
+    # EACH LIFT IS ASSERTED AS A CHANGE, never as an absence: "not in the list" is also what a
+    # restrict that never ran leaves behind.
+    before = wt in restrictions()
+    removed, why = worktree.remove(cfg, rec["crawler"], force=True)
+    ok("gc's removal takes the tree away", removed and not os.path.isdir(wt), why)
+    ok("...and LIFTS its restriction, so a tree made at that path again is not confined",
+       before and wt not in restrictions(), (before, restrictions()))
+    eq("...and the lift ran from the orchestrator's checkout",
+       [c["cwd"] for c in calls() if "--lift" in c["argv"]][-1:], [os.path.realpath(cfg.root)])
+
+    from showrunner import idle
+    rec_i = worktree.spawn(cfg, g.show(g.add("an idle confined tree", leaf_id="RR3")), actor="c3")
+    wt_i = os.path.realpath(cfg.abspath(rec_i["worktree"]))
+    dispatch.open_channel(cfg, rec_i, session=sid)
+    before_i = wt_i in restrictions()
+    head = sh(["git", "rev-parse", "HEAD"], wt_i).stdout.strip()
+    record, err = idle.reclaim(cfg, {"path": wt_i, "head": head, "branch": rec_i["branch"],
+                                     "why": "idle"})
+    ok("idle reclaim removes the tree", record and not os.path.isdir(wt_i), err)
+    ok("...and lifts the restriction the tree had", before_i and wt_i not in restrictions(),
+       (before_i, restrictions()))
+
+    # A FAILED RESTRICT DEGRADES, and is never invisible: an llm_chat that predates `restrict`.
+    inst_f, cli_f, restrictions_f, _ = _fake_restricting_chat(restrict_rc=2)
+    cfg_f = make_repo({"dispatch": {"chat": {"enabled": True, "channel_prefix": "sr",
+                                             "installer": inst_f, "cli": cli_f}}})
+    g_f = new_graph(cfg_f)
+    rec_f = worktree.spawn(cfg_f, g_f.show(g_f.add("old llm_chat", leaf_id="RR4")), actor="c")
+    chf, openedf, _df, joinedf = dispatch.open_channel(cfg_f, rec_f, session=sid)
+    ok("a restrict that fails does not stop the room opening or the Crawler joining it",
+       openedf and joinedf, (chf, openedf, joinedf))
+    r = rec_f.get("restricted") or {}
+    ok("...and the record says it was NOT applied, with the reason",
+       r.get("applied") is False and "restrict exited 2" in (r.get("detail") or ""), r)
+
+
 def test_the_stall_detector_can_actually_measure_under_a_campaign():
     group("A campaign-scoped state path resolves to itself, so the #69 stalled-Crawler detector "
           "reads a log instead of reporting an absence")
@@ -24264,7 +24459,7 @@ def test_never_integrated_leaves_do_not_collide():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

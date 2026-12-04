@@ -133,23 +133,23 @@ def provision_chat(cfg, record, channel, session=None):
     do not cross into a worktree and each one needs its own install. That is llm_chat being
     right about machine-specific paths, not a gap.
 
-    Returns (ok, detail). A failure here is reported and does NOT abort the dispatch: a Crawler
+    Returns (ok, detail, joined). A failure here is reported and does NOT abort the dispatch: a Crawler
     that cannot be chatted with is degraded, not broken, and refusing to start real work over a
     missing convenience would be the guard doing more damage than the thing it guards.
     """
     installer = chat_path(cfg, "installer")
     if not installer or not os.path.exists(installer):
         return False, ("no chat installer configured — set dispatch.chat.installer to the path "
-                       "of your chat tool's install script, or dispatch.chat.enabled=false")
+                       "of your chat tool's install script, or dispatch.chat.enabled=false"), False
     wt = cfg.abspath(record["worktree"])
     p = subprocess.run([installer, wt], capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
-        return False, (p.stderr or p.stdout).strip()[:200]
+        return False, (p.stderr or p.stdout).strip()[:200], False
     # Verify rather than trust the exit code: the thing that matters is the hook file existing
     # in the tree the Crawler will run in, which is a fact we can read.
     local = os.path.join(wt, ".claude", "settings.local.json")
     if not os.path.exists(local):
-        return False, "installer reported success but wrote no .claude/settings.local.json"
+        return False, "installer reported success but wrote no .claude/settings.local.json", False
 
     # AND OPEN THE ROOM. Installing the tooling and naming a channel is not the same as the
     # channel existing — the first version of this did exactly that, printed the channel name
@@ -158,7 +158,7 @@ def provision_chat(cfg, record, channel, session=None):
     # keeps finding: a claim about a thing that was never made.
     cli = chat_path(cfg, "cli")
     if not cli or not os.path.exists(cli):
-        return False, "no chat CLI configured — set dispatch.chat.cli"
+        return False, "no chat CLI configured — set dispatch.chat.cli", False
     # NAME THE IDENTITY, not the role. "The orchestrator reads here" tells a Crawler nothing it
     # can address, and now that the identity is namespaced it is not guessable either. A room
     # whose topic carries the name is one a Crawler can answer without asking who to answer.
@@ -174,10 +174,77 @@ def provision_chat(cfg, record, channel, session=None):
     # still outside it until somebody joins it, and #78 is the whole cost of leaving that to
     # the Crawler. Reported separately because a room that opened with the Crawler NOT in it is
     # a real, distinct state the brief has to describe honestly.
+    # CONFINE THE TREE BEFORE THE CRAWLER JOINS (#123). After the open, because the room has to
+    # exist to be the one it is confined to; before the join, because `join` is a restricted
+    # verb and a re-spawn into a DIFFERENT room would otherwise be refused at its own join by
+    # the list the previous spawn left behind. Recorded on the spawn record, so the dispatch
+    # report and the campaign entry both carry it whichever way it went.
+    record["restricted"] = restrict_crawler(cfg, record, channel)
     joined, join_detail = join_crawler(cfg, record, channel, session)
     if not joined:
         return True, "joined: no — %s" % join_detail, False
     return True, channel, True
+
+
+def restrict_crawler(cfg, record, channel):
+    """Confine the Crawler's tree to its own room with `<chat cli> restrict` (#123).
+
+    llm_chat owns the rule: a project restricted this way, and any directory inside it, may
+    say, join, open, topic, briefing, close, reopen, mode and delete only in the rooms named,
+    whatever identity it posts as. Reading, `owed`, `channels` and `leave` stay open, and
+    running it again REPLACES the list, so a re-spawn is the same call as a spawn.
+
+    RUN FROM THE ORCHESTRATOR'S CHECKOUT, never the tree. A caller inside a restricted tree
+    cannot run `restrict` at all, so a re-spawn run from the tree would be refused by the
+    restriction it came to replace.
+
+    A FAILURE DEGRADES, like a failed chat install: reported in the dispatch report and kept on
+    the campaign entry, and the dispatch goes on. The restriction keeps a Crawler doing the
+    ordinary thing out of rooms that are not its own; it is not what lets the Crawler do its
+    work, and an llm_chat that predates `restrict` would otherwise refuse every launch.
+
+    Returns {"rooms": [...], "applied": bool, "detail": str}.
+    """
+    rooms = [channel]
+    cli = chat_path(cfg, "cli")
+    if not cli or not os.path.exists(cli):
+        return {"rooms": rooms, "applied": False, "detail": "no chat CLI configured"}
+    wt = cfg.abspath(record["worktree"])
+    try:
+        p = subprocess.run([cli, "restrict", "--project", wt, "--rooms", ",".join(rooms)],
+                           capture_output=True, text=True, timeout=60, cwd=cfg.root)
+    except (OSError, subprocess.SubprocessError) as exc:            # noqa: BLE001
+        return {"rooms": rooms, "applied": False, "detail": "restrict could not be run: %s" % exc}
+    if p.returncode != 0:
+        return {"rooms": rooms, "applied": False,
+                "detail": "restrict exited %d: %s" % (p.returncode,
+                                                      (p.stderr or p.stdout).strip()[:160])}
+    return {"rooms": rooms, "applied": True, "detail": ",".join(rooms)}
+
+
+def lift_restriction(cfg, path):
+    """Lift any `restrict` on `path`. (ok, detail). Never raises.
+
+    EVERY PATH THAT REMOVES A CRAWLER TREE CALLS THIS, after the tree is gone. llm_chat ignores
+    an entry whose directory is missing, so a stale one does no harm while the path is empty —
+    and comes back the moment a tree is made there again, confining a later spawn that was
+    never launched. `--lift` on a missing path is a success, which is why it can run after the
+    removal rather than before it, where a failed removal would leave a live tree unconfined.
+
+    From the orchestrator's checkout, for the reason `restrict_crawler` gives. With no chat CLI
+    configured there is nothing to lift: a tree can only be restricted through that CLI.
+    """
+    cli = chat_path(cfg, "cli")
+    if not cli or not os.path.exists(cli):
+        return True, "no chat CLI configured"
+    try:
+        p = subprocess.run([cli, "restrict", "--project", path, "--lift"],
+                           capture_output=True, text=True, timeout=60, cwd=cfg.root)
+    except (OSError, subprocess.SubprocessError) as exc:            # noqa: BLE001
+        return False, "lift could not be run: %s" % exc
+    if p.returncode != 0:
+        return False, "lift exited %d: %s" % (p.returncode, (p.stderr or p.stdout).strip()[:160])
+    return True, (p.stdout or "").strip()
 
 
 def join_crawler(cfg, record, channel, session=None):
@@ -467,9 +534,10 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     # `pid_started` is what makes this pid checkable days later (#88): a pid alone names a slot
     # the OS will hand to somebody else, and `reap` acts on it.
     campaign.set_state(cfg, record["crawler"], "running", pid=proc.pid, dispatched_at=now(),
-                       pid_started=process_started(proc.pid))
+                       pid_started=process_started(proc.pid), restricted=record.get("restricted"))
     return {"session": session_id, "model": model,
             "channel": channel if (chat_ok and _joined) else None,
+            "restricted": record.get("restricted"),
             "joined": bool(_joined), "chat": chat_detail, "cmd": cmd, "pid": proc.pid, "log": rel(log, cfg.root),
             "stop_gate": gate_detail if gate_ok else None, "launched": True}
 

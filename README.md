@@ -304,6 +304,26 @@ got recorded** rather than trusting the exit code. If the join does not happen t
 and tells the Crawler to join — a Crawler wrongly told it is already reachable will not join, and
 will read the silence as the orchestrator having nothing to say.
 
+**A launched Crawler may post only in its own room.** After opening the room and before joining
+the Crawler to it, `spawn --launch` runs `<chat cli> restrict --project <worktree> --rooms <its
+room>` from your checkout. From then on any session whose project or current directory is that
+worktree, under any name, can `say`, `join`, `open`, `topic`, `briefing`, `close`, `reopen`,
+`mode` and `delete` only in that room, and is refused (exit 1, naming the room it tried and the
+room it may use) anywhere else. Reading, `pending`, `owed`, `channels` and `leave` stay open. The
+Crawler's close notice is posted in its own room, so it still goes out. `spawn` without
+`--launch` restricts nothing: that tree is worked in by an orchestrator who keeps its rooms.
+Every path that removes a Crawler tree (`gc`, `gc --idle`, `integrate`'s reclaim) lifts the
+restriction afterwards, so a tree made at that path again is not confined to the old room.
+
+The dispatch report names the restriction either way. If `restrict` fails, for example with an
+llm_chat that predates it, the report says the tree is NOT restricted and why, and the dispatch
+goes on, as it does when the chat install fails. Restrictions are machine-wide and need llm_chat's
+`restrict` (llm_chat aa071ba or later). What it does not stop: a raw request to the chat server's
+local API, which has no authentication, and a `CLAUDE_PROJECT_DIR=` override run from a directory
+outside the worktree. It keeps a Crawler doing the ordinary thing out of other rooms; it is not a
+lock. A tree removed by hand, outside showrunner, keeps its entry until something lifts it, and a
+tree made at that path again is confined by it.
+
 **Leaving `chat` out does not leave dispatch working the same minus the conversation.** A Crawler
 whose turn-end is refused by the stop gate stays alive and inert until something external prompts
 it, and the room is the only thing that can. So with `chat` disabled, "inert until rung"

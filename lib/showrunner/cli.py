@@ -2611,6 +2611,9 @@ def _gc_idle(cfg, args):
             print("  archived + removed  %s -> %s%s"
                   % (rel(row["path"], cfg.root), rel(record["archive"], cfg.root),
                      " (HEAD pinned at %s)" % record["pinned"] if record["pinned"] else ""))
+            if record.get("lift_failed"):
+                eprint("    %sWARN%s its llm_chat room restriction was not lifted (%s); a tree "
+                       "made at that path again inherits it" % (YEL, OFF, record["lift_failed"]))
     for row in kept:
         print("  %skept%s  %s — %s" % (DIM, OFF, rel(row["path"], cfg.root), row["why"]))
     for path in unregistered:
@@ -3624,6 +3627,15 @@ def cmd_spawn(args):
             print("  chat     %s" % out["channel"])
         elif out.get("chat"):
             eprint("  %schat     not wired: %s%s" % (YEL, out["chat"], OFF))
+        # NAMED EITHER WAY (#123): a restriction that failed degrades the dispatch rather than
+        # refusing it, so this line is the only place the difference is visible.
+        _r = out.get("restricted")
+        if _r and _r.get("applied"):
+            print("  rooms    the tree may write only in %s (llm_chat restrict)"
+                  % ", ".join(_r["rooms"]))
+        elif _r:
+            eprint("  %srooms    NOT restricted to %s: %s%s"
+                   % (YEL, ", ".join(_r["rooms"]), _r.get("detail"), OFF))
         if out["launched"]:
             print("  pid      %s" % out["pid"])
             print("  log      %s" % out["log"])
