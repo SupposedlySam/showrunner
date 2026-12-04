@@ -526,6 +526,10 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
     asked only about trees that nothing else would hold, so a dirty or live tree spends no call.
     """
     take, held = [], []
+    # RESOLVED HERE, ONCE, and that one value is both judged against and printed. `reconcile`
+    # resolves its own copy, so the decisions were right while every row below formatted the
+    # caller's raw argument: `integrate` passes None, and reported "merged into None".
+    base = base_branch(cfg, base)
     findings = reconcile(cfg, graph, base)
     _integrated_via_leaf(cfg, findings)
     if online:
