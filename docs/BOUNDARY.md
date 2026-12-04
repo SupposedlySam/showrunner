@@ -190,7 +190,9 @@ local wiring: two trees that **both** carry it and disagree, a tree carrying key
 has no file for, and a copy that exists but cannot be read (the detail then says the effective
 policy is NOT known). Nothing undetermined
 shares a code with anything compared, which is the property that makes asking better than
-guessing.
+guessing. A file one tree has and the other lacks is compared, not undetermined: a rule file or
+script on one side only is 1, an owned notes file on one side only is 3, and `absent` names the
+side that lacks it.
 
 3 is the weight showrunner asked for on that last case and the weight it depends on: `integrate`
 blocks on 1 and 2 and never on 3, so a per-tree local override warns rather than stopping a
@@ -309,7 +311,7 @@ re-reading everything: the assumptions above cite `guard-writes-impl.sh`, `verif
 cannot have moved. That is the difference between a check being satisfied and a check being
 skipped, and it is worth writing down because the skip is the tempting one.
 
-<!-- game_loop-verified: bf37bd08 — payload digest. THIS is the gated value, and it moves only
+<!-- game_loop-verified: 433459c1 — payload digest. THIS is the gated value, and it moves only
      when the claims below have been re-read against that payload. It is not a claim about what
      is installed now; `.game_loop/VERSION` answers that and is not prose. -->
 
@@ -359,7 +361,7 @@ skipped, and it is worth writing down because the skip is the tempting one.
   calls, so showrunner writing that file into a worktree from its own process is unaffected.
   Verified here, same path both ways — the orchestrator's write lands, the session's is denied.
 - A **fifth** denial, and the one that reaches into showrunner's own tree: a Write, Edit or shell
-  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:836`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3036
+  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:836`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3056
   for the shell path). Here that is `.showrunner/hooks/waiting-probe.sh`. The guard resolves the
   script from the config value rather than by name, and refuses it because a probe that exits 0
   tells the watchdog the run is waiting, so a session that edits it decides when its own idle
@@ -374,26 +376,34 @@ skipped, and it is worth writing down because the skip is the tempting one.
 - A **sixth** denial, and the only one a project has to switch on: a write matching a
   `require_read` rule's globs, when the file that rule names has not been read since the
   human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:924`) and
-  shell writes (line 3023), both calling `require_read_gate` — and hands the targets the guard
+  shell writes (line 3043), both calling `require_read_gate` — and hands the targets the guard
   already resolved to `game_loop readcheck`, so there is one parser of where a command writes.
   It costs nothing unconfigured and fails open on any error. This repo configures no
   `require_read` rule, so nothing here is refused by it.
-- An **outward `gh` write** at command position — an issue or PR write, a release, repo or gist
-  write, or gh api with a mutating method — is judged piece by piece: `gh_door` returns EVERY
-  outward piece of a chained command with the repo it targets (line 2375), and the command runs
-  only when each one is covered (line 2411, `EVERY write in the command must be covered`). A
-  piece is covered standing by the config key `gh_standing_writes` (`"owner/name": [verbs]`)
-  when its repo is READ — `--repo` (or -R), then `GH_REPO`, then a `repos/<o>/<n>/` endpoint, then
-  the cwd's one GitHub remote or gh's set-default; a cd earlier in the command, another host
-  or an ambiguous remote leaves it unknown. Never standing: delete, transfer, every repo,
-  release and gist verb, and `gh api -X DELETE`; a key with any invalid entry is refused whole.
-  Every uncovered piece needs its own `authorize` grant, and the command spends them
-  all or none. A standing write is logged as `standing_gh_write` with the repo, the grant and
-  how the repo was read (line 2446).
+- An **outward `gh` write** — an issue or PR write, a release, repo or gist write, or a gh api
+  call whose sent method is a write — is judged piece by piece: `gh_door` returns EVERY outward
+  piece of a chained command with the repo it targets (line 2383), and the command runs only when
+  each one is covered (line 2422, `EVERY write in the command must be covered`). A piece is one at
+  command position, or one a python, node, ruby or perl program in the command starts (a here-doc,
+  -c or -e program, read by `interpreter_spawns`), judged the same way and named by the call
+  that starts it: one act per call site, so a call inside a loop spends one grant for every pass.
+  A gh command such a program builds at runtime is not judged; it is warned about. gh api's method
+  is the one gh SENDS: -X or --method when given, else POST when it carries -f/-F fields or an
+  --input body; -X GET with fields stays a read, and a graphql call is a write when its query
+  names a mutation or cannot be read here (a file, an --input body, a variable). A piece is
+  covered standing by the config key `gh_standing_writes` (`"owner/name": [verbs]`) when its repo
+  is READ — `--repo` (or -R), then `GH_REPO`, then a `repos/<o>/<n>/` endpoint, then the cwd's one
+  GitHub remote or gh's set-default; a cd earlier in the command, another host, an ambiguous
+  remote, or a program-started call given its own environment or a runtime directory leaves it
+  unknown. Never standing: delete, transfer, every repo, release and gist verb, and any gh api
+  method but POST, PUT or PATCH; a key with any invalid entry is refused whole. Every uncovered
+  piece needs its own `authorize` grant, and the command spends them all or none. A standing
+  write is logged as `standing_gh_write` with the repo, the grant and how the repo was read
+  (line 2459).
 - The edited-file set is scoped to the **session**, not the tree — one session is one session
   however many trees it touches. (`EDITED_F` at line 361.)
 - The blast-radius check is a **warning, never a denial** — `blast_note` reaches `commit_note`
-  and nothing else (`blast_note` assigned at 2025, consumed at 3566) — and is silent when the
+  and nothing else (`blast_note` assigned at 2025, consumed at 3586) — and is silent when the
   session's edited set is empty, which is no evidence rather than a clean bill (line 2042,
   `nothing observed at all`, with the set's design stated at 471, `BEFORE the write lands`).
 **The two below cite `install.sh` by ANCHOR, not by line, and that is a correction.** It is
