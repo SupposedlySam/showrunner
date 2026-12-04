@@ -748,13 +748,15 @@ def guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):
             msg, detail = msg + "\n  " + note, dict(detail, notice=note)
         if not foreign:
             return True, msg, detail
-        d = dict(detail)
-        d["names_foreign_trees"] = foreign
-        return True, (msg + "\n  NOTE: this command NAMES %s, which another live session "
-                      "holds. Not refused — a path can be named without being written, and "
-                      "this cannot see one built from a variable, a wrapper or a heredoc. If "
-                      "you are writing there, stop: use `worktree fork` or ask its holder."
-                      % ", ".join(foreign)), d
+        # A NOTICE TOO, for the same reason: `msg` is a plain stdout line on an allow, which
+        # Claude Code shows in the transcript and never to the model.
+        note = ("showrunner NOTE: this command NAMES %s, which another live session holds. "
+                "Not refused — a path can be named without being written, and this cannot see "
+                "one built from a variable, a wrapper or a heredoc. If you are writing there, "
+                "stop: use `worktree fork` or ask its holder." % ", ".join(foreign))
+        d = dict(detail, names_foreign_trees=foreign,
+                 notice="\n".join(n for n in (detail.get("notice"), note) if n))
+        return True, msg + "\n  " + note, d
 
     trees = []
     for target in targets:

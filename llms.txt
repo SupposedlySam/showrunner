@@ -768,7 +768,8 @@ The worktree guard reads the paths in a tool payload and the directory the sessi
 It also reads the absolute paths a Bash command CONTAINS, and **reports** them when they
 fall inside a tree another live session holds — `cd /tmp && python3 -c "open('/repo/.worktrees/
 other/f','w')"` would otherwise be invisible, because where the shell stands is not what the
-command writes.
+command writes. The report is PreToolUse `additionalContext`, because on an allow Claude Code
+shows a hook's plain stdout in the transcript and never to the model.
 
 **It never refuses on this, and that is settled rather than interim.** A path can be named
 without being written — an echo, a grep pattern, a message — and a guard that denies
