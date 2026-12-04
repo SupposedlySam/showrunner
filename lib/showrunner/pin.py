@@ -364,11 +364,26 @@ def staleness(source_repo=None):
         rc, _, _ = git(["symbolic-ref", "-q", "HEAD"], cwd=repo)
         if rc == 1:
             return _detached_staleness(repo)
-        rc, out, _ = git(["rev-list", "--count", "HEAD..@{upstream}"], cwd=repo)
+        rc, out, _ = git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=repo)
+        branch = (out or "").strip() if rc == 0 else ""
+        # A BRANCH THAT TRACKS NOTHING has no upstream either, and read "ok" the same way: a
+        # local-only branch, or a clone whose branch lost its tracking, can sit behind a
+        # release with nothing said. Asked of the config rather than of git's error text, which
+        # is translated; exit 1 is "unset", anything else is a failed read.
+        rc, _, err = git(["config", "--get", "branch.%s.merge" % branch], cwd=repo) \
+            if branch else (2, "", "could not read the branch name")
+        if rc == 1:
+            return _untracked_staleness(repo, branch)
+        if rc != 0:
+            return ("warn", "this IS a showrunner checkout, but its upstream could not be read "
+                            "(%s) — CANNOT TELL whether it is behind, which is different from "
+                            "being current." % ((err or "").strip() or "git exited %d" % rc))
+        rc, out, err = git(["rev-list", "--count", "HEAD..@{upstream}"], cwd=repo)
         if rc != 0 or not (out or "").strip().isdigit():
-            return ("ok", "this IS a showrunner checkout, so it is its own source — nothing to "
-                          "re-vendor. No upstream branch is tracked, so 'behind' has no meaning "
-                          "here.")
+            return ("warn", "this IS a showrunner checkout on `%s`, which tracks an upstream "
+                            "that could not be read (%s) — CANNOT TELL whether it is behind, "
+                            "which is different from being current. `git -C %s fetch` may "
+                            "answer it." % (branch, (err or "").strip() or "no count", repo))
         behind = int(out.strip())
         if behind:
             return ("warn", "this checkout is %d commit(s) behind its upstream branch — a fix "
@@ -419,28 +434,64 @@ def staleness(source_repo=None):
                     % (ref, behind, ref))
 
 
-def _detached_staleness(repo):
-    """A detached checkout, compared against the local release tag. (level, message).
-
-    The local tag is all doctor reads: doctor is read-only and must work offline, so it never
-    fetches, and every answer says the tag itself may be behind the release.
-    """
-    update = ("`git -C %s fetch --tags --force && git -C %s checkout %s`, or re-pin with "
-              "`self --pin %s --dest <path>`" % (repo, repo, RELEASE_TAG, RELEASE_TAG))
+def _behind_release(repo):
+    """Commits the local release tag has that HEAD does not: an int, "absent" when there is no
+    local tag, or "unreadable" when git could not answer."""
+    rc, _, _ = git(["rev-parse", "-q", "--verify", "refs/tags/%s^{commit}" % RELEASE_TAG],
+                   cwd=repo)
+    if rc == 1:
+        return "absent"
     rc, out, _ = git(["rev-list", "--count", "HEAD..refs/tags/%s" % RELEASE_TAG], cwd=repo)
     if rc != 0 or not (out or "").strip().isdigit():
+        return "unreadable"
+    return int(out.strip())
+
+
+# The local tag is all doctor reads: doctor is read-only and must work offline, so it never
+# fetches, and every answer says the tag itself may be behind the release.
+_TAG_CAVEAT = ("as of the local `%s` tag, which doctor does not fetch, so it can itself be "
+               "behind the release" % RELEASE_TAG)
+
+
+def _detached_staleness(repo):
+    """A detached checkout, compared against the local release tag. (level, message)."""
+    update = ("`git -C %s fetch --tags --force && git -C %s checkout %s`, or re-pin with "
+              "`self --pin %s --dest <path>`" % (repo, repo, RELEASE_TAG, RELEASE_TAG))
+    behind = _behind_release(repo)
+    if not isinstance(behind, int):
         return ("warn", "this checkout is DETACHED, so it tracks no branch, and it has no local "
                         "`%s` tag to compare against — CANNOT TELL whether it is behind the "
                         "latest release, which is different from being current. `git -C %s "
                         "fetch --tags --force` would answer it." % (RELEASE_TAG, repo))
-    behind = int(out.strip())
-    caveat = ("as of the local `%s` tag, which doctor does not fetch, so it can itself be "
-              "behind the release" % RELEASE_TAG)
     if behind:
         return ("warn", "this checkout is DETACHED and %d commit(s) behind `%s` (%s). A fix "
                         "already released may be missing here. Update: %s."
-                        % (behind, RELEASE_TAG, caveat, update))
-    return ("ok", "this checkout is DETACHED and contains `%s` (%s)." % (RELEASE_TAG, caveat))
+                        % (behind, RELEASE_TAG, _TAG_CAVEAT, update))
+    return ("ok", "this checkout is DETACHED and contains `%s` (%s)." % (RELEASE_TAG, _TAG_CAVEAT))
+
+
+def _untracked_staleness(repo, branch):
+    """A branch with no upstream, compared against the local release tag. (level, message).
+
+    No tag is "ok", unlike detached: a developer's own clone may carry no tags, and its branch
+    is their work, not an install cut from a release. The message says nothing was compared.
+    """
+    behind = _behind_release(repo)
+    if behind == "absent":
+        return ("ok", "this IS a showrunner checkout on `%s`, which tracks no upstream, and it "
+                      "has no local `%s` tag — nothing was compared, so this says nothing about "
+                      "whether it is behind the release." % (branch, RELEASE_TAG))
+    if behind == "unreadable":
+        return ("warn", "this checkout is on `%s`, which tracks no upstream, and its local `%s` "
+                        "tag could not be compared with HEAD — CANNOT TELL whether it is behind, "
+                        "which is different from being current." % (branch, RELEASE_TAG))
+    if behind:
+        return ("warn", "this checkout is on `%s`, which tracks no upstream, and is %d commit(s) "
+                        "behind `%s` (%s). A fix already released may be missing here. `git -C "
+                        "%s fetch --tags --force && git -C %s merge %s` brings it in."
+                        % (branch, behind, RELEASE_TAG, _TAG_CAVEAT, repo, repo, RELEASE_TAG))
+    return ("ok", "this checkout is on `%s`, which tracks no upstream, and contains `%s` (%s)."
+                  % (branch, RELEASE_TAG, _TAG_CAVEAT))
 
 
 def self_pin_state(cfg, sr):

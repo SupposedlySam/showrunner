@@ -3006,10 +3006,44 @@ def test_vendor_staleness():
         lvl9, msg9 = P.staleness() or ("", "")
         ok("a detached checkout AT `stable` is ok, still naming the local tag as its basis",
            lvl9 == "ok" and "does not fetch" in msg9, (lvl9, msg9))
-        sh(["git", "checkout", "-q", "main"], det.root)
+
+        # A BRANCH WITH NO UPSTREAM fell through to the same "ok": a local-only branch can sit
+        # behind a release with nothing said. It is compared against `stable` too.
+        sh(["git", "checkout", "-q", "-b", "local", old], det.root)
         lvl10, msg10 = P.staleness() or ("", "")
-        ok("...while a checkout ON a branch keeps the upstream comparison, not `stable`",
-           lvl10 == "ok" and "upstream" in msg10 and "DETACHED" not in msg10, (lvl10, msg10))
+        ok("a branch with NO upstream BEHIND `stable` warns with the count, names the missing "
+           "upstream, and says the tag can itself be stale",
+           lvl10 == "warn" and "2 commit(s) behind `stable`" in msg10
+           and "tracks no upstream" in msg10 and "does not fetch" in msg10, (lvl10, msg10))
+        sh(["git", "checkout", "-q", "main"], det.root)
+        lvl11, msg11 = P.staleness() or ("", "")
+        ok("...and one that contains `stable` is ok, with the same caveat",
+           lvl11 == "ok" and "contains `stable`" in msg11 and "tracks no upstream" in msg11
+           and "does not fetch" in msg11, (lvl11, msg11))
+        sh(["git", "tag", "-d", "stable"], det.root)
+        sh(["git", "checkout", "-q", "local"], det.root)
+        lvl12, msg12 = P.staleness() or ("", "")
+        ok("...and with no local `stable` tag it is ok, saying nothing was compared rather "
+           "than implying it is current",
+           lvl12 == "ok" and "nothing was compared" in msg12 and "level" not in msg12,
+           (lvl12, msg12))
+        # An upstream that is CONFIGURED but cannot be read is not "no upstream": it says so.
+        sh(["git", "config", "branch.local.remote", "origin"], det.root)
+        sh(["git", "config", "branch.local.merge", "refs/heads/gone"], det.root)
+        lvl13, msg13 = P.staleness() or ("", "")
+        ok("a branch whose configured upstream cannot be read says CANNOT TELL, never ok",
+           lvl13 == "warn" and "CANNOT TELL" in msg13 and "could not be read" in msg13,
+           (lvl13, msg13))
+        # A BRANCH WITH AN UPSTREAM keeps the upstream comparison, not `stable`.
+        cl = os.path.join(tmpdir("pin-clone"), "c")
+        sh(["git", "clone", "-q", "--branch", "main", det.root, cl], det.root)
+        sh(["git", "tag", "-f", "stable", "main"], cl)
+        sh(["git", "reset", "-q", "--hard", old], cl)
+        P.running = lambda: {"source": "checkout", "root": cl}
+        lvl14, msg14 = P.staleness() or ("", "")
+        ok("...while a branch WITH an upstream keeps the upstream comparison, not `stable`",
+           lvl14 == "warn" and "behind its upstream branch" in msg14 and "stable" not in msg14,
+           (lvl14, msg14))
     finally:
         P.running = real_running
 

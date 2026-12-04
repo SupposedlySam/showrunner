@@ -92,8 +92,11 @@ clobber existing tag", exit 1), and the clone stays on the old release. Done mea
 `stable`, and `doctor` shows no ERROR.
 
 When the install IS a git checkout, `doctor` compares it without the network: on a branch, against
-its upstream; DETACHED (what `clone --branch stable` leaves), against the local `stable` tag — it
-warns with the count behind and the update commands, and says CANNOT TELL when no such tag exists.
+its upstream (CANNOT TELL when a configured upstream cannot be read); on a branch with NO upstream,
+against the local `stable` tag — warn with the count behind, ok when it contains the tag, and ok
+saying "nothing was compared" when there is no tag; DETACHED (what `clone --branch stable` leaves),
+against the local `stable` tag — it warns with the count behind and the update commands, and says
+CANNOT TELL when no such tag exists.
 `doctor` never fetches, so that tag is only as new as the clone's last `fetch --tags --force`.
 
 ## First thing, every session

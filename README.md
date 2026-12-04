@@ -107,7 +107,9 @@ git -C <clone> fetch --tags --force && <clone>/bin/showrunner self --pin stable 
 Then check that `./.showrunner/bin/showrunner --version --json` reports the `sha` that
 `git ls-remote` gives for `stable`, and that `doctor` shows no `ERROR`.
 
-An install that is itself a git checkout is compared offline: on a branch, against its upstream;
+An install that is itself a git checkout is compared offline: on a branch, against its upstream,
+saying CANNOT TELL when the upstream it tracks cannot be read; on a branch that tracks nothing,
+against the local `stable` tag, and ok with "nothing was compared" when there is no such tag;
 detached (as `clone --branch stable` leaves it), against the local `stable` tag, saying CANNOT TELL
 when there is none. `doctor` never fetches, so that tag is as new as the last `fetch --tags --force`.
 
