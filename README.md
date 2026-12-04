@@ -107,6 +107,10 @@ git -C <clone> fetch --tags --force && <clone>/bin/showrunner self --pin stable 
 Then check that `./.showrunner/bin/showrunner --version --json` reports the `sha` that
 `git ls-remote` gives for `stable`, and that `doctor` shows no `ERROR`.
 
+An install that is itself a git checkout is compared offline: on a branch, against its upstream;
+detached (as `clone --branch stable` leaves it), against the local `stable` tag, saying CANNOT TELL
+when there is none. `doctor` never fetches, so that tag is as new as the last `fetch --tags --force`.
+
 The installer touches **only the target repo**, with one exception it asks about: `--skills` links
 the Claude Code skills (`showrunner`, `sr-status`, `sr-doctor`, `sr-install`) into
 `~/.claude/skills`, which is the one thing written outside your project. Given neither flag it

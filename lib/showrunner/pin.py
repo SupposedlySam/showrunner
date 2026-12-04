@@ -357,6 +357,13 @@ def staleness(source_repo=None):
         # "cannot tell" here would be the check inventing an unknown it does not have. Compared
         # against the tracking ref, which is the only thing that can be ahead of them.
         repo = d.get("root")
+        # A DETACHED HEAD has no upstream, so the comparison below fails and used to read "ok".
+        # `git clone --branch stable` leaves exactly that, and a central install cut that way
+        # ran old code after a release with nothing saying so. Exit 1 is "detached"; anything
+        # else is a failed read and falls through.
+        rc, _, _ = git(["symbolic-ref", "-q", "HEAD"], cwd=repo)
+        if rc == 1:
+            return _detached_staleness(repo)
         rc, out, _ = git(["rev-list", "--count", "HEAD..@{upstream}"], cwd=repo)
         if rc != 0 or not (out or "").strip().isdigit():
             return ("ok", "this IS a showrunner checkout, so it is its own source — nothing to "
@@ -410,6 +417,30 @@ def staleness(source_repo=None):
                     "hit may already be fixed there, and a closed issue upstream is still live "
                     "here until you re-vendor. `self --pin %s` to move."
                     % (ref, behind, ref))
+
+
+def _detached_staleness(repo):
+    """A detached checkout, compared against the local release tag. (level, message).
+
+    The local tag is all doctor reads: doctor is read-only and must work offline, so it never
+    fetches, and every answer says the tag itself may be behind the release.
+    """
+    update = ("`git -C %s fetch --tags --force && git -C %s checkout %s`, or re-pin with "
+              "`self --pin %s --dest <path>`" % (repo, repo, RELEASE_TAG, RELEASE_TAG))
+    rc, out, _ = git(["rev-list", "--count", "HEAD..refs/tags/%s" % RELEASE_TAG], cwd=repo)
+    if rc != 0 or not (out or "").strip().isdigit():
+        return ("warn", "this checkout is DETACHED, so it tracks no branch, and it has no local "
+                        "`%s` tag to compare against — CANNOT TELL whether it is behind the "
+                        "latest release, which is different from being current. `git -C %s "
+                        "fetch --tags --force` would answer it." % (RELEASE_TAG, repo))
+    behind = int(out.strip())
+    caveat = ("as of the local `%s` tag, which doctor does not fetch, so it can itself be "
+              "behind the release" % RELEASE_TAG)
+    if behind:
+        return ("warn", "this checkout is DETACHED and %d commit(s) behind `%s` (%s). A fix "
+                        "already released may be missing here. Update: %s."
+                        % (behind, RELEASE_TAG, caveat, update))
+    return ("ok", "this checkout is DETACHED and contains `%s` (%s)." % (RELEASE_TAG, caveat))
 
 
 def self_pin_state(cfg, sr):

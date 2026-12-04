@@ -2977,6 +2977,38 @@ def test_vendor_staleness():
         ok("`self --pin` records the source clone and, for a bare sha, the branch holding it",
            os.path.realpath(stamp.get("source") or "") == os.path.realpath(me)
            and stamp.get("track") == cur, stamp)
+
+        # A DETACHED CHECKOUT has no upstream, and used to read "ok" (#122): a central install
+        # made with `git clone --branch stable` ran old code after a release, silently. It is
+        # compared against the local `stable` tag instead.
+        det = make_repo(files={"README.md": "one\n"})
+        old = sh(["git", "rev-parse", "HEAD"], det.root).stdout.strip()
+        for n in ("two", "three"):
+            with open(os.path.join(det.root, "README.md"), "a") as fh:
+                fh.write(n + "\n")
+            sh(["git", "commit", "-qam", n], det.root)
+        sh(["git", "checkout", "-q", "--detach", old], det.root)
+        P.running = lambda: {"source": "checkout", "root": det.root}
+        lvl7, msg7 = P.staleness() or ("", "")
+        ok("a detached checkout with NO local `stable` tag says CANNOT TELL, never ok, and "
+           "names the fetch that would answer it",
+           lvl7 == "warn" and "CANNOT TELL" in msg7 and "fetch --tags" in msg7, (lvl7, msg7))
+        sh(["git", "tag", "stable", "main"], det.root)
+        lvl8, msg8 = P.staleness() or ("", "")
+        ok("a detached checkout BEHIND `stable` warns with the count and both update commands",
+           lvl8 == "warn" and "2 commit(s) behind" in msg8
+           and "fetch --tags --force && git -C %s checkout stable" % det.root in msg8
+           and "self --pin stable --dest" in msg8, (lvl8, msg8))
+        ok("...and says the local tag can itself be stale, since doctor does not fetch",
+           "does not fetch" in msg8, msg8)
+        sh(["git", "checkout", "-q", "--detach", "stable"], det.root)
+        lvl9, msg9 = P.staleness() or ("", "")
+        ok("a detached checkout AT `stable` is ok, still naming the local tag as its basis",
+           lvl9 == "ok" and "does not fetch" in msg9, (lvl9, msg9))
+        sh(["git", "checkout", "-q", "main"], det.root)
+        lvl10, msg10 = P.staleness() or ("", "")
+        ok("...while a checkout ON a branch keeps the upstream comparison, not `stable`",
+           lvl10 == "ok" and "upstream" in msg10 and "DETACHED" not in msg10, (lvl10, msg10))
     finally:
         P.running = real_running
 

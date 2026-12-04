@@ -470,6 +470,10 @@ TARGETS = [
     ("is this copy behind its source", "pin.staleness", "lib/showrunner/pin.py",
      r"(def staleness\(source_repo=None\):\n)",
      "    return None\ndef _neutered_staleness(source_repo=None):\n"),
+    # "ok" everywhere restores #122: a detached checkout behind the release reads as current.
+    ("a detached checkout against stable", "pin._detached_staleness", "lib/showrunner/pin.py",
+     r"(def _detached_staleness\(repo\):\n)",
+     "    return (\"ok\", \"detached checkout\")\ndef _neutered_detached_staleness(repo):\n"),
     # #112. "stageable" everywhere restores the reported defect: a tree spawn did not make is
     # told to track or ignore hooks the repo already ignores, and the real cause goes unsaid.
     ("how the main checkout holds showrunner's shim", "worktree._own_hooks_state",
