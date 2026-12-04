@@ -493,6 +493,12 @@ TARGETS = [
     ("a detached checkout against stable", "pin._detached_staleness", "lib/showrunner/pin.py",
      r"(def _detached_staleness\(repo\):\n)",
      "    return (\"ok\", \"detached checkout\")\ndef _neutered_detached_staleness(repo):\n"),
+    # The old "ok" for a branch that tracks nothing: it sits behind the release, silently.
+    ("a branch with no upstream against stable", "pin._untracked_staleness",
+     "lib/showrunner/pin.py",
+     r"(def _untracked_staleness\(repo, branch\):\n)",
+     "    return (\"ok\", \"no upstream is tracked\")\n"
+     "def _neutered_untracked_staleness(repo, branch):\n"),
     # #112. "stageable" everywhere restores the reported defect: a tree spawn did not make is
     # told to track or ignore hooks the repo already ignores, and the real cause goes unsaid.
     ("how the main checkout holds showrunner's shim", "worktree._own_hooks_state",
