@@ -322,6 +322,18 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(def base_lag\(cfg, base\):\n)",
      "    return ''\ndef _neutered_base_lag(cfg, base):\n"),
+    # Matching everything restores the reported state: `integrate --only cap-usge` filters to
+    # nothing and prints "no closed Crawler branch is unmerged", exit 0, for a typo.
+    ("an --only value matching no entry", "campaign._resolve_only",
+     "lib/showrunner/campaign.py",
+     r"(    unmatched = \[w for w in wanted if w not in known\]\n)",
+     "    unmatched = []\n"),
+    # Recording no skip restores the whole-campaign sentence under a filter: a named leaf that
+    # was not merged leaves no row, and the CLI says no closed branch is unmerged anywhere.
+    ("why a named entry was not merged", "campaign._integrate_locked",
+     "lib/showrunner/campaign.py",
+     r"(    def skip\(entry, reason\):\n)",
+     "        return\n"),
     # #116. Marking nothing restores the reported state: the early leaves of a squashed PR stay
     # HELD as "not integrated anywhere" while the leaf holding the final tip is reclaimed.
     ("an early leaf of an integrated branch", "campaign._integrated_via_leaf",

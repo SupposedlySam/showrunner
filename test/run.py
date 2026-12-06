@@ -19253,6 +19253,94 @@ def test_integrate_removes_a_provisioned_tree_and_reports_a_refusal():
     sh(["git", "worktree", "unlock", i1["worktree"]], cfg.root)
 
 
+def test_integrate_only_says_why_a_named_leaf_was_not_merged():
+    group("`integrate --only` refuses a value that matches nothing, splits a comma-joined list, "
+          "and names why each matched entry was skipped — never the whole-campaign claim")
+    if not have("git"):
+        skip("the integrate-only group", "git is not installed")
+        return
+    cfg = make_repo(files={"README.md": "x\n"})
+    g = new_graph(cfg)
+    recs = {}
+    for leaf_id in ("cap-usage", "cap-matrix", "gone-branch"):
+        g.add("leaf %s" % leaf_id, leaf_id=leaf_id, labels=["backend"])
+        rec = worktree.spawn(cfg, g.show(leaf_id), actor="%s-%s" % (leaf_id, leaf_id))
+        campaign.record_spawn(cfg, rec)
+        landed = os.path.join(rec["worktree"], "%s.txt" % leaf_id)
+        with open(landed, "w") as fh:
+            fh.write("work\n")
+        sh(["git", "add", "%s.txt" % leaf_id], rec["worktree"])
+        sh(["git", "commit", "-q", "-m", "the work"], rec["worktree"])
+        g.claim(leaf_id, rec["crawler"], tree=rec["worktree"])
+        recs[leaf_id] = rec
+    # cap-matrix stays claimed: its status is the skip reason.
+    g.close("cap-usage", G.CLOSED, os.path.join(recs["cap-usage"]["worktree"], "cap-usage.txt"),
+            "done")
+    g.close("gone-branch", G.CLOSED,
+            os.path.join(recs["gone-branch"]["worktree"], "gone-branch.txt"), "done")
+    sh(["git", "worktree", "remove", "--force", recs["gone-branch"]["worktree"]], cfg.root)
+    sh(["git", "branch", "-D", recs["gone-branch"]["branch"]], cfg.root)
+    status_matrix = g.show("cap-matrix")["status"]
+    bin_ = os.path.join(ROOT, "bin", "showrunner")
+
+    def run(*argv):
+        return subprocess.run([sys.executable, bin_, "integrate"] + list(argv),
+                              capture_output=True, text=True, cwd=cfg.root)
+
+    whole = "no closed Crawler branch is unmerged"
+
+    p = run("--dry-run", "--only", "cap-usge")
+    eq("an --only value matching no Crawler or leaf REFUSES with exit 2", p.returncode, 2)
+    ok("...naming the unmatched value and the nearest known leaf id",
+       "cap-usge" in p.stderr and "nearest: cap-usage" in p.stderr, p.stderr[-600:])
+    ok("...and never prints the whole-campaign claim", whole not in p.stdout + p.stderr,
+       p.stdout[-400:])
+    p = run("--dry-run", "--only", "cap-usage", "--only", "no-such-leaf")
+    eq("one unmatched value among matched ones still refuses", p.returncode, 2)
+    ok("...naming only the unmatched one",
+       "no-such-leaf" in p.stderr and "  cap-usage —" not in p.stderr, p.stderr[-600:])
+
+    # A leaf id and a Crawler id mixed, as the reporter typed them.
+    other = recs["cap-matrix"]["crawler"]
+    for form in (["--only", "cap-usage,%s" % other],
+                 ["--only=cap-usage,%s" % other],
+                 ["--only", " cap-usage , %s " % other]):
+        p = run("--dry-run", *form)
+        ok("%r is split into its ids: one would-merge, one skipped, exit 0" % (form,),
+           p.returncode == 0 and re.search(r"would-merge\s+%s" % re.escape(
+               recs["cap-usage"]["branch"]), p.stdout) is not None
+           and re.search(r"skipped\s+%s" % re.escape(recs["cap-matrix"]["branch"]), p.stdout)
+           is not None, (p.returncode, p.stdout[-600:], p.stderr[-400:]))
+
+    p = run("--dry-run", "--only", "cap-matrix")
+    ok("a matched leaf that is not closed is SKIPPED by name, with its status",
+       p.returncode == 0 and "leaf cap-matrix is %s, not closed or refuted" % status_matrix
+       in p.stdout, (p.stdout[-600:], p.stderr[-400:]))
+    ok("...and the whole-campaign claim is not printed under a filter", whole not in p.stdout,
+       p.stdout[-400:])
+    p = run("--dry-run", "--only", "gone-branch")
+    ok("a matched entry whose branch is gone says the branch does not exist",
+       "branch %s does not exist" % recs["gone-branch"]["branch"] in p.stdout, p.stdout[-600:])
+
+    # THE UNFILTERED CONTROL: skips stay silent without --only, as before.
+    p = run("--dry-run")
+    ok("without --only, nothing is reported skipped and the closed branch would merge",
+       p.returncode == 0 and "skipped" not in p.stdout
+       and "would-merge" in p.stdout, p.stdout[-600:])
+
+    p = run("--only", "cap-usage")
+    ok("the named branch integrates", p.returncode == 0 and "integrated" in p.stdout,
+       (p.stdout[-600:], p.stderr[-400:]))
+    p = run("--dry-run", "--only", "cap-usage")
+    ok("once merged, naming it again says it is already merged into the base",
+       p.returncode == 0 and "already merged into main" in p.stdout
+       and whole not in p.stdout, p.stdout[-600:])
+    p = run("--dry-run")
+    ok("...while the unfiltered run still prints the whole-campaign sentence, unchanged",
+       p.returncode == 0 and p.stdout.strip() ==
+       "nothing to integrate — %s" % whole, p.stdout[-600:])
+
+
 def test_integrate_reclaim_names_the_base_it_judged():
     group("`integrate` with no --base names the branch it judged each tree against, in both the "
           "removed and the HELD rows — never the unset argument")
@@ -24601,7 +24689,7 @@ def test_never_integrated_leaves_do_not_collide():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

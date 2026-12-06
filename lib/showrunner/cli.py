@@ -4277,10 +4277,13 @@ def cmd_integrate(args):
     results, ok = campaign.integrate(cfg, _graph(cfg), base=args.base, only=args.only or None,
                                      dry_run=args.dry_run)
     if not results:
+        # Only reachable unfiltered: under --only an unmatched value refuses and every matched
+        # entry comes back as a row, so this whole-campaign sentence is never said about a filter.
         print("nothing to integrate — no closed Crawler branch is unmerged")
         return 0
     for r in results:
-        colour = GRN if r["status"] in ("integrated", "would-merge") else RED
+        colour = (GRN if r["status"] in ("integrated", "would-merge") else
+                  YEL if r["status"] == "skipped" else RED)
         print("%s%-12s%s %s (%s)" % (colour, r["status"], OFF, r["branch"], r["crawler"]))
         for line in r.get("report") or []:
             print("    %s" % line)
@@ -5304,7 +5307,8 @@ def build_parser():
               "each merged result, stopping at the first failure.",
               "showrunner integrate --dry-run")
     s.add_argument("--base")
-    s.add_argument("--only", action="append")
+    s.add_argument("--only", action="append",
+                   help="integrate only these Crawler or leaf ids; repeat it, or comma-join them")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--keep-trees", action="store_true",
                    help="do not reclaim merged, clean worktrees after integrating")

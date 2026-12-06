@@ -118,7 +118,8 @@ RULES = [
      "You are merging a Crawler's branch by hand. `showrunner integrate` merges closed leaves "
      "one at a time and re-runs the checks on each MERGED result, so two branches that each "
      "pass alone cannot land as a trunk that fails. `--base <branch>` targets a campaign "
-     "branch, `--only <leaf>` takes one leaf, and `--dry-run` shows the order first."),
+     "branch, `--only <leaf>[,<leaf>]` takes just those leaves, and `--dry-run` shows the order "
+     "first."),
 
     # A SLEEP LOOP AROUND A SHOWRUNNER VERB, waiting for a leaf to close: 25 calls in 2 repos.
     ("poll-loop-on-a-campaign",
