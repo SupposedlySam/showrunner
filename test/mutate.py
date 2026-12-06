@@ -217,6 +217,31 @@ TARGETS = [
      "lib/showrunner/dispatch.py",
      r"(def crawler_env\(wt, session\):\n)",
      "    return dict(os.environ)\n"),
+    # Without the marker a rule cannot tell a Crawler from its orchestrator, and a Crawler's own
+    # `lock run` records no session, so its own `lock guard` blocks it.
+    ("a Crawler's SHOWRUNNER_CRAWLER marker", "dispatch.crawler_env",
+     "lib/showrunner/dispatch.py",
+     r"(def crawler_env\(wt, session\):\n)",
+     "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session)\n"
+     "    for name in CRAWLER_ENV_DROPPED:\n        env.pop(name, None)\n    return env\n"),
+    # Keeping SRCODE_HOST tells SRCode a person reads this session; dropping SRCODE_TOKEN breaks
+    # SRCode's Crawler ask-first hook. Each must be caught separately.
+    ("a Crawler keeping SRCODE_HOST", "dispatch.crawler_env", "lib/showrunner/dispatch.py",
+     r"(def crawler_env\(wt, session\):\n)",
+     "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,"
+     " SHOWRUNNER_CRAWLER=session)\n    env.pop('SRCODE_STATUSLINE', None)\n    return env\n"),
+    ("a Crawler losing SRCODE_TOKEN", "dispatch.crawler_env", "lib/showrunner/dispatch.py",
+     r"(def crawler_env\(wt, session\):\n)",
+     "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,"
+     " SHOWRUNNER_CRAWLER=session)\n"
+     "    for name in CRAWLER_ENV_DROPPED + ('SRCODE_TOKEN',):\n        env.pop(name, None)\n"
+     "    return env\n"),
+    # The lock writers and the guard defaulting from different places is the original defect:
+    # the guard read the marker and nothing wrote it, so a Crawler's lock held "".
+    ("the session a lock is taken and checked as", "cli._lock_session",
+     "lib/showrunner/cli.py",
+     r"(def _lock_session\(args\):\n)",
+     "    return args.session\n"),
     # Answering `base` unchanged restores the defect EXACTLY, in its safe-looking direction:
     # every caller that passes an explicit base keeps working, every library-level test keeps
     # passing, and only the unset-base path — the default `integrate` — dies, after the merge

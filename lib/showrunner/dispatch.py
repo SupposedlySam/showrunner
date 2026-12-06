@@ -449,6 +449,10 @@ def build_command(cfg, record, model, session_id, prompt):
     return cmd
 
 
+# A Crawler is not hosted by SRCode and nobody reads it live; see crawler_env.
+CRAWLER_ENV_DROPPED = ("SRCODE_HOST", "SRCODE_STATUSLINE")
+
+
 def crawler_env(wt, session):
     """The environment a process acting AS a Crawler runs in: its own tree, its own session.
 
@@ -463,8 +467,24 @@ def crawler_env(wt, session):
     The session id is set as well although Claude Code overrides it today: the variable is what
     llm_chat and game_loop key identity to, and an orchestrator's id surviving into a child
     would write under the orchestrator's identity the moment that override stopped.
+
+    SHOWRUNNER_CRAWLER is the marker a rule keys on to tell a Crawler's session from the
+    orchestrator's, and it carries the same session id because its other reader, `lock guard`,
+    compares it to a lock holder's `session` — which `lock run` and `lock acquire` record from
+    this variable. One value serves both: a presence probe needs only that it is non-empty.
+    MEASURED the way the note above was: a throwaway `claude -p` started with it set printed the
+    value from SessionStart and PreToolUse hooks as well as from Bash.
+
+    SRCODE_HOST and SRCODE_STATUSLINE are dropped: they say SRCode hosts this session and a
+    person reads it, and a Crawler is neither. The rest of SRCODE_* stays, since SRCode's
+    Crawler ask-first hook needs SRCODE_CLI, SRCODE_SERVER and SRCODE_TOKEN. That split is
+    SRCode's owner's decision. Everything else is inherited unchanged.
     """
-    return dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session)
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,
+               SHOWRUNNER_CRAWLER=session)
+    for name in CRAWLER_ENV_DROPPED:
+        env.pop(name, None)
+    return env
 
 
 def new_session_id():

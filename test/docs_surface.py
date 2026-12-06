@@ -64,8 +64,6 @@ NOT_FRONT_DOOR = {
     "SHOWRUNNER_SESSION": "set by the harness for a Crawler, never by a reader",
     "SHOWRUNNER_BIN": "an override for the probe's own resolution, not consumer surface",
     "SHOWRUNNER_CENTRAL": "central mode, documented in its own section by name",
-    "SHOWRUNNER_CRAWLER": "set by `spawn` onto a Crawler's session and read back by the lock "
-                          "guard; a reader never sets it",
     "issue-waker.py": "SITE WIRING, not product — it names one repo and one trusted author set, "
                       "and install.sh does not copy it, so no consumer receives it. Excluded "
                       "here for the same reason test/mutate.py excludes it from the sweep; two "

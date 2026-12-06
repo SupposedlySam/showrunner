@@ -2774,7 +2774,7 @@ def cmd_lease_status(args):
 def cmd_lock_acquire(args):
     cfg = _cfg(args)
     lock = locks.LockSet(cfg).lock(args.resource)
-    ok = lock.acquire(os.getpid(), args.holder, session=args.session, wait=args.wait)
+    ok = lock.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait)
     if not ok:
         _, h = lock.state()
         events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
@@ -2804,10 +2804,19 @@ def cmd_lock_release(args):
     return 0
 
 
+def _lock_session(args):
+    """The session a lock is taken or checked as: `--session`, else a launched Crawler's marker.
+
+    The writers and the reader default from the SAME variable, or a Crawler's own lock carries
+    `""` and `lock guard` blocks the holder from the work it took the lock for.
+    """
+    return args.session or os.environ.get("SHOWRUNNER_CRAWLER")
+
+
 def cmd_lock_guard(args):
     cfg = _cfg(args)
     command = " ".join(args.command)
-    allow, msg = locks.LockSet(cfg).guard(command, session=args.session or os.environ.get("SHOWRUNNER_CRAWLER"))
+    allow, msg = locks.LockSet(cfg).guard(command, session=_lock_session(args))
     if allow:
         print(msg)
         return 0
@@ -2824,7 +2833,7 @@ def cmd_lock_run(args):
     if not cmd:
         die("nothing to run — usage: `showrunner lock run <resource> --holder <who> -- <cmd...>`",
             code=64)
-    if not lock.acquire(os.getpid(), args.holder, session=args.session, wait=args.wait):
+    if not lock.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait):
         _, h = lock.state()
         events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
                                           "held_by": h.get("who"), "held_pid": h.get("pid"),

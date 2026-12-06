@@ -255,6 +255,12 @@ showrunner spawn <leaf> --launch     # ...and STARTS a real Claude Code session 
                                      # Crawler always gets its own new id unless --child-session
                                      # pins one, which is refused if it is the caller's or a held
                                      # seat's session.
+                                     # The Crawler's environment carries SHOWRUNNER_CRAWLER=<its
+                                     # session id>: the guaranteed marker a rule's {"env": ...}
+                                     # probe keys on, visible to hooks and Bash. It is the id
+                                     # because lock guard compares it to the holder's session.
+                                     # SRCODE_HOST and SRCODE_STATUSLINE are dropped (a Crawler is
+                                     # not SRCode-hosted or read live); all else is inherited.
 showrunner spawn <leaf> --sparse app audio
                                      # a SPARSE tree: only these top-level dirs (plus root files)
                                      # are ever written. Same as sparse_by_label in config, which
@@ -1594,7 +1600,8 @@ showrunner lock run <resource> --holder <you> -- <command>
 ```
 
 The command runs where YOU stand — your worktree, not the main checkout — so `./tool` is your
-branch's tool and its build output lands in your tree.
+branch's tool and its build output lands in your tree. The lock records your session from
+`SHOWRUNNER_CRAWLER`, which `spawn --launch` sets, so `lock guard` lets you through while you hold it.
 
 The lock is a guarantee only where the *consumer* takes it. `lock guard` catches the honest mistake; a
 raw command that matches no pattern escapes it.
