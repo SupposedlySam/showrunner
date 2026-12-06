@@ -260,7 +260,12 @@ showrunner spawn <leaf> --launch     # ...and STARTS a real Claude Code session 
                                      # probe keys on, visible to hooks and Bash. It is the id
                                      # because lock guard compares it to the holder's session.
                                      # SRCODE_HOST and SRCODE_STATUSLINE are dropped (a Crawler is
-                                     # not SRCode-hosted or read live); all else is inherited.
+                                     # not SRCode-hosted or read live); all else is inherited,
+                                     # except SRCODE_TOKEN: with a SRCODE_CLI that offers
+                                     # crawler-settings it is a Crawler-scoped token (ask-first
+                                     # and GET /resources only), never the orchestrator's. A
+                                     # failed mint drops it, or refuses the spawn when
+                                     # dispatch.claude_args registers the ask-first hook.
 showrunner spawn <leaf> --sparse app audio
                                      # a SPARSE tree: only these top-level dirs (plus root files)
                                      # are ever written. Same as sparse_by_label in config, which

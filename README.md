@@ -249,7 +249,12 @@ id, not a flag, because `lock guard` compares it to a lock holder's session, and
 it — so a Crawler passes its own lock and no other. The launch environment also sets
 `CLAUDE_PROJECT_DIR` and `CLAUDE_CODE_SESSION_ID` to the Crawler's own tree and session, and drops
 `SRCODE_HOST` and `SRCODE_STATUSLINE`, since those mean SRCode hosts the session and a person reads
-it. Every other variable is inherited, including the rest of `SRCODE_*`.
+it. Every other variable is inherited, including the rest of `SRCODE_*`, except `SRCODE_TOKEN`:
+when `SRCODE_CLI` offers `crawler-settings`, the Crawler gets a token minted by
+`srcode crawler-settings --json`, which SRCode accepts only for the Crawler ask-first hook and
+`GET /resources`, so a Crawler cannot `decide`, `pin` or `forward` as the orchestrator. When the
+mint fails, the Crawler gets no token, or the spawn is refused if `dispatch.claude_args` registers
+the ask-first hook, which would deny every call.
 
 **A finished Crawler spins itself down.** Closing a leaf marks its Crawler finished and
 closes its chat room immediately — both safe, because the leaf is already closed. Before the
