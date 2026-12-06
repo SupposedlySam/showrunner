@@ -36,6 +36,7 @@ failure rather than stacking branches onto a broken trunk.
 """
 
 import contextlib
+import difflib
 import json
 import os
 import re
@@ -2007,6 +2008,42 @@ def integrate(cfg, graph, base=None, only=None, dry_run=False):
         return _integrate_locked(cfg, graph, base, only, dry_run)
 
 
+def _resolve_only(entries, only):
+    """The `--only` values as campaign ids; refuses any that names no entry.
+
+    A comma-joined value is SPLIT rather than refused: `--only a,b` is how the flag was
+    actually typed when this went wrong, and every leaf id `add` mints is a slug, which has no
+    comma in it. A value that matches an entry verbatim is kept whole, so an id that does carry
+    a comma still works. Whitespace around each id is dropped for the same reason.
+
+    An unmatched value REFUSES (exit 2) instead of filtering to nothing: the empty result used
+    to print "no closed Crawler branch is unmerged" and exit 0, a false fact reported as a
+    success, for what was a typo.
+    """
+    if not only:
+        return only
+    known = set()
+    for e in entries:
+        known.update(v for v in (e.get("crawler"), e.get("leaf")) if v)
+    wanted = []
+    for value in only:
+        parts = [value] if value in known else value.split(",")
+        wanted.extend(p.strip() for p in parts if p.strip())
+    unmatched = [w for w in wanted if w not in known]
+    if unmatched:
+        leaves = sorted({e.get("leaf") for e in entries if e.get("leaf")})
+        lines = []
+        for w in unmatched:
+            near = difflib.get_close_matches(w, leaves, n=3, cutoff=0.5)
+            lines.append("  %s — nearest: %s" % (w, ", ".join(near) if near else "none close"))
+        die("--only names %d value(s) that match no Crawler or leaf in this campaign, so "
+            "nothing was integrated:\n%s\nKnown leaf ids: %s"
+            % (len(unmatched), "\n".join(lines),
+               ", ".join(leaves[:20]) + (" …" if len(leaves) > 20 else "") if leaves
+               else "none — this campaign records no Crawler"), code=2)
+    return wanted
+
+
 def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
     rc, out, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cfg.root)
     current = out.strip()
@@ -2027,14 +2064,31 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
 
     baseline = gates.load_baseline(cfg)
     data = load(cfg)
+    only = _resolve_only(data.get("crawlers", []), only)
+    # WHY A NAMED ENTRY WAS NOT MERGED. Unfiltered, a skip is the normal state of most of the
+    # campaign and listing it would bury the merges; asked for by name, silence read as
+    # "no closed Crawler branch is unmerged" — a claim about the whole campaign from a run that
+    # looked at one entry.
+    skipped = []
+
+    def skip(entry, reason):
+        if only:
+            skipped.append({"crawler": entry.get("crawler"), "branch": entry.get("branch") or "-",
+                            "status": "skipped", "detail": reason})
+
     candidates = []
     for entry in data.get("crawlers", []):
         if only and entry.get("crawler") not in only and entry.get("leaf") not in only:
             continue
         branch = entry.get("branch")
-        if not branch or not branch_exists(cfg, branch):
+        if not branch:
+            skip(entry, "the campaign records no branch for this Crawler")
+            continue
+        if not branch_exists(cfg, branch):
+            skip(entry, "branch %s does not exist in this checkout" % branch)
             continue
         if is_merged(cfg, branch, base):
+            skip(entry, "already merged into %s" % base)
             continue
         leaf_status = "unknown"
         _leaf = None
@@ -2044,6 +2098,7 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
         except Exception:
             pass
         if leaf_status not in ("closed", "refuted"):
+            skip(entry, "leaf %s is %s, not closed or refuted" % (entry.get("leaf"), leaf_status))
             continue
         from .collide import never_integrated
         if _leaf is not None and never_integrated(_leaf):
@@ -2081,7 +2136,8 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
     # Deterministic order: oldest spawn first. Order has to be *owned* by something.
     candidates.sort(key=lambda e: (e.get("created_ts") or 0, e.get("crawler") or ""))
 
-    results = []
+    # Not journalled: nothing was attempted, and `record` is for the ways an attempt finishes.
+    results = list(skipped)
 
     def record(outcome):
         """Append an outcome AND journal it. One path on purpose.
