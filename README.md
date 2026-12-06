@@ -182,7 +182,8 @@ showrunner lock run device --holder crawler-a -- ./deploy.sh
 ```
 
 The command runs in the caller's own directory, so from a Crawler's worktree `./deploy.sh` is that
-branch's script, not the main checkout's.
+branch's script, not the main checkout's. The lock records `--session`, or a launched Crawler's
+`SHOWRUNNER_CRAWLER` when none is given, and `lock guard` lets that same session through.
 
 The holder is a **live PID** — the consuming process itself. A dead holder is stale and reclaimable; a
 holder recorded on a previous boot cannot possibly still be running. Named resources are independent,
@@ -240,6 +241,15 @@ copies tracked files.
 Without `--launch`, spawn prepares the room and stops, and **nothing starts until you start the
 agent yourself** — `plan → route → spawn → integrate` without `--launch` has no step that runs
 anything.
+
+**A launched Crawler carries `SHOWRUNNER_CRAWLER`**, set to its own session id, and that is the
+guaranteed marker a rule keys on to tell a Crawler's session from the orchestrator's: an
+`{"env": "SHOWRUNNER_CRAWLER"}` probe sees it in hooks as well as in the Bash tool. It is the session
+id, not a flag, because `lock guard` compares it to a lock holder's session, and `lock run` records
+it — so a Crawler passes its own lock and no other. The launch environment also sets
+`CLAUDE_PROJECT_DIR` and `CLAUDE_CODE_SESSION_ID` to the Crawler's own tree and session, and drops
+`SRCODE_HOST` and `SRCODE_STATUSLINE`, since those mean SRCode hosts the session and a person reads
+it. Every other variable is inherited, including the rest of `SRCODE_*`.
 
 **A finished Crawler spins itself down.** Closing a leaf marks its Crawler finished and
 closes its chat room immediately — both safe, because the leaf is already closed. Before the

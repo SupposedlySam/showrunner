@@ -14687,6 +14687,47 @@ def _choices_for(parser, verb):
     return []
 
 
+def test_crawler_env():
+    group("the environment a Crawler is launched in")
+    srcode = {"SRCODE_HOST": "h", "SRCODE_STATUSLINE": "s", "SRCODE_CLI": "c",
+              "SRCODE_SERVER": "v", "SRCODE_TOKEN": "t", "SRCODE_VERSION": "1"}
+    saved = {k: os.environ.get(k) for k in list(srcode) + ["SHOWRUNNER_CRAWLER"]}
+    try:
+        for k in srcode:
+            os.environ.pop(k, None)
+        # An inherited marker must be REPLACED: a Crawler started from inside another Crawler's
+        # shell would otherwise pass that Crawler's lock guard.
+        os.environ["SHOWRUNNER_CRAWLER"] = "sess-parent"
+        env = dispatch.crawler_env("/wt", "sess-child")
+        eq("SHOWRUNNER_CRAWLER is set to the Crawler's own session id",
+           env.get("SHOWRUNNER_CRAWLER"), "sess-child")
+        eq("...the same id CLAUDE_CODE_SESSION_ID carries, so lock guard and a probe agree",
+           env.get("SHOWRUNNER_CRAWLER"), env.get("CLAUDE_CODE_SESSION_ID"))
+        own = {"CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "SHOWRUNNER_CRAWLER"}
+        eq("with no SRCODE_* in the parent, every other variable is inherited unchanged",
+           {k: v for k, v in env.items() if k not in own},
+           {k: v for k, v in os.environ.items() if k not in own})
+
+        os.environ.update(srcode)
+        env = dispatch.crawler_env("/wt", "sess-child")
+        eq("SRCODE_HOST and SRCODE_STATUSLINE are dropped: a Crawler is not hosted or read live",
+           sorted(k for k in ("SRCODE_HOST", "SRCODE_STATUSLINE") if k in env), [])
+        eq("...and the four SRCode's ask-first hook and version check need are kept",
+           {k: env.get(k) for k in ("SRCODE_CLI", "SRCODE_SERVER", "SRCODE_TOKEN",
+                                    "SRCODE_VERSION")},
+           {"SRCODE_CLI": "c", "SRCODE_SERVER": "v", "SRCODE_TOKEN": "t", "SRCODE_VERSION": "1"})
+        eq("...and nothing else changed",
+           {k: v for k, v in env.items() if k not in own},
+           {k: v for k, v in os.environ.items()
+            if k not in own and k not in ("SRCODE_HOST", "SRCODE_STATUSLINE")})
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def test_cli():
     group("CLI surface")
     exe = os.path.join(ROOT, "bin", "showrunner")
@@ -14724,6 +14765,26 @@ def test_cli():
         holder.terminate()
         holder.wait()
         locks.LockSet(cfg).lock("device").release(force=True)
+
+    # THE CRAWLER MARKER, end to end. `lock run` records the session it is taken as and `lock
+    # guard` compares against it; both default from SHOWRUNNER_CRAWLER, so a Crawler started
+    # in crawler_env's environment passes its own guard and nobody else's.
+    crawler = dict(dispatch.crawler_env(cfg.root, "sess-crawler"), NO_COLOR="1")
+    inner = [sys.executable, exe, "lock", "guard", "--", "frontend deploy"]
+    p = subprocess.run([sys.executable, exe, "lock", "run", "device", "--holder", "c", "--"]
+                       + inner, cwd=cfg.root, capture_output=True, text=True, env=crawler)
+    eq("a Crawler's own `lock guard` ALLOWS the resource its own `lock run` holds",
+       p.returncode, 0)
+    ok("...and says it checked `device`, so this is not a guard that never ran",
+       "device" in p.stdout, p.stdout + p.stderr)
+    p = subprocess.run([sys.executable, exe, "lock", "run", "device", "--holder", "c", "--",
+                        "env", "SHOWRUNNER_CRAWLER=sess-other"] + inner,
+                       cwd=cfg.root, capture_output=True, text=True, env=crawler)
+    eq("...while another Crawler's marker is BLOCKED by that same held lock", p.returncode, 2)
+    p = subprocess.run([sys.executable, exe, "lock", "run", "device", "--holder", "c", "--",
+                        "env", "-u", "SHOWRUNNER_CRAWLER"] + inner,
+                       cwd=cfg.root, capture_output=True, text=True, env=crawler)
+    eq("...and so is a session carrying no marker at all", p.returncode, 2)
 
     g = new_graph(cfg)
     g.add("open work", leaf_id="cli1")
@@ -24606,7 +24667,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_guide_index, test_cli, test_optional):
+               test_guide, test_guide_index, test_crawler_env, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001
