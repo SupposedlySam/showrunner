@@ -452,8 +452,11 @@ def build_command(cfg, record, model, session_id, prompt):
 # A Crawler is not hosted by SRCode and nobody reads it live; see crawler_env.
 CRAWLER_ENV_DROPPED = ("SRCODE_HOST", "SRCODE_STATUSLINE")
 
+# crawler_env's default: the inherited SRCODE_TOKEN, unchanged.
+KEEP_TOKEN = object()
 
-def crawler_env(wt, session):
+
+def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
     """The environment a process acting AS a Crawler runs in: its own tree, its own session.
 
     Inherited, CLAUDE_PROJECT_DIR names the ORCHESTRATOR's checkout, and Claude Code keeps an
@@ -479,12 +482,97 @@ def crawler_env(wt, session):
     person reads it, and a Crawler is neither. The rest of SRCODE_* stays, since SRCode's
     Crawler ask-first hook needs SRCODE_CLI, SRCODE_SERVER and SRCODE_TOKEN. That split is
     SRCode's owner's decision. Everything else is inherited unchanged.
+
+    `srcode_token` is what `crawler_srcode_token` decided for the Crawler's session itself:
+    KEEP_TOKEN leaves the inherited SRCODE_TOKEN, None drops it, and a string replaces it.
     """
     env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,
                SHOWRUNNER_CRAWLER=session)
     for name in CRAWLER_ENV_DROPPED:
         env.pop(name, None)
+    if srcode_token is None:
+        env.pop("SRCODE_TOKEN", None)
+    elif srcode_token is not KEEP_TOKEN:
+        env["SRCODE_TOKEN"] = srcode_token
     return env
+
+
+def crawler_srcode_token(cfg, wt):
+    """The SRCODE_TOKEN a Crawler's session gets: KEEP_TOKEN, None (dropped) or a new token.
+
+    Inherited, SRCODE_TOKEN is the orchestrator's own session token, and with it a Crawler
+    can `srcode decide`, `pin` or `forward` as the orchestrator. `srcode crawler-settings
+    --json` mints one from that session that SRCode accepts only for `ask-first --crawler`
+    and `GET /resources`, and that cannot mint another. It dies with the orchestrator's
+    SRCode session, as the inherited token does, so the swap narrows the scope and leaves the
+    lifetime as it was.
+
+    A CLI that does not list crawler-settings in `capabilities`, or no SRCODE_CLI at all,
+    leaves the environment as it was. When the mint fails, the orchestrator's token is never
+    the fallback. If `dispatch.claude_args` registers the ask-first hook, this refuses: the
+    hook denies every call when it cannot reach SRCode, so the Crawler could do nothing.
+    Without the hook, SRCODE_TOKEN is dropped and the Crawler launches.
+    """
+    cli = os.environ.get("SRCODE_CLI")
+    if not cli:
+        return KEEP_TOKEN
+    try:
+        caps = subprocess.run([cli, "capabilities"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return KEEP_TOKEN
+    if caps.returncode != 0 or "crawler-settings" not in caps.stdout.split():
+        return KEEP_TOKEN
+    why = None
+    try:
+        p = subprocess.run([cli, "crawler-settings", "--json"], capture_output=True, text=True,
+                           timeout=60)
+        token = json.loads(p.stdout).get("token") if p.returncode == 0 else None
+        if p.returncode != 0:
+            why = "exited %d: %s" % (p.returncode, (p.stderr or p.stdout).strip()[:200])
+        elif not isinstance(token, str) or not token:
+            why = "printed no token"
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        why = "could not be read: %s" % exc
+    if why is None:
+        return token
+    if registers_ask_first(cfg, wt):
+        raise Refused("SRCode did not mint a Crawler token (`srcode crawler-settings --json` %s). "
+                      "dispatch.claude_args registers the ask-first hook, which denies every "
+                      "call it cannot send to SRCode, so the Crawler could not run a single "
+                      "tool. It is not given the orchestrator's token instead. Check that "
+                      "SRCode is running and this session is one it hosts (`srcode doctor`)."
+                      % why)
+    return None
+
+
+def registers_ask_first(cfg, wt):
+    """Whether `dispatch.claude_args` registers SRCode's `ask-first --crawler` hook.
+
+    Read the way SRCode's CrawlerCoverageReader reads it: each `--settings` value, inline
+    JSON or a file (relative to the tree, where the Crawler starts), searched for the
+    command. A value that cannot be read counts as registering it, so a mint failure refuses
+    rather than launching a Crawler whose every call might be denied.
+    """
+    args = [a for a in (dispatch_config(cfg).get("claude_args") or []) if isinstance(a, str)]
+    for i, arg in enumerate(args):
+        if arg == "--settings":
+            value = args[i + 1] if i + 1 < len(args) else None
+        elif arg.startswith("--settings="):
+            value = arg[len("--settings="):]
+        else:
+            continue
+        if value is None:
+            return True
+        text = value
+        if not value.lstrip().startswith("{"):
+            try:
+                with open(value if os.path.isabs(value) else os.path.join(wt, value)) as fh:
+                    text = fh.read()
+            except OSError:
+                return True
+        if "ask-first --crawler" in text:
+            return True
+    return False
 
 
 def new_session_id():
@@ -520,6 +608,9 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
         return {"session": session_id, "model": model, "channel": channel,
                 "cmd": cmd, "launched": False, "why": "dry run"}
 
+    # Before the record moves: a refusal here leaves the campaign as it was.
+    srcode_token = crawler_srcode_token(cfg, wt)
+
     # The record names a session that does not exist yet. That is the intended window: a
     # record with no process is visible to reconcile; a process with no record is not.
     campaign.set_state(cfg, record["crawler"], "dispatching",
@@ -546,7 +637,7 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=crawler_env(wt, session_id))
+                                    env=crawler_env(wt, session_id, srcode_token))
     except OSError as exc:
         campaign.set_state(cfg, record["crawler"], "dispatch-failed", error=str(exc))
         raise Refused("could not start a session for %s: %s" % (record["crawler"], exc))
@@ -595,13 +686,14 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
     if dry_run:
         return {"session": session_id, "model": model, "cmd": cmd, "launched": False,
                 "worktree": wt}
+    srcode_token = crawler_srcode_token(cfg, wt)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     try:
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=crawler_env(wt, session_id))
+                                    env=crawler_env(wt, session_id, srcode_token))
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, dispatched_at=now(),

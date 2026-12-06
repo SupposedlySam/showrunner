@@ -215,27 +215,44 @@ TARGETS = [
     # the variable for hooks.
     ("the environment a Crawler is started in", "dispatch.crawler_env",
      "lib/showrunner/dispatch.py",
-     r"(def crawler_env\(wt, session\):\n)",
+     r"(def crawler_env\(wt, session[^)]*\):\n)",
      "    return dict(os.environ)\n"),
     # Without the marker a rule cannot tell a Crawler from its orchestrator, and a Crawler's own
     # `lock run` records no session, so its own `lock guard` blocks it.
     ("a Crawler's SHOWRUNNER_CRAWLER marker", "dispatch.crawler_env",
      "lib/showrunner/dispatch.py",
-     r"(def crawler_env\(wt, session\):\n)",
+     r"(def crawler_env\(wt, session[^)]*\):\n)",
      "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session)\n"
      "    for name in CRAWLER_ENV_DROPPED:\n        env.pop(name, None)\n    return env\n"),
     # Keeping SRCODE_HOST tells SRCode a person reads this session; dropping SRCODE_TOKEN breaks
     # SRCode's Crawler ask-first hook. Each must be caught separately.
     ("a Crawler keeping SRCODE_HOST", "dispatch.crawler_env", "lib/showrunner/dispatch.py",
-     r"(def crawler_env\(wt, session\):\n)",
+     r"(def crawler_env\(wt, session[^)]*\):\n)",
      "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,"
      " SHOWRUNNER_CRAWLER=session)\n    env.pop('SRCODE_STATUSLINE', None)\n    return env\n"),
     ("a Crawler losing SRCODE_TOKEN", "dispatch.crawler_env", "lib/showrunner/dispatch.py",
-     r"(def crawler_env\(wt, session\):\n)",
+     r"(def crawler_env\(wt, session[^)]*\):\n)",
      "    env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,"
      " SHOWRUNNER_CRAWLER=session)\n"
      "    for name in CRAWLER_ENV_DROPPED + ('SRCODE_TOKEN',):\n        env.pop(name, None)\n"
      "    return env\n"),
+    # The inherited SRCODE_TOKEN is the orchestrator's own: with it a Crawler can `srcode decide`,
+    # `pin` or `forward` as the orchestrator. Keeping it is the defect, and it looks healthy,
+    # because the ask-first hook works with either token.
+    ("a Crawler carrying the orchestrator's SRCode token", "dispatch.crawler_srcode_token",
+     "lib/showrunner/dispatch.py",
+     r"(def crawler_srcode_token\(cfg, wt\):\n)",
+     "    return KEEP_TOKEN\n"),
+    # Skipping the refusal launches a Crawler whose ask-first hook denies every call.
+    ("a failed mint launching past the ask-first hook", "dispatch.registers_ask_first",
+     "lib/showrunner/dispatch.py",
+     r"(def registers_ask_first\(cfg, wt\):\n)",
+     "    return False\n"),
+    # A token decided and then not handed over is the first mutant's defect one call later.
+    ("a launch ignoring the Crawler's SRCode token", "dispatch.crawler_env",
+     "lib/showrunner/dispatch.py",
+     r"(def crawler_env\(wt, session[^)]*\):\n)",
+     "    srcode_token = KEEP_TOKEN\n"),
     # The lock writers and the guard defaulting from different places is the original defect:
     # the guard read the marker and nothing wrote it, so a Crawler's lock held "".
     ("the session a lock is taken and checked as", "cli._lock_session",

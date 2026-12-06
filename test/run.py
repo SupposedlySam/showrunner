@@ -130,6 +130,10 @@ os.environ["SHOWRUNNER_LOSTRING"] = "off"
 # variable unset. The other six merely trip over it. The tests that are about campaigns pass
 # SHOWRUNNER_CAMPAIGN themselves, explicitly, so clearing the ambient one removes contamination
 # without removing coverage -- see test_campaign_scoping, which proves both halves.
+# SAME RULE, FOR SRCODE. Every launch asks SRCODE_CLI for a Crawler token, so a suite run from a
+# session SRCode hosts would mint real tokens on the developer's SRCode. The SRCode tests set
+# their own fake CLI.
+os.environ.pop("SRCODE_CLI", None)
 _AMBIENT_CAMPAIGN = os.environ.pop("SHOWRUNNER_CAMPAIGN", None)
 if _AMBIENT_CAMPAIGN:
     # ANNOUNCED, because a suite that silently ignores the variable you set is its own trap:
@@ -14728,6 +14732,146 @@ def test_crawler_env():
                 os.environ[k] = v
 
 
+FAKE_SRCODE = """#!/bin/bash
+# A fake srcode. FAKE_SRCODE_MODE: ok mints, fail refuses, old has no crawler-settings.
+mode="${FAKE_SRCODE_MODE:-ok}"
+case "$1" in
+  capabilities)
+    echo "decide --file decision.json"
+    [ "$mode" = old ] || { echo "crawler-settings"; echo "crawler-settings --json"; }
+    echo "capabilities" ;;
+  crawler-settings)
+    [ "$mode" = old ] && { echo "srcode: unknown command" >&2; exit 2; }
+    [ "$mode" = fail ] && { echo "srcode: this token cannot mint a Crawler token" >&2; exit 1; }
+    echo '{"settings":{"hooks":{}},"token":"crawler-scoped"}' ;;
+  *) exit 2 ;;
+esac
+"""
+
+HOOK_SETTINGS = json.dumps({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{
+    "type": "command", "command": '"$SRCODE_CLI" ask-first --crawler', "timeout": 3900}]}]}})
+
+
+def test_crawler_srcode_token():
+    group("the SRCode token a Crawler carries: its own Crawler-scoped one, never the orchestrator's")
+    cfg = make_repo()
+    d = tmpdir("srcode")
+    cli = os.path.join(d, "srcode")
+    with open(cli, "w") as fh:
+        fh.write(FAKE_SRCODE)
+    os.chmod(cli, 0o755)
+    names = ("SRCODE_CLI", "SRCODE_SERVER", "SRCODE_TOKEN", "FAKE_SRCODE_MODE")
+    saved = {k: os.environ.get(k) for k in names}
+    dcfg = cfg.data.setdefault("dispatch", {})
+    try:
+        os.environ.update(SRCODE_SERVER="http://127.0.0.1:1", SRCODE_TOKEN="orchestrator")
+
+        os.environ.pop("SRCODE_CLI", None)
+        tok = dispatch.crawler_srcode_token(cfg, cfg.root)
+        ok("no SRCODE_CLI: the token is left as it was", tok is dispatch.KEEP_TOKEN, repr(tok))
+        eq("...so the Crawler's environment still carries the inherited token",
+           dispatch.crawler_env("/wt", "s", tok).get("SRCODE_TOKEN"), "orchestrator")
+
+        os.environ.update(SRCODE_CLI=cli, FAKE_SRCODE_MODE="old")
+        tok = dispatch.crawler_srcode_token(cfg, cfg.root)
+        ok("a CLI whose capabilities do not list crawler-settings: left as it was",
+           tok is dispatch.KEEP_TOKEN, repr(tok))
+        eq("...and the environment is unchanged from today",
+           dispatch.crawler_env("/wt", "s", tok).get("SRCODE_TOKEN"), "orchestrator")
+
+        os.environ["FAKE_SRCODE_MODE"] = "ok"
+        tok = dispatch.crawler_srcode_token(cfg, cfg.root)
+        eq("a CLI with crawler-settings: the minted token is the one used", tok, "crawler-scoped")
+        env = dispatch.crawler_env("/wt", "s", tok)
+        eq("...and it REPLACES the orchestrator's in the Crawler's environment",
+           env.get("SRCODE_TOKEN"), "crawler-scoped")
+        eq("...while SRCODE_CLI and SRCODE_SERVER, which the hook needs, are kept",
+           (env.get("SRCODE_CLI"), env.get("SRCODE_SERVER")), (cli, "http://127.0.0.1:1"))
+
+        os.environ["FAKE_SRCODE_MODE"] = "fail"
+        dcfg.pop("claude_args", None)
+        tok = dispatch.crawler_srcode_token(cfg, cfg.root)
+        ok("a failed mint with no ask-first hook registered: the token is DROPPED",
+           tok is None, repr(tok))
+        ok("...so the Crawler carries no SRCODE_TOKEN at all, not the orchestrator's",
+           "SRCODE_TOKEN" not in dispatch.crawler_env("/wt", "s", tok))
+
+        dcfg["claude_args"] = ["--settings", HOOK_SETTINGS]
+        raises("a failed mint with the hook registered in dispatch.claude_args REFUSES the spawn",
+               lambda: dispatch.crawler_srcode_token(cfg, cfg.root), "did not mint")
+        _, said = attempt_message(lambda: dispatch.crawler_srcode_token(cfg, cfg.root))
+        ok("...naming what the CLI said", "cannot mint a Crawler token" in said, said[:200])
+        dcfg["claude_args"] = ["--settings=" + HOOK_SETTINGS]
+        raises("...and with --settings=<json> written as one argument",
+               lambda: dispatch.crawler_srcode_token(cfg, cfg.root), "did not mint")
+        with open(os.path.join(cfg.root, "crawler-settings.json"), "w") as fh:
+            fh.write(HOOK_SETTINGS)
+        dcfg["claude_args"] = ["--settings", "crawler-settings.json"]
+        raises("...and with --settings naming a file in the tree",
+               lambda: dispatch.crawler_srcode_token(cfg, cfg.root), "did not mint")
+        dcfg["claude_args"] = ["--settings", "missing.json"]
+        raises("...and with a --settings file that cannot be read: it might register the hook",
+               lambda: dispatch.crawler_srcode_token(cfg, cfg.root), "did not mint")
+        dcfg["claude_args"] = ["--settings", json.dumps({"hooks": {}})]
+        ok("...but settings that register some OTHER hook drop the token and launch",
+           attempt(lambda: dispatch.crawler_srcode_token(cfg, cfg.root), "refused") is None)
+        dcfg.pop("claude_args", None)
+
+        # Through the real launch: the env the Crawler process actually starts with.
+        if not have("git"):
+            skip("the launch half", "git is not installed")
+            return
+        out = os.path.join(d, "crawler-env.txt")
+        fake_claude = os.path.join(d, "claude")
+        with open(fake_claude, "w") as fh:
+            fh.write('#!/bin/bash\necho "token=${SRCODE_TOKEN-<unset>}" > "%s"\n' % out)
+        os.chmod(fake_claude, 0o755)
+        sr = os.path.join(ROOT, "bin", "showrunner")
+        conf_path = os.path.join(cfg.root, ".showrunner", "config.json")
+
+        def spawn(leaf, mode, claude_args):
+            with open(conf_path) as fh:
+                conf = json.load(fh)
+            conf.setdefault("dispatch", {})["claude_bin"] = fake_claude
+            if claude_args is None:
+                conf["dispatch"].pop("claude_args", None)
+            else:
+                conf["dispatch"]["claude_args"] = claude_args
+            with open(conf_path, "w") as fh:
+                json.dump(conf, fh)
+            if os.path.exists(out):
+                os.remove(out)
+            subprocess.run([sys.executable, sr, "add", "leaf " + leaf, "--id", leaf],
+                           cwd=cfg.root, capture_output=True)
+            p = subprocess.run([sys.executable, sr, "spawn", leaf, "--actor", "me", "--launch"],
+                               cwd=cfg.root, capture_output=True, text=True,
+                               env=dict(os.environ, FAKE_SRCODE_MODE=mode, NO_COLOR="1"))
+            for _ in range(100):
+                if os.path.exists(out) and os.path.getsize(out):
+                    break
+                time.sleep(0.1)
+            got = open(out).read().strip() if os.path.exists(out) else None
+            return p, got
+
+        p, got = spawn("ST1", "ok", None)
+        eq("a launched Crawler starts with the minted token, not the orchestrator's",
+           got, "token=crawler-scoped")
+        p, got = spawn("ST2", "fail", None)
+        eq("a failed mint with no hook: the Crawler starts with no SRCODE_TOKEN",
+           got, "token=<unset>")
+        p, got = spawn("ST3", "fail", ["--settings", HOOK_SETTINGS])
+        ok("a failed mint with the hook: spawn refuses", p.returncode != 0, p.stderr[-300:])
+        ok("...naming why", "did not mint a Crawler token" in p.stderr, p.stderr[-300:])
+        eq("...and no Crawler process ever started", got, None)
+    finally:
+        dcfg.pop("claude_args", None)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def test_cli():
     group("CLI surface")
     exe = os.path.join(ROOT, "bin", "showrunner")
@@ -24755,7 +24899,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_guide_index, test_crawler_env, test_cli, test_optional):
+               test_guide, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001
