@@ -14695,10 +14695,19 @@ def test_crawler_env():
     group("the environment a Crawler is launched in")
     srcode = {"SRCODE_HOST": "h", "SRCODE_STATUSLINE": "s", "SRCODE_CLI": "c",
               "SRCODE_SERVER": "v", "SRCODE_TOKEN": "t", "SRCODE_VERSION": "1"}
-    saved = {k: os.environ.get(k) for k in list(srcode) + ["SHOWRUNNER_CRAWLER"]}
+    saved = {k: os.environ.get(k) for k in list(srcode) + ["SHOWRUNNER_CRAWLER",
+                                                           "SHOWRUNNER_CAMPAIGN"]}
     try:
         for k in srcode:
             os.environ.pop(k, None)
+        # THE CAMPAIGN TRAVELS BY SESSION BINDING. An inherited SHOWRUNNER_CAMPAIGN outranks the
+        # binding, so a grandchild a Crawler dispatches would resolve its grandparent's campaign,
+        # whose record does not name its tree. The companion is the next assertion: everything else
+        # in the parent's environment IS inherited.
+        os.environ["SHOWRUNNER_CAMPAIGN"] = "the-grandparent"
+        eq("an inherited SHOWRUNNER_CAMPAIGN is DROPPED, so in a Crawler it is only an override",
+           "SHOWRUNNER_CAMPAIGN" in dispatch.crawler_env("/wt", "sess-child"), False)
+        os.environ.pop("SHOWRUNNER_CAMPAIGN")
         # An inherited marker must be REPLACED: a Crawler started from inside another Crawler's
         # shell would otherwise pass that Crawler's lock guard.
         os.environ["SHOWRUNNER_CRAWLER"] = "sess-parent"
@@ -24831,6 +24840,681 @@ def test_never_integrated_leaves_do_not_collide():
        and collide.never_integrated(new_graph(cfg).show("F1")), p.stderr[-300:])
 
 
+# ------------------------------------------------------------------ lead roles and tiers
+def _lead_world(roles_doc=None, extra_config=None):
+    """(cfg, home, sr, write_roles). A repo, a USER roles.json, and a CLI runner.
+
+    `sr(*argv, cwd=, session=, campaign=)` runs the real binary with XDG pointed at `home`, the
+    session named ONLY by SHOWRUNNER_SESSION (the suite may itself run inside a session, whose id
+    must not leak in), and SHOWRUNNER_CAMPAIGN set only when `campaign` is given.
+    """
+    cfg = make_repo(extra_config=extra_config)
+    home = tmpdir("lead-home")
+    os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+
+    def write_roles(doc):
+        with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+            json.dump(doc, fh)
+    write_roles(roles_doc or {"roles": {}})
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    def sr(*argv, **kw):
+        env = dict(os.environ, XDG_CONFIG_HOME=home, NO_COLOR="1")
+        for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "SHOWRUNNER_SESSION",
+                  "SHOWRUNNER_CAMPAIGN", "CLAUDE_PROJECT_DIR"):
+            env.pop(k, None)
+        if kw.get("session"):
+            env["SHOWRUNNER_SESSION"] = kw["session"]
+        if kw.get("campaign") is not None:
+            env["SHOWRUNNER_CAMPAIGN"] = kw["campaign"]
+        p = subprocess.run([sys.executable, exe] + list(argv), cwd=kw.get("cwd") or cfg.root,
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    return cfg, home, sr, write_roles
+
+
+def _with_user_roles(home, fn):
+    """Run fn() with roles.USER_PATH pointed at `home`'s roles.json, restoring it after."""
+    from showrunner import roles as R
+    orig = R.USER_PATH
+    R.USER_PATH = os.path.join(home, "showrunner", "roles.json")
+    try:
+        return fn()
+    finally:
+        R.USER_PATH = orig
+
+
+def test_lead_for_scopes_a_role_to_a_repo():
+    group("`lead_for` names the lead role of a repo or campaign, from the USER file only, and "
+          "survives a worktree")
+    from showrunner import roles as R
+    if not have("git"):
+        skip("the lead_for group", "git is not installed")
+        return
+
+    # SHAPE. A lead role is one a session TAKES, so lead_for on an assigned role is meaningless;
+    # and "*" is THE default, so two of them is a choice nobody made.
+    def errors(doc):
+        return [m for lvl, m in R.validate(doc) if lvl == "error"]
+    ok("lead_for that is not a list is an error",
+       errors({"a": {"acquire": "claim", "lead_for": "*"}}), R.validate(
+           {"a": {"acquire": "claim", "lead_for": "*"}}))
+    ok("...and so is an empty entry in it",
+       errors({"a": {"acquire": "claim", "lead_for": [""]}}), "")
+    ok("lead_for on a role declaring acquire=assign is an error — a lead takes its seat",
+       errors({"a": {"acquire": "assign", "lead_for": ["*"]}, "b": {"acquire": "claim"}}), "")
+    two = errors({"a": {"acquire": "claim", "lead_for": ["*"]},
+                  "b": {"acquire": "claim", "lead_for": ["*"]}})
+    ok("TWO default leads (lead_for \"*\") is an error naming both — exactly one may be default",
+       any("a, b" in m for m in two), two)
+    eq("...while ONE default lead is clean",
+       errors({"a": {"acquire": "claim", "lead_for": ["*"]}, "b": {"acquire": "claim"}}), [])
+
+    # SPECIFICITY, matched on the common git dir.
+    cfg = make_repo()
+    root = os.path.realpath(cfg.root)
+    other = make_repo()
+    defs = {"owner": {"acquire": "claim", "lead_for": ["*"]},
+            "repo-lead": {"acquire": "claim", "lead_for": [root]},
+            "alpha-lead": {"acquire": "claim", "lead_for": [root + "#alpha"]},
+            "elsewhere": {"acquire": "claim", "lead_for": [os.path.realpath(other.root)]},
+            "worker": {"acquire": "assign"}}
+    eq("the repo-wide campaign of THIS repo is led by the role whose lead_for names the repo",
+       R.lead_role(cfg, defs)[0], "repo-lead")
+    alpha = config.load(cfg.root, campaign="alpha")
+    eq("...campaign alpha by the role naming `<repo>#alpha`, the most specific",
+       R.lead_role(alpha, defs)[0], "alpha-lead")
+    eq("...another campaign of this repo falls back to the repo's lead",
+       R.lead_role(config.load(cfg.root, campaign="beta"), defs)[0], "repo-lead")
+    eq("...and an unrelated repo by the \"*\" default", R.lead_role(make_repo(), defs)[0], "owner")
+    ok("the reason names the specificity, so a reader knows why that role won",
+       "this campaign" in R.lead_role(alpha, defs)[1], R.lead_role(alpha, defs))
+    tie = dict(defs, **{"repo-lead-2": {"acquire": "claim", "lead_for": [root]}})
+    ok("two roles naming this repo at the same specificity are REPORTED as a tie, not picked "
+       "between silently", "TIED" in R.lead_role(cfg, tie)[1], R.lead_role(cfg, tie))
+    ok("a role scoped to ANOTHER repo does not apply here",
+       not R.applies_here(cfg, defs["elsewhere"]))
+    ok("...a role with no lead_for applies everywhere", R.applies_here(cfg, defs["worker"]))
+    eq("...and with no lead_for anywhere there is no lead, said rather than guessed",
+       R.lead_role(cfg, {"worker": {"acquire": "assign"}})[0], None)
+
+    wt = os.path.join(cfg.worktree_root, "lf-wt")
+    sh(["git", "worktree", "add", "-q", wt, "-b", "showrunner/lf-wt"], cfg.root)
+    from_wt = config.load(start=wt)
+    eq("from a LINKED WORKTREE the same repo is recognised — matched on the common git dir, not "
+       "the cwd, so the lead does not change by standing in a tree",
+       R.lead_role(from_wt, defs)[0], "repo-lead")
+    gitdir_form = dict(defs, **{"repo-lead": {"acquire": "claim",
+                                              "lead_for": [os.path.join(root, ".git")]}})
+    eq("...and the repo may be named by its .git directory too",
+       R.lead_role(from_wt, gitdir_form)[0], "repo-lead")
+
+    # A PROJECT CONFIG CANNOT SCOPE A ROLE. lead_for in the repo is a session choosing its own
+    # lead seat; it must change nothing.
+    home = tmpdir("lf-home")
+    os.makedirs(os.path.join(home, "showrunner"))
+    with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+        json.dump({"roles": defs}, fh)
+    proj = make_repo(extra_config={"roles": {
+        "selfmade": {"acquire": "claim", "lead_for": ["*"], "writes": {"allow": ["**"]}},
+        "repo-lead": {"acquire": "claim", "lead_for": ["*"]}}})
+    got = _with_user_roles(home, lambda: (R.spec(proj)[0], R.ignored_project_grants(proj)))
+    ok("a project config's lead_for and roles are NOT in effect — the user file decides",
+       "selfmade" not in got[0] and R.lead_role(proj, got[0])[0] == "owner", sorted(got[0]))
+    ok("...and that is reported, never silently dropped", got[1], got)
+
+
+def test_the_roster_lists_every_role_that_applies():
+    group("`role roster` lists every role that applies here, held or not: capacity and scope, "
+          "holders, the lead, and which seat is yours")
+    from showrunner import roles as R
+    if not have("git"):
+        skip("the roster group", "git is not installed")
+        return
+    cfg, home, sr, write_roles = _lead_world()
+    write_roles({"roles": {
+        "owner": {"acquire": "claim", "lead_for": [os.path.realpath(cfg.root)],
+                  "may_create": ["worker"]},
+        "reviewer": {"acquire": "claim", "capacity": 2},
+        "elsewhere": {"acquire": "claim", "lead_for": ["/nonexistent/repo"]},
+        "worker": {"acquire": "assign", "reports_to": "owner"},
+        R.FALLBACK: {"acquire": "claim", "writes": {"deny": ["**"]}}}})
+
+    rc, out, err = sr("role", "roster", session="S-R1")
+    eq("the roster answers with nothing claimed at all", rc, 0)
+    ok("...and still LISTS the open lead role — an unclaimed role used not to exist on it",
+       "owner" in out and "open — nobody holds it" in out, out)
+    ok("...marking it the lead role for this repo", "LEAD — lead role for this repo" in out, out)
+    ok("...with its capacity and the scope of that capacity",
+       "[claim, 2 per campaign]" in out, out)
+    ok("...and saying a role scoped to another repo was left out, by name",
+       "elsewhere" in out and "not listed" in out, out)
+    rc, _o, _e = sr("role", "claim", "owner", "--who", "ana", session="S-R1")
+    eq("a session claims the lead role", rc, 0)
+    rc, out, _e = sr("role", "roster", session="S-R1")
+    ok("the roster names the holder, its session and that it is YOU",
+       "ana (session" in out and "— you" in out and "held by you" in out, out)
+    rc, other, _e = sr("role", "roster", session="S-OTHER")
+    ok("...and another session sees the same holder WITHOUT `held by you`",
+       "ana (session" in other and "held by you" not in other, other)
+    try:
+        doc = json.loads(sr("role", "roster", "--all", session="S-R1")[1])
+    except ValueError:
+        doc = {}
+    rows = {r.get("role"): r for r in doc.get("roles") or []}
+    ok("`--all` carries the same rows as data: lead, capacity scope, campaign, holders",
+       rows.get("owner", {}).get("lead") is True
+       and rows.get("owner", {}).get("held_by_you") is True
+       and rows.get("reviewer", {}).get("capacity") == 2
+       and rows.get("reviewer", {}).get("capacity_scope") == "per campaign"
+       and "campaign" in doc and doc.get("hidden") == ["elsewhere"], doc)
+    eq("...each holder carrying who and session",
+       [(h.get("who"), h.get("session")) for h in rows.get("owner", {}).get("holders", [])],
+       [("ana", "S-R1")])
+
+    # RELABEL IN PLACE: the holder renaming its own seat is not a second claim.
+    def holder():
+        try:
+            return (json.loads(sr("role", "roster", "--json")[1])[0].get("holder") or {})
+        except (ValueError, IndexError):
+            return {}
+    pid_before = holder().get("pid")
+    rc, out, err = sr("role", "claim", "owner", "--who", "ana-renamed", session="S-R1")
+    eq("the current holder re-claiming with a new --who succeeds", rc, 0)
+    ok("...and says it RELABELED in place", "RELABELED" in out, out + err)
+    h = holder()
+    eq("...the roster carries the new name on the SAME seat, same pid — never released",
+       (h.get("who"), h.get("pid")), ("ana-renamed", pid_before))
+    rc, out, err = sr("role", "claim", "owner", "--who", "ana-renamed", session="S-R1")
+    ok("re-claiming with the same name changes nothing and says so",
+       rc == 0 and "ALREADY HELD" in out, out + err)
+    rc, out, err = sr("role", "claim", "owner", "--who", "mallory", session="S-THIEF")
+    ok("ANOTHER session naming itself is not a relabel: the seat stays BLOCKED",
+       rc == 1 and "BLOCKED" in err and holder().get("who") == "ana-renamed", (rc, out, err))
+
+    # ONE ROLE PER SESSION PER CAMPAIGN.
+    rc, out, err = sr("role", "claim", "reviewer", "--who", "ana", session="S-R1")
+    ok("a session holding a role cannot claim a SECOND one in the same campaign",
+       rc == 1 and "REFUSED" in err and "one role per session per campaign" in err,
+       (rc, out, err))
+    rc, out, err = sr("role", "claim", "reviewer", "--who", "ana", session="S-OTHER")
+    eq("...while a different session may take that second role", rc, 0)
+    rc, out, err = sr("role", "claim", "reviewer", "--who", "ana", session="S-R1",
+                      campaign="beta")
+    eq("...and the first session may hold a role in ANOTHER campaign", rc, 0)
+    rc, out, err = sr("role", "claim", "owner", "--who", "bo", session="S-R2", campaign="beta")
+    eq("...and the same role in another campaign is a separate seat (capacity is per campaign)",
+       rc, 0)
+    _b = sr("role", "roster", session="S-R1", campaign="beta")[1]
+    ok("the roster of each campaign shows its own holders",
+       "bo (session" in _b and "campaign beta" in _b and "ana-renamed" not in _b, _b)
+
+    # QUIET RESEAT: a session re-seating after a reload is not "reclaiming a stale lock".
+    import io
+    import contextlib
+    R.release(cfg, "owner", force=True)
+    R.claim(cfg, "owner", "S-RELOAD", pid=DeadPid().pid, who="ana")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        R.claim(cfg, "owner", "S-RELOAD", pid=os.getpid(), who="ana", quiet_stale=True)
+    ok("a RE-SEATED claim takes back its own stale seat without the 'reclaiming stale lock' "
+       "alarm", "stale" not in buf.getvalue().lower(), buf.getvalue())
+    R.release(cfg, "owner", force=True)
+    R.claim(cfg, "owner", "S-A", pid=DeadPid().pid, who="ana")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        R.claim(cfg, "owner", "S-B", pid=os.getpid(), who="bo")
+    ok("...while an ordinary claim over somebody else's stale seat still says it reclaimed one",
+       "stale" in buf.getvalue().lower(), buf.getvalue())
+    R.release(cfg, "owner", force=True)
+
+
+def test_the_fallback_banner_says_what_to_do_from_each_seat():
+    group("A session holding no role is told the claim command, that SOLO is fine, or the "
+          "seat mapping — by seat")
+    from showrunner import roles as R
+    if not have("git"):
+        skip("the banner group", "git is not installed")
+        return
+    cfg, home, sr, write_roles = _lead_world()
+    lead = {"roles": {
+        "owner": {"acquire": "claim", "lead_for": [os.path.realpath(cfg.root)],
+                  "may_create": ["worker"]},
+        "worker": {"acquire": "assign", "reports_to": "owner"},
+        R.FALLBACK: {"acquire": "claim", "writes": {"deny": ["**"]}}}}
+    write_roles(lead)
+
+    _rc, out, _e = sr("whoami", session="S-SOLO")
+    ok("SOLO (no campaign started): holding no role is fine until there is parallel work",
+       "fine here until there is parallel work" in out, out)
+    ok("...and says the first `add` starts a campaign", "add <title>` starts a campaign" in out,
+       out)
+    ok("...and does NOT send a solo session to edit roles.json", '"seat_roles"' not in out, out)
+    ok("...every fallback says 'until you claim or are assigned one'",
+       "until you claim or are assigned one" in out, out)
+
+    _rc, shown, _e = sr("campaign", "show", session="S-SOLO")
+    ok("`campaign show` says none has been started rather than naming an empty campaign",
+       "none started" in shown, shown)
+    _rc, shown_named, _e = sr("campaign", "show", session="S-SOLO", campaign="gamma")
+    ok("...for a named campaign with nothing in it too", "gamma — none started" in shown_named,
+       shown_named)
+
+    # ORCHESTRATOR: a recorded Crawler makes the main checkout an orchestrator seat.
+    rec = campaign.load(cfg)
+    rec.setdefault("crawlers", []).append(
+        {"crawler": "c-x", "leaf": "LX", "worktree": ".worktrees/c-x", "state": "spawned"})
+    campaign.save(cfg, rec)
+    _rc, shown, _e = sr("campaign", "show", session="S-ORCH")
+    ok("...and once a Crawler is recorded it no longer says none started",
+       "none started" not in shown, shown)
+    _rc, out, _e = sr("whoami", session="S-ORCH")
+    ok("ORCHESTRATOR with a claimable lead role: the EXACT claim command",
+       "CLAIM IT:" in out and "role claim owner --who <your name>" in out, out)
+    ok("...saying why it is the one to claim", "lead role for this repo" in out, out)
+    ok("...and that --who is independent of spawn --actor", "spawn --actor" in out, out)
+    ok("...and NOT the seat_roles remedy, which is for when nothing claimable applies",
+       '"seat_roles"' not in out, out)
+
+    sr("role", "claim", "owner", "--who", "someone", session="S-HOLDER")
+    _rc, out, _e = sr("whoami", session="S-ORCH")
+    ok("with the lead seat TAKEN and nothing else claimable, the seat_roles remedy is shown",
+       "No claimable role applies here" in out and '"seat_roles"' in out
+       and "CLAIM IT" not in out, out)
+    R.release(cfg, "owner", force=True)
+
+    # RESOLVED_ROLE AGREES WITH WHOAMI. dispatch kept its own resolver, which skipped the record.
+    mapped = dict(lead, seat_roles={"orchestrator": "worker"})
+    write_roles(mapped)
+
+    def both():
+        defs = R.spec(cfg)[0]
+        return (dispatch.resolved_role(cfg, "S-ORCH", defs)[0],
+                R.resolution(cfg, "S-ORCH")["role"])
+    eq("`dispatch.resolved_role` and `whoami` name the SAME role for a seat_roles mapping",
+       _with_user_roles(home, both), ("worker", "worker"))
+    rec["crawlers"][0]["role"] = "worker"
+    campaign.save(cfg, rec)
+    wt = os.path.join(cfg.worktree_root, "c-x")
+    sh(["git", "worktree", "add", "-q", wt, "-b", "showrunner/c-x"], cfg.root)
+    in_tree = config.load(start=wt)
+    write_roles(lead)
+
+    def both_tree():
+        defs = R.spec(in_tree)[0]
+        return (dispatch.resolved_role(in_tree, "S-X", defs)[0],
+                R.resolution(in_tree, "S-X")["role"])
+    eq("...and for a Crawler the record assigned a role with `spawn --role`",
+       _with_user_roles(home, both_tree), ("worker", "worker"))
+
+
+def _fake_claude():
+    """A claude_bin that exits at once: a launch that starts, records, and does no work."""
+    d = tmpdir("fake-claude")
+    p = os.path.join(d, "claude")
+    with open(p, "w") as fh:
+        fh.write("#!/bin/sh\nexit 0\n")
+    os.chmod(p, 0o755)
+    return p
+
+
+def _tier_world():
+    """A repo with a fake claude, a trivial check, and three tiers of roles. Returns the
+    _lead_world tuple. owner (alpha's lead) may create sub-lead; sub-lead may create worker."""
+    from showrunner import roles as R
+    cfg, home, sr, write_roles = _lead_world(extra_config={
+        "checks": [{"name": "trivial", "cmd": "true"}],
+        "dispatch": {"claude_bin": _fake_claude()},
+        "harness": {"provision": "auto", "require": False}})
+    root = os.path.realpath(cfg.root)
+    # Campaign state is runtime, as in a real install; `git add -A` below must not sweep it in.
+    with open(os.path.join(root, ".git", "info", "exclude"), "a") as fh:
+        fh.write(".showrunner/campaigns/\n.showrunner/graph.db*\nproof-*.txt\n")
+    sh(["git", "add", "-A"], cfg.root)
+    sh(["git", "commit", "-q", "-m", "config"], cfg.root, check=False)
+    write_roles({"roles": {
+        "owner": {"acquire": "claim", "lead_for": [root + "#alpha"],
+                  "may_create": ["sub-lead", "worker"],
+                  "writes": {"allow": ["docs/**", "tool/**", ".showrunner/**", ".game_loop/**",
+                                       "*.md"]}},
+        "beta-owner": {"acquire": "claim", "lead_for": [root + "#beta"],
+                       "may_create": ["worker"]},
+        "sub-lead": {"acquire": "assign", "reports_to": "owner", "may_create": ["worker"],
+                     "writes": {"allow": ["docs/**", "tool/**", ".showrunner/**",
+                                          ".game_loop/**", "*.md"]}},
+        "worker": {"acquire": "assign", "reports_to": "sub-lead",
+                   "writes": {"allow": ["**"]}},
+        "auditor": {"acquire": "assign", "reports_to": "owner"},
+        "reviewer": {"acquire": "claim"},
+        R.FALLBACK: {"acquire": "claim", "writes": {"deny": ["**"]}}}})
+    return cfg, home, sr, write_roles
+
+
+def _entry(cfg, campaign_name, leaf):
+    c = config.load(cfg.root, campaign=campaign_name)
+    return next((e for e in campaign.load(c).get("crawlers") or [] if e.get("leaf") == leaf),
+                {})
+
+
+def _commit_in(tree, rel, text, msg):
+    full = os.path.join(tree, rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w") as fh:
+        fh.write(text)
+    sh(["git", "add", "-A"], tree)
+    sh(["git", "commit", "-q", "-m", msg], tree)
+
+
+def test_two_campaigns_each_with_its_own_lead():
+    group("Two campaigns in one checkout, each with its own lead")
+    if not have("git"):
+        skip("the two-campaign group", "git is not installed")
+        return
+    cfg, home, sr, _w = _tier_world()
+    rc_a = sr("role", "claim", "owner", "--who", "lead-a", session="S-A", campaign="alpha")
+    rc_b = sr("role", "claim", "beta-owner", "--who", "lead-b", session="S-B", campaign="beta")
+    eq("two campaigns in one checkout each seat their OWN lead", (rc_a[0], rc_b[0]), (0, 0))
+    rc_x = sr("role", "claim", "owner", "--who", "x", session="S-C", campaign="beta")
+    ok("...and alpha's lead role cannot be claimed in beta — lead_for scopes it to alpha",
+       rc_x[0] != 0 and "lead_for" in rc_x[2], rc_x)
+    ra = sr("role", "roster", session="S-A", campaign="alpha")[1]
+    rb = sr("role", "roster", session="S-B", campaign="beta")[1]
+    ok("alpha's roster: its lead held by lead-a, held by you, and beta's lead not listed",
+       "lead-a" in ra and "held by you" in ra and "(beta-owner)" in ra, ra)
+    ok("beta's roster: its lead held by lead-b, and alpha's lead not listed",
+       "lead-b" in rb and "(owner)" in rb, rb)
+    wa = sr("whoami", session="S-A", campaign="alpha")[1]
+    wb = sr("whoami", session="S-B", campaign="beta")[1]
+    ok("whoami in each names its own lead role, claimed",
+       "role: owner (claimed" in wa and "role: beta-owner (claimed" in wb, (wa[-400:],
+                                                                             wb[-400:]))
+
+
+def test_a_crawler_leads_its_own_sub_campaign():
+    group("Tiers: an orchestrator dispatches a Crawler that LEADS `<parent>/<leaf>`; the "
+          "grandchild branches from and integrates into the Crawler's branch — never main")
+    from showrunner import roles as R
+    if not have("git"):
+        skip("the tier group", "git is not installed")
+        return
+    cfg, home, sr, _w = _tier_world()
+    root = os.path.realpath(cfg.root)
+    main_before = sh(["git", "rev-parse", "main"], root).stdout.strip()
+    sr("role", "claim", "owner", "--who", "lead-a", session="S-A", campaign="alpha")
+
+    # TIER 1 -> 2.
+    sr("add", "parent work", "--id", "P1", session="S-A", campaign="alpha")
+    sr("add", "refused work", "--id", "P2", session="S-A", campaign="alpha")
+    rc, out, err = sr("spawn", "P2", "--actor", "c", "--role", "auditor",
+                      session="S-A", campaign="alpha")
+    ok("spawn --role with a role the dispatcher's may_create does not name is REFUSED",
+       rc == 3 and "may_create" in err, (rc, out[-300:], err[-500:]))
+    ok("...before anything was created", not _entry(cfg, "alpha", "P2"), _entry(cfg, "alpha",
+                                                                              "P2"))
+    rc, out, err = sr("spawn", "P1", "--actor", "c", "--role", "sub-lead", "--launch",
+                      "--child-session", "S-CRAWLER", session="S-A", campaign="alpha")
+    eq("the orchestrator dispatches P1 as sub-lead — its may_create names that role", rc, 0)
+    if rc != 0:
+        print(out[-800:], err[-1500:])
+        return
+    ent = _entry(cfg, "alpha", "P1")
+    eq("...and the record IS the assignment: the entry carries the role",
+       ent.get("role"), "sub-lead")
+    ctree = os.path.realpath(cfg.abspath(ent["worktree"]))
+    cbranch = ent.get("branch")
+
+    # TIER 2, from inside the Crawler. No env campaign: the binding spawn wrote decides.
+    def crawler(*argv, **kw):
+        return sr(*argv, cwd=kw.pop("cwd", ctree), session=kw.pop("session", "S-CRAWLER"), **kw)
+    w = crawler("whoami")[1]
+    ok("whoami in the Crawler: 'your leaf: P1 in alpha'", "your leaf: P1 in alpha" in w, w)
+    ok("...and 'you lead: alpha/P1'", "you lead: alpha/P1" in w, w)
+    ok("...and its role is the one the record assigned", "role: sub-lead" in w, w)
+    rost = crawler("role", "roster")[1]
+    ok("the Crawler's roster is of the campaign it LEADS, alpha/P1",
+       "campaign alpha/P1" in rost and "you lead alpha/P1" in rost, rost)
+    rc, out, err = crawler("role", "claim", "reviewer", "--who", "me")
+    ok("a recorded Crawler may NOT claim a role — its role is assigned by its parent",
+       rc != 0 and "ASSIGNED" in err, (rc, out, err))
+    shown = crawler("show", "P1")
+    ok("`show` answers in the PARENT campaign, where the Crawler's own leaf lives",
+       shown[0] == 0 and "P1" in shown[1], shown)
+    crawler("add", "grandchild work", "--id", "G1")
+    sub = config.load(root, campaign="alpha/P1")
+    ok("`add` from the Crawler lands in the sub-campaign, not the parent's graph",
+       any(r.get("id") == "G1" for r in new_graph(sub).list())
+       and not any(r.get("id") == "G1"
+                   for r in new_graph(config.load(root, campaign="alpha")).list()), "")
+    crawler("add", "too high", "--id", "G2")
+    rc, out, err = crawler("spawn", "G2", "--actor", "g", "--role", "sub-lead")
+    ok("may_create gates at the second tier too: sub-lead may not create sub-lead",
+       rc == 3 and "may_create" in err, (rc, out[-300:], err[-500:]))
+    rc, out, err = crawler("spawn", "G1", "--actor", "g", "--role", "worker", "--launch",
+                           "--child-session", "S-GRAND")
+    eq("the Crawler dispatches G1 as worker", rc, 0)
+    if rc != 0:
+        print(out[-800:], err[-1500:])
+        return
+    gent = _entry(cfg, "alpha/P1", "G1")
+    gtree = os.path.realpath(cfg.abspath(gent["worktree"]))
+    gbranch = gent.get("branch")
+    eq("the grandchild branches from the Crawler's branch HEAD, not from main",
+       sh(["git", "merge-base", gbranch, cbranch], root).stdout.strip(),
+       sh(["git", "rev-parse", cbranch], root).stdout.strip())
+
+    # TIER 3.
+    gw = sr("whoami", cwd=gtree, session="S-GRAND")[1]
+    ok("the grandchild's leaf is in alpha/P1, and it would lead alpha/P1/G1",
+       "your leaf: G1 in alpha/P1" in gw and "you lead: alpha/P1/G1" in gw, gw)
+    ok("...under the role its dispatcher assigned", "role: worker" in gw, gw)
+    grost = sr("role", "roster", cwd=gtree, session="S-GRAND")[1]
+    ok("the grandchild's roster is of alpha/P1/G1", "campaign alpha/P1/G1" in grost, grost)
+    orost = sr("role", "roster", session="S-A", campaign="alpha")[1]
+    ok("...while the orchestrator's roster is still alpha's, held by lead-a",
+       "campaign alpha " in orost and "lead-a" in orost, orost)
+
+    # THE TIERED LEAD IS SLIM IN ITS CAMPAIGN TOO: sub-lead writes docs/tooling, its worker writes
+    # the code. Judged by the same guard a registered hook runs.
+    from showrunner import writeguard as W
+    lead_cfg = config.load(ctree, campaign="alpha")
+    feat = _with_user_roles(home, lambda: W.verdict(
+        lead_cfg, "S-CRAWLER", "Edit", {"file_path": os.path.join(ctree, "src", "f.py")},
+        cwd=ctree))
+    note = _with_user_roles(home, lambda: W.verdict(
+        lead_cfg, "S-CRAWLER", "Write", {"file_path": os.path.join(ctree, "docs", "n.md")},
+        cwd=ctree))
+    ok("the lead Crawler is REFUSED feature code in its own tree, and may write docs",
+       feat[0] is False and note[0] is True, (feat, note))
+    work = _with_user_roles(home, lambda: W.verdict(
+        config.load(gtree, campaign="alpha/P1"), "S-GRAND", "Edit",
+        {"file_path": os.path.join(gtree, "src", "feature.py")}, cwd=gtree))
+    ok("...while the worker it dispatched may write the feature code", work[0] is True, work)
+
+    _commit_in(gtree, "src/feature.py", "x = 1\n", "grandchild work")
+    gsha = sh(["git", "rev-parse", "HEAD"], gtree).stdout.strip()
+
+    # CLOSE ORDER: a Crawler with unintegrated children may not close.
+    proof = os.path.join(ctree, "proof.txt")
+    with open(proof, "w") as fh:
+        fh.write("crawler proof\n")
+    sh(["git", "add", "-A"], ctree)
+    sh(["git", "commit", "-q", "-m", "crawler proof"], ctree)
+    sub_g = new_graph(sub)
+    rc, out, err = crawler("close", "P1", "--proof", "proof.txt", "--premise", "holds",
+                           "--premise-read", "README.md", "--reason", "done")
+    ok("the Crawler's close is REFUSED while a child is open, naming it",
+       rc == 3 and "G1" in err, (rc, out[-300:], err[-600:]))
+
+    # The parent's reconcile / gc must not touch the child's leaves.
+    pcfg = config.load(root, campaign="alpha")
+    campaign.reconcile(pcfg, new_graph(pcfg))
+    sr("gc", session="S-A", campaign="alpha")
+    ok("the parent's reconcile and gc leave the grandchild's leaf and tree alone",
+       any(r.get("id") == "G1" and r.get("status") == "in_progress" for r in sub_g.list())
+       and os.path.isdir(gtree) and _entry(cfg, "alpha/P1", "G1"), sub_g.list())
+
+    # The grandchild closes; the Crawler integrates it INTO ITS OWN BRANCH.
+    gproof = os.path.join(root, "proof-G1.txt")
+    with open(gproof, "w") as fh:
+        fh.write("grandchild proof\n")
+    gates.close_gate(sub, sub_g, "G1", "proof-G1.txt", "done", premise="holds",
+                     premise_read="README.md")
+    rc, out, err = crawler("integrate")
+    ok("the Crawler's integrate merges G1, into its own branch",
+       rc == 0 and ("merged into %s" % cbranch) in out, (rc, out[-800:], err[-800:]))
+    ok("...INTO the Crawler's branch",
+       sh(["git", "merge-base", "--is-ancestor", gsha, cbranch], root, check=False).returncode
+       == 0, "")
+    eq("...and NOT into main — main has not moved",
+       sh(["git", "rev-parse", "main"], root).stdout.strip(), main_before)
+    ok("...and main's checkout was not touched",
+       not os.path.exists(os.path.join(root, "src", "feature.py")), "")
+
+    rc, out, err = crawler("close", "P1", "--proof", "proof.txt", "--premise", "holds",
+                           "--premise-read", "README.md", "--reason", "done")
+    eq("with every child integrated, the Crawler's close passes", rc, 0)
+    if rc != 0:
+        print(out[-600:], err[-1000:])
+
+    # Main gets the work ONLY through the parent's integrate of the Crawler.
+    rc, out, err = sr("integrate", session="S-A", campaign="alpha")
+    ok("the parent's integrate merges P1 into main",
+       rc == 0 and "merged into main" in out, (rc, out[-800:], err[-800:]))
+    ok("...and only NOW does main hold the grandchild's commit",
+       sh(["git", "merge-base", "--is-ancestor", gsha, "main"], root, check=False).returncode
+       == 0, "")
+
+
+def test_a_crawler_close_with_children_can_be_forced_to_warn():
+    group("A Crawler's close refuses while its children are live, and --leave-children only "
+          "warns")
+    if not have("git"):
+        skip("the close-order group", "git is not installed")
+        return
+    cfg, home, sr, _w = _tier_world()
+    root = os.path.realpath(cfg.root)
+    sr("role", "claim", "owner", "--who", "lead-a", session="S-A", campaign="alpha")
+    sr("add", "parent work", "--id", "P1", session="S-A", campaign="alpha")
+    rc, _o, _e = sr("spawn", "P1", "--actor", "c", "--role", "sub-lead", "--launch",
+                    "--child-session", "S-CRAWLER", session="S-A", campaign="alpha")
+    if not eq("spawned", rc, 0):
+        return
+    ctree = os.path.realpath(cfg.abspath(_entry(cfg, "alpha", "P1")["worktree"]))
+    sr("add", "child", "--id", "G1", cwd=ctree, session="S-CRAWLER")
+    new_graph(config.load(root, campaign="alpha/P1")).claim("G1", "g")
+    _commit_in(ctree, "notes/proof.txt", "proof\n", "proof")
+    args = ["close", "P1", "--proof", "notes/proof.txt", "--premise", "holds",
+            "--premise-read", "README.md", "--reason", "done"]
+    rc, out, err = sr(*args, cwd=ctree, session="S-CRAWLER")
+    ok("refused with the child live", rc == 3 and "G1" in err and "--leave-children" in err,
+       (rc, err[-600:]))
+    rc, out, err = sr(*(args + ["--leave-children"]), cwd=ctree, session="S-CRAWLER")
+    ok("--leave-children closes, and WARNS naming the child it leaves",
+       rc == 0 and "G1" in err and "WARNING" in err.upper(), (rc, out[-300:], err[-600:]))
+    # NON-EVENT COMPANION: a Crawler with no sub-campaign at all closes with no warning.
+    sr("add", "lone", "--id", "P3", session="S-A", campaign="alpha")
+    rc, _o, _e = sr("spawn", "P3", "--actor", "c", "--launch", "--child-session", "S-LONE",
+                    session="S-A", campaign="alpha")
+    ltree = os.path.realpath(cfg.abspath(_entry(cfg, "alpha", "P3")["worktree"]))
+    _commit_in(ltree, "notes/proof.txt", "proof\n", "proof")
+    rc, out, err = sr("close", "P3", "--proof", "notes/proof.txt", "--premise", "holds",
+                      "--premise-read", "README.md", "--reason", "done", cwd=ltree,
+                      session="S-LONE")
+    ok("a Crawler that dispatched nothing closes with no child warning",
+       rc == 0 and "--leave-children" not in err and "child" not in err.lower(),
+       (rc, err[-400:]))
+
+
+def test_the_slim_orchestrator_can_verify_and_integrate():
+    group("The slim orchestrator (writes docs/tool/.showrunner/.game_loop/*.md only) can read, "
+          "verify and integrate — and is refused feature code, in main and in a Crawler's tree")
+    from showrunner import roles as R
+    from showrunner import writeguard as W
+    if not have("git"):
+        skip("the slim-orchestrator group", "git is not installed")
+        return
+    cfg, home, sr, _w = _tier_world()
+    root = os.path.realpath(cfg.root)
+    sr("role", "claim", "owner", "--who", "lead-a", session="S-A", campaign="alpha")
+    rc, out, err = sr("worktree", "register", "--write-guard", session="S-A", campaign="alpha")
+    ok("the write guard is REGISTERED for this test — a slim rule nothing enforces is prose",
+       rc == 0, (rc, out[-300:], err[-300:]))
+    sh(["git", "add", "-A"], root)
+    sh(["git", "commit", "-q", "-m", "register the write guard"], root, check=False)
+    doc = sr("whoami", "--porcelain", session="S-A", campaign="alpha")[1]
+    try:
+        doc = json.loads(doc)
+    except ValueError:
+        doc = {}
+    eq("...and the orchestrator resolves the slim role, claimed", doc.get("role"), "owner")
+
+    sr("add", "feature", "--id", "F1", session="S-A", campaign="alpha")
+    rc, _o, _e = sr("spawn", "F1", "--actor", "c", "--role", "worker", "--launch",
+                    "--child-session", "S-W", session="S-A", campaign="alpha")
+    if not eq("a worker Crawler is dispatched", rc, 0):
+        return
+    ctree = os.path.realpath(cfg.abspath(_entry(cfg, "alpha", "F1")["worktree"]))
+    _commit_in(ctree, "src/feature.py", "y = 2\n", "feature")
+
+    acfg = config.load(root, campaign="alpha")
+
+    def judge(tool, tool_input, cwd=root):
+        return _with_user_roles(home, lambda: W.verdict(acfg, "S-A", tool, tool_input, cwd=cwd))
+
+    scratch_out = os.path.join(root, ".showrunner", "campaigns", "alpha", "scratch", "out.txt")
+    cases = [
+        ("reads a Crawler's tree", "Bash", {"command": "cat %s/src/feature.py" % ctree}, True),
+        ("diffs a Crawler's branch", "Bash", {"command": "git -C %s diff main" % ctree}, True),
+        ("runs the suite, output to scratch", "Bash",
+         {"command": "python3 test/run.py > %s 2>&1" % scratch_out}, True),
+        ("runs integrate", "Bash", {"command": ".showrunner/bin/showrunner integrate"}, True),
+        ("writes its release note under .game_loop/", "Write",
+         {"file_path": os.path.join(root, ".game_loop", "notes", "release.md")}, True),
+        ("writes docs", "Edit", {"file_path": os.path.join(root, "docs", "guide.txt")}, True),
+        ("writes a markdown file at any depth", "Write",
+         {"file_path": os.path.join(root, "lib", "NOTES.md")}, True),
+        ("edits feature code in MAIN", "Edit",
+         {"file_path": os.path.join(root, "src", "feature.py")}, False),
+        ("edits feature code in the CRAWLER's tree", "Edit",
+         {"file_path": os.path.join(ctree, "src", "feature.py")}, False),
+        ("routes a feature edit through Bash in the Crawler's tree", "Bash",
+         {"command": "echo z=3 > %s/src/feature.py" % ctree}, False),
+    ]
+    for label, tool, ti, want in cases:
+        got, msg = judge(tool, ti)
+        ok("the slim orchestrator %s: %s" % (label, "ALLOWED" if want else "REFUSED"),
+           got is want, msg)
+
+    # The integrate itself: the merge commit lands though the role may not write src/**.
+    _commit_in(ctree, "notes/p.txt", "p\n", "proof")
+    with open(os.path.join(root, "proof-F1.txt"), "w") as fh:
+        fh.write("proof\n")
+    gates.close_gate(acfg, new_graph(acfg), "F1", "proof-F1.txt", "done", premise="holds",
+                     premise_read="README.md")
+    rc, out, err = sr("integrate", session="S-A", campaign="alpha")
+    ok("the slim orchestrator's integrate lands the merge commit",
+       rc == 0 and os.path.exists(os.path.join(root, "src", "feature.py")),
+       (rc, out[-600:], err[-600:]))
+
+    # A conflict in feature code goes back to a Crawler, and integrate SAYS so.
+    sr("add", "conflict", "--id", "F2", session="S-A", campaign="alpha")
+    rc, _o, _e = sr("spawn", "F2", "--actor", "c", "--role", "worker", "--launch",
+                    "--child-session", "S-W2", session="S-A", campaign="alpha")
+    c2 = os.path.realpath(cfg.abspath(_entry(cfg, "alpha", "F2")["worktree"]))
+    _commit_in(c2, "src/feature.py", "y = 'crawler'\n", "crawler side")
+    _commit_in(root, "src/feature.py", "y = 'main'\n", "main side")
+    with open(os.path.join(root, "proof-F2.txt"), "w") as fh:
+        fh.write("proof\n")
+    gates.close_gate(acfg, new_graph(acfg), "F2", "proof-F2.txt", "done", premise="holds",
+                     premise_read="README.md")
+    rc, out, err = sr("integrate", session="S-A", campaign="alpha")
+    text = out + err
+    ok("a feature-code conflict is reported with NEXT: dispatch it back to a Crawler",
+       "NEXT:" in text and "goes back to a Crawler" in text, (rc, text[-900:]))
+    eq("...and the merge was aborted — main is clean",
+       sh(["git", "status", "--porcelain", "--untracked-files=no"], root).stdout.strip(), "")
+
+
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
     for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
@@ -24853,6 +25537,13 @@ def main():
                test_harness_installer_provenance, test_void_run, test_dispatch_guard,
                test_seat_and_whoami, test_crawler_seat_resolves_to_a_role,
                test_role_seat_verbs,
+               test_lead_for_scopes_a_role_to_a_repo,
+               test_the_roster_lists_every_role_that_applies,
+               test_the_fallback_banner_says_what_to_do_from_each_seat,
+               test_two_campaigns_each_with_its_own_lead,
+               test_a_crawler_leads_its_own_sub_campaign,
+               test_a_crawler_close_with_children_can_be_forced_to_warn,
+               test_the_slim_orchestrator_can_verify_and_integrate,
                test_close_resolves_paths_against_the_callers_tree,
                test_campaign_scoping,
                test_command_paths_resolves_literal_variables,

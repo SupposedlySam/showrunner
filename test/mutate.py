@@ -624,9 +624,9 @@ TARGETS = [
     # was watching. Its note claimed no coverage; measured, 35 assertions notice. The note was
     # years behind its own subject and sat in the same list as one that was accurate.
     ("mutual exclusion itself", "locks.Lock.acquire", "lib/showrunner/locks.py",
-     r"(    def acquire\(self, pid, who, session=None, wait=0, poll=1\.0, extra=None\):\n)",
+     r"(    def acquire\(self, pid, who, session=None, wait=0, poll=1\.0, extra=None, quiet_stale=False\):\n)",
      "        return True\n    def _neutered_acquire(self, pid, who, session=None, wait=0, "
-     "poll=1.0, extra=None):\n"),
+     "poll=1.0, extra=None, quiet_stale=False):\n"),
     # FIRST DEBT PAID FROM THE OWED QUEUE. Its exclusion read "SHOULD BE SWEPT, IS NOT YET --
     # doctor's harness lines would vanish and no assertion currently requires them", which is a
     # work item, not a decision. Three assertions now require those lines, so it can be swept

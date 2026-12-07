@@ -72,7 +72,13 @@ FALLBACK = "unassigned"
 ACQUIRE = ("claim", "assign")
 
 # The shape of a role, and the whole vocabulary showrunner has for one.
-FIELDS = ("acquire", "capacity", "reports_to", "may_create", "writes", "notes")
+FIELDS = ("acquire", "capacity", "reports_to", "may_create", "writes", "notes", "lead_for")
+
+# `lead_for` entries. "*" is the default lead, for every repo no other role names; a path is a
+# repo (every campaign in it); "<path>#<campaign>" is one campaign there, and "<path>#" is the
+# repo-wide campaign. User level only, like every other field: a project config cannot scope a
+# role, because scoping decides which role a session is told to claim.
+LEAD_ANY = "*"
 
 # The one seat whose assignment showrunner already records. Kept as config rather than code for
 # the same reason the roles themselves are: a taxonomy in the tool is a taxonomy its consumers
@@ -228,11 +234,29 @@ def validate(roles):
             if target not in roles:
                 out.append(("error", "role %r may_create %r, which is not a defined role"
                             % (name, target)))
+        lf = d.get("lead_for")
+        if lf is not None:
+            if not isinstance(lf, list) or not all(isinstance(x, str) and x for x in lf):
+                out.append(("error", "role %r has lead_for=%r; it must be a list of non-empty "
+                                     "strings: \"*\", a repo path, or \"<repo path>#<campaign>\""
+                            % (name, lf)))
+            elif lf and acq != "claim":
+                out.append(("error", "role %r has lead_for but acquire=%r — a lead role is the one "
+                                     "a session is told to CLAIM, so it must be acquire=claim"
+                            % (name, acq)))
         for key in d:
             if key not in FIELDS:
                 out.append(("warn", "role %r carries %r, which showrunner does not check or act "
                                     "on. Only %s mean anything here."
                             % (name, key, ", ".join(FIELDS))))
+
+    defaults = sorted(n for n, d in roles.items()
+                      if isinstance(d, dict) and isinstance(d.get("lead_for"), list)
+                      and LEAD_ANY in d["lead_for"])
+    if len(defaults) > 1:
+        out.append(("error", "%d roles carry lead_for \"*\" (%s); exactly one role may be the "
+                             "default lead, or every repo nobody named has two"
+                    % (len(defaults), ", ".join(defaults))))
 
     roots = [n for n, d in roles.items() if isinstance(d, dict) and not d.get("reports_to")]
     if not roots:
@@ -289,6 +313,163 @@ def roster(cfg):
         name = d[:-len(".lock")]
         state, holder = locks.Lock(root, name).state()
         out.append({"role": name, "state": state, "holder": holder or {}})
+    return out
+
+
+# ------------------------------------------------------------------- the lead role
+# WHICH ROLE LEADS HERE is a fact about the OPERATOR's roles and THIS repo, so it is answered from
+# the user-level file and the repo's identity, never from anything a session in the repo can edit.
+# Six owners in one survey each had to be told by hand which role to claim; the banner told the
+# rest to edit a seat mapping they did not need.
+def repo_keys(cfg):
+    """The paths that name THIS repo, realpath'd. Survives a worktree: both derive from the common
+    git dir (`cfg.root` is the main checkout from every linked tree), never from the cwd."""
+    root = os.path.realpath(cfg.root)
+    return {root, os.path.realpath(os.path.join(root, ".git"))}
+
+
+def _lead_match(entry, keys, campaign):
+    """How specifically one `lead_for` entry names this repo and campaign: 3 for this campaign,
+    2 for this repo, 1 for "*", 0 for elsewhere."""
+    if entry == LEAD_ANY:
+        return 1
+    path, sep, want = entry.partition("#")
+    if os.path.realpath(os.path.expanduser(path)) not in keys:
+        return 0
+    if not sep:
+        return 2
+    return 3 if want == (campaign or "") else 0
+
+
+def _lead_rank(cfg, d):
+    lf = d.get("lead_for") if isinstance(d, dict) else None
+    if not isinstance(lf, list):
+        return 0
+    keys = repo_keys(cfg)
+    return max([_lead_match(e, keys, cfg.campaign) for e in lf if isinstance(e, str)] or [0])
+
+
+_LEAD_WHY = {3: "lead role for this campaign", 2: "lead role for this repo",
+             1: "the default lead role (lead_for \"*\")"}
+
+
+def lead_role(cfg, defs):
+    """(role, why) — the role that leads this repo/campaign, or (None, why). Never raises.
+
+    The most specific `lead_for` wins: this campaign, then this repo, then "*". Two roles tied at
+    the top are reported rather than picked between silently; the first by name is returned so a
+    banner still has a command to print.
+    """
+    try:
+        ranked = sorted((-_lead_rank(cfg, d), n) for n, d in (defs or {}).items()
+                        if n != FALLBACK and _lead_rank(cfg, d))
+    except Exception as exc:                                    # noqa: BLE001
+        return None, "lead_for could not be evaluated (%s)" % exc
+    if not ranked:
+        return None, "no role's lead_for names this repo, and no role carries lead_for \"*\""
+    best, name = ranked[0]
+    why = _LEAD_WHY[-best]
+    tied = [n for r, n in ranked if r == best and n != name]
+    if tied:
+        why += " — TIED with %s at the same specificity; fix lead_for" % ", ".join(tied)
+    return name, why
+
+
+def applies_here(cfg, d):
+    """Does a role apply in this repo/campaign? A role with no lead_for applies everywhere; one
+    with lead_for applies only where an entry names this repo/campaign (or "*")."""
+    lf = d.get("lead_for") if isinstance(d, dict) else None
+    if not lf:
+        return True
+    return bool(_lead_rank(cfg, d))
+
+
+def _holders_of(cfg, role, claims=None):
+    """Roster entries whose lock is a seat of `role`."""
+    key = slug(role or "", 40)
+    return [e for e in (claims if claims is not None else roster(cfg))
+            if (e.get("role") or "").rsplit("#", 1)[0] == key]
+
+
+def applicable(cfg, session=None, defs=None):
+    """THE ROSTER AS A READER WANTS IT: every role that applies here, held or not. Returns
+    (rows, hidden). Read-only.
+
+    `roster` lists lock directories, so a role nobody had claimed yet did not exist on it, and a
+    session reading it could not tell an open lead seat from a role that is not defined. Each row
+    carries the role's capacity and its scope, whether it is the lead role here, and every holder
+    with who/session/pid/state and whether it is THIS session. `hidden` names roles that are
+    scoped by lead_for to other repos or campaigns, so leaving them out is said, not silent.
+    """
+    if defs is None:
+        defs, _problems = spec(cfg)
+    claims = roster(cfg)
+    lead, lead_why = lead_role(cfg, defs)
+    rows, hidden, seen = [], [], set()
+    for name in sorted(defs):
+        d = defs.get(name) or {}
+        if not isinstance(d, dict):
+            continue
+        held = _holders_of(cfg, name, claims)
+        if not applies_here(cfg, d) and not held:
+            hidden.append(name)
+            continue
+        seen.update(e.get("role") for e in held)
+        rows.append(_row(cfg, session, name, d, held, lead, lead_why))
+    # A CLAIM FOR A ROLE NO LONGER DEFINED is still a lock somebody holds; listed, never dropped.
+    for e in claims:
+        if e.get("role") not in seen:
+            name = (e.get("holder") or {}).get("role") or e.get("role", "").rsplit("#", 1)[0]
+            rows.append(_row(cfg, session, name, {}, [e], lead, lead_why, undefined=True))
+    return rows, hidden
+
+
+def _row(cfg, session, name, d, held, lead, lead_why, undefined=False):
+    holders = []
+    for e in held:
+        h = e.get("holder") or {}
+        holders.append({"seat": e.get("role"), "state": e.get("state"), "who": h.get("who"),
+                        "session": h.get("session") or None, "pid": h.get("pid"),
+                        "you": bool(session) and same_session(h.get("session"), session)})
+    return {"role": name, "acquire": d.get("acquire"), "capacity": d.get("capacity", 1),
+            "capacity_scope": "per campaign", "campaign": cfg.campaign,
+            "lead": name == lead, "lead_why": lead_why if name == lead else None,
+            "undefined": undefined, "holders": holders,
+            "held_by_you": any(x["you"] and x["state"] == locks.HELD for x in holders)}
+
+
+def render_applicable(cfg, rows, hidden):
+    """Lines for `role roster` without --json."""
+    where = cfg.campaign or "the repo-wide campaign"
+    out = ["roles that apply in %s of %s (defined in %s):"
+           % (("campaign %s" % cfg.campaign) if cfg.campaign else where,
+              os.path.basename(os.path.realpath(cfg.root)), USER_PATH)]
+    if not rows:
+        out.append("  none — no role is defined that applies here.")
+    for r in rows:
+        tags = []
+        if r["lead"]:
+            tags.append("LEAD — %s" % r["lead_why"])
+        if r["held_by_you"]:
+            tags.append("held by you")
+        if r["undefined"]:
+            tags.append("NOT DEFINED in roles.json any more")
+        out.append("  %s  [%s, %s %s]%s" % (r["role"], r["acquire"] or "?", r["capacity"],
+                                            r["capacity_scope"],
+                                            ("  " + "; ".join(tags)) if tags else ""))
+        live = [h for h in r["holders"] if h["state"] == locks.HELD]
+        if not r["holders"]:
+            out.append("      open — nobody holds it in %s" % where)
+        for h in r["holders"]:
+            out.append("      %s %s: %s (session %s, pid %s)%s"
+                       % (h["seat"], h["state"], h["who"] or "?",
+                          short_session(h["session"]) or "?", h["pid"] or "?",
+                          " — you" if h["you"] else ""))
+        if r["holders"] and not live:
+            out.append("      no live holder — the seat is claimable")
+    if hidden:
+        out.append("  %d role(s) not listed: their lead_for names other repos or campaigns (%s)."
+                   % (len(hidden), ", ".join(hidden)))
     return out
 
 
@@ -351,7 +532,7 @@ def _seat_lock(cfg, role, seat):
     return locks.Lock(_claims_root(cfg), "%s#%d" % (slug(role, 40), seat))
 
 
-def claim(cfg, role, session, pid=None, who=None, seat=0):
+def claim(cfg, role, session, pid=None, who=None, seat=0, quiet_stale=False):
     """Take an open seat. Returns (ok, holder). Exclusivity and liveness come from locks.Lock.
 
     THE PID IS DISCOVERED, NOT HANDED OVER, when the caller does not supply one — because a
@@ -367,6 +548,36 @@ def claim(cfg, role, session, pid=None, who=None, seat=0):
     with no liveness is not a weaker claim, it is a lock nothing can ever reclaim. `pid_basis`
     travels with the holder so a reader sees which fact the liveness rests on.
     """
+    lock = _seat_lock(cfg, role, seat)
+    # RELABEL IN PLACE. The holder asking again for the seat it holds is not a second claim; it
+    # is a new name for the same one. Before this the only way to change `who` was to release
+    # and re-claim, which opens a window in which anybody may take the seat.
+    state, h = lock.state()
+    if state == locks.HELD and session and same_session((h or {}).get("session"), session):
+        changed = bool(who) and who != (h or {}).get("who")
+        if changed:
+            lock.relabel(who)
+        out = dict(lock.holder() or {})
+        out.update({"relabeled": changed, "already_held": True})
+        return True, out
+    # ONE ROLE PER SESSION PER CAMPAIGN. Two roles in one campaign is one agent answering to
+    # two capacities at once, and nothing downstream can say which it is acting as: `_resolved`
+    # returns whichever claim it reads first. The same role in ANOTHER campaign is a different
+    # claims root and is allowed.
+    if session:
+        for entry in roster(cfg):
+            eh = entry.get("holder") or {}
+            if (entry.get("role") != lock.name and entry.get("state") == locks.HELD
+                    and same_session(eh.get("session"), session)):
+                return False, {"role": role, "refused": "one-role",
+                               "why": "this session already holds %s in %s — one role per "
+                                      "session per campaign. Release it first (`showrunner role "
+                                      "release %s`), or claim %s in another campaign."
+                                      % (entry.get("role"),
+                                         ("campaign %s" % cfg.campaign) if cfg.campaign
+                                         else "the repo-wide campaign",
+                                         eh.get("role") or entry.get("role", "").rsplit("#", 1)[0],
+                                         role)}
     basis = "supplied"
     if pid is None:
         pid, basis = session_pid()
@@ -374,9 +585,9 @@ def claim(cfg, role, session, pid=None, who=None, seat=0):
             return False, {"pid_basis": basis, "role": role,
                            "why": "no session process could be resolved, so this claim would "
                                   "have no liveness at all and was NOT taken"}
-    lock = _seat_lock(cfg, role, seat)
     ok = lock.acquire(pid, who or session or "?", session=session,
-                      extra={"role": role, "seat": str(seat), "pid_basis": basis})
+                      extra={"role": role, "seat": str(seat), "pid_basis": basis},
+                      quiet_stale=quiet_stale)
     return ok, lock.holder()
 
 
@@ -413,6 +624,63 @@ def crawler_leaf(cfg):
     working role -- otherwise `git worktree add` is a way to grant yourself one.
     """
     return crawler_leaf_detail(cfg)[0]
+
+
+def crawler_entry(cfg):
+    """The campaign record's entry for THIS worktree (or the scratch dir it names), or None."""
+    from . import campaign as _campaign
+    tree = getattr(cfg, "tree", None)
+    if not tree:
+        return None
+    if tree == os.path.realpath(cfg.root):
+        return scratch_owner(cfg)
+    try:
+        crawlers = _campaign.load(cfg).get("crawlers") or []
+    except Exception:                                           # noqa: BLE001
+        return None
+    here = os.path.basename(tree)
+    for c in crawlers:
+        if c.get("crawler") == here:
+            return c
+    return None
+
+
+# The verbs a Crawler runs AS A LEAD resolve to the campaign it leads; everything about its own
+# leaf (close, park, show, brief, its hooks) stays in the campaign that dispatched it.
+LEAD_VERBS = ("add", "spawn", "ready", "status", "reconcile", "integrate", "plan", "dep",
+              "list", "edit", "resume", "role claim", "role release", "role roster")
+
+
+def sub_campaign_name(parent, leaf):
+    """The campaign a Crawler on `leaf` leads: named from its own leaf, under its parent's."""
+    return "%s/%s" % (parent or "repo-wide", leaf)
+
+
+def lead_config(cfg):
+    """The config for the campaign THIS Crawler leads, or None when it is not a recorded Crawler.
+
+    DERIVED, NEVER DECLARED. Nothing a Crawler sets decides this: its tree is named by its
+    parent's record, so its sub-campaign is `<parent>/<leaf>` and its trunk is its own worktree.
+    The campaign it stands in comes from its session binding, which `spawn --launch` writes.
+    An explicit campaign, or SHOWRUNNER_CAMPAIGN, is an OVERRIDE and derives nothing: a launched
+    Crawler does not inherit that variable (`dispatch.crawler_env` drops it), so in a Crawler it
+    is set only on purpose, to read the parent campaign from inside the Crawler.
+    """
+    if getattr(cfg, "lead_of", None) or \
+            getattr(cfg, "campaign_source", None) in ("explicit", "environment"):
+        return None
+    entry = crawler_entry(cfg)
+    if not entry or not entry.get("leaf"):
+        return None
+    from . import config as _config
+    name = sub_campaign_name(cfg.campaign, entry["leaf"])
+    sub = _config.load(getattr(cfg, "here", None) or cfg.tree, campaign=name)
+    raw = entry.get("worktree") or ""
+    trunk = raw if os.path.isabs(raw) else os.path.join(cfg.root, raw)
+    sub.trunk = os.path.realpath(trunk) if raw else cfg.tree
+    sub.lead_of = {"parent": cfg.campaign, "leaf": entry["leaf"], "parent_cfg": cfg,
+                   "crawler": entry.get("crawler"), "branch": entry.get("branch")}
+    return sub
 
 
 def scratch_owner(cfg):
@@ -823,8 +1091,10 @@ def reseat_after_reload(cfg, session):
                         "%s is not what you want, release it from one of them."
                         % (entry.get("role"), recorded, holder.get("role") or entry.get("role")))
             role = holder.get("role") or entry.get("role")
+            # QUIET: the stale holder is this same session, and the line below says so. The
+            # generic "reclaiming stale lock" note read as an alarm about somebody else.
             ok, _ = claim(cfg, role, session, who=holder.get("who"),
-                          seat=int(holder.get("seat") or 0))
+                          seat=int(holder.get("seat") or 0), quiet_stale=True)
             if ok:
                 return ("RE-SEATED after a reload: %s was held by pid %s, which is gone, and "
                         "this session's id is the same — so the seat came back to you rather "
@@ -954,6 +1224,18 @@ def whoami(cfg, session=None):
                       cfg.campaign, _other or ""))
     if r["campaign"]:
         out.append("  campaign: %s" % r["campaign"])
+    # A CRAWLER STANDS IN TWO CAMPAIGNS and has to be told which verb answers in which: its own
+    # leaf is in the one that dispatched it, and whatever it dispatches goes into the one it
+    # leads. Derived from the record, so it is said only for a tree the record names.
+    if where == CRAWLER:
+        _entry = crawler_entry(cfg)
+        if _entry and _entry.get("leaf"):
+            out.append("  your leaf: %s in %s (close, park, show and your hooks answer there)"
+                       % (_entry["leaf"], cfg.campaign or "the repo-wide campaign"))
+            out.append("  you lead: %s (%s answer there; your children branch from your branch "
+                       "and integrate into it)"
+                       % (sub_campaign_name(cfg.campaign, _entry["leaf"]),
+                          ", ".join(LEAD_VERBS)))
 
     # WHAT THE CAMPAIGN IS DOING, before the seat manifest. The reported failure is an agent
     # several compactions deep that had lost which campaign it was on and stopped using the
@@ -991,17 +1273,7 @@ def whoami(cfg, session=None):
         for msg in r["ignored_seat_mappings"]:
             out.append("  SEAT MAPPING IGNORED: %s" % msg)
         if r["role"] == FALLBACK:
-            # THE VERDICT WITHOUT THE REMEDY IS WHY #84 WAS FILED. A session landing here is told
-            # it may write nothing and not told that a seat mapping is the documented way out, so
-            # the reporter read the roster, concluded two of four roles were unreachable, and
-            # filed an issue asking for a feature that already existed. `seat_roles` was in both
-            # front-door docs — mapping `crawler`, never `solo`, which is the seat a session in
-            # this position actually holds.
-            out.append("    TO GET A SEAT, the OPERATOR maps one in "
-                       "~/.config/showrunner/roles.json — not this repo:")
-            out.append('      {"seat_roles": {"%s": "<one of your roles>"}}' % r["seat"])
-            out.append("    A session cannot grant itself this, and that is the point of the "
-                       "file being outside the repo.")
+            out.extend(_fallback_remedy(cfg, session, where, sr))
         from .lease import write_guard_enforces
         _wg = write_guard_enforces(cfg)
         for label, line in enforced_lines(r["policy"], write_guard=_wg):
@@ -1039,6 +1311,70 @@ def whoami(cfg, session=None):
     return out
 
 
+def _claimable_here(cfg, session, defs):
+    """Roles a session here could claim right now: acquire=claim, applying here, with a free seat."""
+    claims = roster(cfg)
+    out = []
+    for name in sorted(defs):
+        d = defs.get(name) or {}
+        if name == FALLBACK or not isinstance(d, dict) or d.get("acquire") != "claim":
+            continue
+        if not applies_here(cfg, d):
+            continue
+        live = [e for e in _holders_of(cfg, name, claims) if e.get("state") == locks.HELD
+                and not same_session((e.get("holder") or {}).get("session"), session)]
+        cap = d.get("capacity", 1) if isinstance(d.get("capacity", 1), int) else 1
+        if len(live) < cap:
+            out.append(name)
+    return out
+
+
+def _fallback_remedy(cfg, session, where, sr):
+    """What a session holding no role is told, by seat. Lines, never raises.
+
+    THE BANNER USED TO SAY ONE THING EVERYWHERE: have the operator map a seat in roles.json. For
+    an owner standing in the main checkout with a claimable lead role that was false — the
+    remedy was one `role claim` away — and six owners in one survey were sent to edit a file
+    they did not need. So the seat decides: the orchestrator seat gets the exact claim command,
+    a SOLO session is told that holding nothing is fine until there is parallel work, and the
+    seat mapping is offered only where no claimable role applies.
+    """
+    try:
+        defs, _problems = spec(cfg)
+        lead, lead_why = lead_role(cfg, defs)
+        claimable = _claimable_here(cfg, session, defs)
+    except Exception:                                           # noqa: BLE001
+        lead, lead_why, claimable = None, "", []
+    pick = lead if lead in claimable else (claimable[0] if len(claimable) == 1 else None)
+    out = ["    You hold no role until you claim or are assigned one."]
+    if where == SOLO:
+        out.append("    That is fine here until there is parallel work: the first `%s add "
+                   "<title>` starts a campaign, and a lead claims its role when it dispatches."
+                   % sr)
+        if pick:
+            out.append("    When you lead it:  %s role claim %s --who <your name>%s"
+                       % (sr, pick, ("   (%s)" % lead_why) if pick == lead else ""))
+        return out
+    if pick and where in (ORCHESTRATOR, CRAWLER, SOLO):
+        out.append("    CLAIM IT:  %s role claim %s --who <your name>%s"
+                   % (sr, pick, ("   — %s" % lead_why) if pick == lead else ""))
+        out.append("    (`--who` labels the seat for the roster; it is independent of "
+                   "`spawn --actor`, which names a Crawler's worktree.)")
+        return out
+    if claimable:
+        out.append("    Claimable here: %s — `%s role claim <role> --who <your name>`. "
+                   "`%s role roster` shows which is the lead and who holds what."
+                   % (", ".join(claimable), sr, sr))
+        return out
+    # NO CLAIMABLE ROLE APPLIES — only then is the seat mapping the way out (#84).
+    out.append("    No claimable role applies here, so TO GET A SEAT the OPERATOR maps one in "
+               "~/.config/showrunner/roles.json — not this repo:")
+    out.append('      {"seat_roles": {"%s": "<one of your roles>"}}' % where)
+    out.append("    A session cannot grant itself this, and that is the point of the file being "
+               "outside the repo.")
+    return out
+
+
 def _resolved(cfg, session, defs):
     """(role, how) — a held claim, else a seat the campaign record vouches for, else the fallback.
 
@@ -1063,6 +1399,22 @@ def _resolved(cfg, session, defs):
         holder = entry.get("holder") or {}
         if entry.get("state") == locks.HELD and same_session(holder.get("session"), session):
             return holder.get("role") or entry["role"], "claimed"
+
+    # THE CAMPAIGN A CRAWLER LEADS carries the role it was given in its parent. Its sub-campaign
+    # has no record naming its tree (the parent's does), so without this every verb it runs
+    # there would resolve the fallback — and a Crawler that could claim a role there could grant
+    # itself one its parent never gave it. The assignment is decided once, by the parent.
+    lead_of = getattr(cfg, "lead_of", None)
+    if lead_of and lead_of.get("parent_cfg") is not None:
+        role, how = _resolved(lead_of["parent_cfg"], session, defs)
+        return role, "%s; carried into %s, the campaign you lead" % (how, cfg.campaign)
+
+    # ASSIGNED BY THE RECORD. `spawn --role` writes the role into the Crawler's record entry, and
+    # the dispatcher's `may_create` had to name it — that is what `assign` was specified to mean.
+    entry = crawler_entry(cfg)
+    if entry and entry.get("role") in defs:
+        return entry["role"], ("assigned by the campaign record, which spawned this worktree's "
+                               "leaf %s as %s" % (entry.get("leaf"), entry["role"]))
 
     mapped, _problems = seat_roles(cfg)
     if mapped:
@@ -1103,4 +1455,4 @@ def _resolved(cfg, session, defs):
             if leaf:
                 return role, ("assigned by the campaign record, which names this worktree's "
                               "leaf %s" % leaf)
-    return FALLBACK, "fallback — nothing assigned or claimed this session"
+    return FALLBACK, "fallback — no role until you claim or are assigned one"

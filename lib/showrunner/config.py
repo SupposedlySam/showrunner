@@ -316,6 +316,14 @@ class Config:
         # checkout, and the seat resolves to `orchestrator`. `here` lets `roles.seat` see that
         # the directory is one the campaign record names for a Crawler.
         self.here = os.path.realpath(here) if here else None
+        # THE BRANCH THIS CAMPAIGN INTEGRATES INTO, as the checkout that has it out. The main
+        # checkout for every campaign an orchestrator runs; for the campaign a Crawler LEADS
+        # (see `roles.lead_config`) it is that Crawler's own worktree, so a grandchild branches
+        # from the Crawler's branch and `integrate` merges into it — never into main, which
+        # receives the work only when the parent integrates the Crawler as one leaf.
+        self.trunk = root
+        # Set only on a derived sub-campaign config: {"parent", "leaf", "parent_cfg", ...}.
+        self.lead_of = None
         # CAPTURED ONCE, NOT READ ON EVERY ACCESS. The first version resolved the campaign
         # lazily from the environment inside each path property, so a loaded Config changed its
         # answers when os.environ moved — two configs loaded for two campaigns both reported the

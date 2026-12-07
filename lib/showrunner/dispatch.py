@@ -33,9 +33,9 @@ import re
 import subprocess
 import uuid
 
-from . import campaign, locks
+from . import campaign
 from .util import (Refused, boot_token, die, eprint, now, pid_alive, pid_is_ours,
-                   process_started, rel, same_boot, same_session, short_session)
+                   process_started, rel, same_boot, short_session)
 
 # MEASURED, AND THE OPPOSITE OF WHAT I FIRST REASONED. This was `acceptEdits`, chosen because
 # bypassPermissions "is a wider door than the problem needs". The prediction was wrong: under
@@ -490,6 +490,13 @@ def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
                SHOWRUNNER_CRAWLER=session)
     for name in CRAWLER_ENV_DROPPED:
         env.pop(name, None)
+    # THE CAMPAIGN TRAVELS BY SESSION BINDING, NOT BY INHERITANCE. `spawn --launch` binds the
+    # child's session to the campaign that dispatched it before the process exists, and that
+    # binding is what its hooks read. An inherited SHOWRUNNER_CAMPAIGN outranks the binding, so
+    # a grandchild dispatched by a Crawler would inherit its GRANDPARENT's campaign, whose record
+    # does not name its tree — every write denied. Dropped, so that in a Crawler the variable
+    # is present only when somebody set it on purpose, which is what makes it an override.
+    env.pop("SHOWRUNNER_CAMPAIGN", None)
     if srcode_token is None:
         env.pop("SRCODE_TOKEN", None)
     elif srcode_token is not KEEP_TOKEN:
@@ -1228,20 +1235,14 @@ def may_dispatch(cfg, session, defs=None):
 
 
 def resolved_role(cfg, session, defs=None):
-    """(role, how) for this session. Assignment first, then a held claim, then the fallback.
-
-    ASSIGNMENT WINS, because a session holding one had its role decided before it existed and
-    must not be able to claim a different one (#40). Nothing writes assignments yet — `spawn`
-    does not record a role — so today this resolves through claims and the fallback, and saying
-    that plainly is better than implying a path that has no writer.
-    """
+    """(role, how) for this session — exactly what `whoami` announces (roles._resolved)."""
     from . import roles as _roles
     defs = defs if defs is not None else _roles.spec(cfg)[0]
-    for entry in _roles.roster(cfg):
-        holder = entry.get("holder") or {}
-        if entry.get("state") == locks.HELD and same_session(holder.get("session"), session):
-            return holder.get("role") or entry["role"], "claimed"
-    return _roles.FALLBACK, "fallback"
+    # ONE RESOLVER. This had its own copy — claims, then the fallback — and never read
+    # `seat_roles` or the record, so a session `whoami` announced as `campaign-lead` (mapped
+    # from its seat) was the fallback here, and `spawn --launch` refused it. Two statements of
+    # one policy, free to disagree; `roles._resolved` is the one `whoami` and the guards read.
+    return _roles._resolved(cfg, session, defs)
 
 
 DISPATCH_DENIED = """\
