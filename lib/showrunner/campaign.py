@@ -342,6 +342,80 @@ def content_in_base(cfg, branch, base, known=None):
     return rc == 0
 
 
+def _patch_id(cfg, patch):
+    """`git patch-id --stable` over `patch`: [(patch_id, commit_or_zeros)], or None on failure."""
+    rc, out, _ = run(["git", "patch-id", "--stable"], cwd=cfg.root, input=patch)
+    if rc != 0:
+        return None
+    pairs = []
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            pairs.append((parts[0], parts[1]))
+    return pairs
+
+
+def landed_as(cfg, branch, base, known=None, cache=None):
+    """Did this branch's WHOLE change land in `base` as one commit? {sha, subject} / False / None.
+
+    THE GROUND `content_in_base` CANNOT SEE. That one compares base's CURRENT bytes with the
+    branch's on the paths it touched, so a branch that was squash-merged and whose files main
+    then edited again reads False, and `gc` held its tree forever. Here the question is about
+    history instead of the present: the branch's diff from its merge-base has one patch-id, and
+    a commit in `merge-base..base` with the same patch-id IS that change, landed as one commit
+    (the shape a squash-merge leaves). Read-only and offline.
+
+    A squash edited at merge time carries a different patch-id and reads False; so does a branch
+    that never landed. That is the conservative direction: the tree is held.
+
+    None IS "CANNOT TELL" AND MUST NEVER LICENSE A REMOVAL: the branch is missing, any git call
+    failed, or the branch's diff is empty (patch-id prints nothing for an empty patch).
+
+    `cache` is a dict owned by the caller's pass. The `git log -p merge-base..base` it reads is
+    the expensive half, and every branch spawned off the same base shares a merge-base, so it is
+    computed once per (merge-base, base) rather than once per branch.
+    """
+    if not branch or not branch_exists(cfg, branch, known):
+        return None
+    try:
+        rc, mb, _ = git(["merge-base", base, branch], cwd=cfg.root)
+        mb = (mb or "").strip()
+        if rc != 0 or not mb:
+            return None
+        rc, diff, _ = git(["diff", "--no-color", "--no-ext-diff", mb, branch], cwd=cfg.root)
+        if rc != 0:
+            return None
+        mine = _patch_id(cfg, diff)
+        if not mine:
+            return None
+        pid = mine[0][0]
+        key = (mb, base)
+        ids = cache.get(key) if cache is not None else None
+        if ids is None:
+            rc, log, _ = git(["log", "-p", "--no-color", "--no-ext-diff", "--format=commit %H",
+                              "%s..%s" % (mb, base)], cwd=cfg.root)
+            if rc != 0:
+                return None
+            pairs = _patch_id(cfg, log)
+            if pairs is None:
+                return None
+            ids = {}
+            for p, sha in pairs:
+                ids.setdefault(p, sha)
+            if cache is not None:
+                cache[key] = ids
+        sha = ids.get(pid)
+        if not sha:
+            return False
+        rc, subject, _ = git(["log", "-1", "--format=%s", sha], cwd=cfg.root)
+        if rc != 0:
+            return None
+        return {"sha": sha, "subject": subject.strip()}
+    except (UnicodeDecodeError, OSError):
+        # A patch that is not text in the locale's encoding is a read that did not happen.
+        return None
+
+
 def is_empty(cfg, branch, base_sha, known=None):
     """Did this branch ever receive a commit?
 
@@ -572,8 +646,8 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
                           "unreadable answer must not license a delete. If this persists, `gc` "
                           "is holding everything for a reason you can fix: check `git "
                           "for-each-ref --contains` works in that tree")
-        elif not (f.get("merged") or f.get("content_in_base") or f.get("integrated_via")
-                  or f.get("integrated_pr")):
+        elif not (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                  or f.get("integrated_via") or f.get("integrated_pr")):
             # THE WORDING WAS FALSE FOR EVERY BRANCH-BACKED TREE, and the reporter was right to
             # say so: refs live in the SHARED store, so removing a worktree never removes its
             # branch, and the tree is not "the only remaining copy" of anything committed. A
@@ -600,11 +674,13 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
             row["why"] = ("merged into %s" % base if f.get("merged") else
                           "%s already carries every byte this branch changed (squash-merge)"
                           % base if f.get("content_in_base") else
+                          _landed_line(f["landed_as"], base) if f.get("landed_as") else
                           _pr_line(pr, base) if pr else
                           "its tip is an ancestor of %s's branch %s, which is %s"
                           % (via["crawler"] or "?", via["branch"],
                              "merged into %s" % base if via.get("merged") else
                              _pr_line(via["pr"], base) if via.get("pr") else
+                             _landed_line(via["landed_as"], base) if via.get("landed_as") else
                              "carried byte-for-byte by %s (squash-merge)" % base))
             take.append(row)
             continue
@@ -622,19 +698,22 @@ def _integrated_via_leaf(cfg, findings):
     commit on them is a commit on the integrated branch.
 
     LEAF TO LEAF, NO NETWORK. The other end must be a branch this pass already judged integrated
-    on its OWN evidence (`merged`, `content_in_base` True, or a merged PR `gc --online` proved),
-    never on this rule, so the judgment cannot chain off itself. A merged PR's head that no leaf
-    holds is consulted only under `--online` (prproof.py); offline such a tree stays HELD.
+    on its OWN evidence (`merged`, `content_in_base` True, `landed_as` a commit, or a merged PR
+    `gc --online` proved), never on this rule, so the judgment cannot chain off itself. A merged
+    PR's head that no leaf holds is consulted only under `--online` (prproof.py); offline such a
+    tree stays HELD.
 
     An ancestry query that fails answers nothing, and nothing is marked: a failed read never
     licenses a delete.
     """
     anchors = [f for f in findings
                if f.get("branch") and f.get("branch_exists")
-               and (f.get("merged") or f.get("content_in_base") is True or f.get("integrated_pr"))]
+               and (f.get("merged") or f.get("content_in_base") is True or f.get("landed_as")
+                    or f.get("integrated_pr"))]
     for f in findings:
-        if (f.get("merged") or f.get("content_in_base") or f.get("integrated_via")
-                or f.get("integrated_pr") or not f.get("branch_exists")):
+        if (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                or f.get("integrated_via") or f.get("integrated_pr")
+                or not f.get("branch_exists")):
             continue
         for a in anchors:
             if a["branch"] == f.get("branch"):
@@ -643,6 +722,7 @@ def _integrated_via_leaf(cfg, findings):
             if rc == 0:
                 f["integrated_via"] = {"crawler": a.get("crawler"), "branch": a["branch"],
                                        "merged": bool(a.get("merged")),
+                                       "landed_as": a.get("landed_as") or None,
                                        "pr": a.get("integrated_pr")}
                 break
 
@@ -651,8 +731,14 @@ def _held_only_unintegrated(cfg, f):
     """Would `reclaimable` hold this finding for no reason but not being integrated?"""
     return (f.get("worktree_exists") and not f.get("alive") and not f.get("orphans")
             and f.get("tree") == "clean"
-            and not (f.get("merged") or f.get("content_in_base") or f.get("integrated_via"))
+            and not (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                     or f.get("integrated_via"))
             and head_in_no_ref(cfg, cfg.abspath(f.get("worktree"))) is False)
+
+
+def _landed_line(landed, base):
+    return ('landed in %s as %s "%s" (same patch-id as the branch\'s whole change)'
+            % (base, landed["sha"][:12], landed["subject"]))
 
 
 def _pr_line(pr, base):
@@ -858,6 +944,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
     known = existing_branches(cfg)
     findings = []
     _cwds = [None]          # one process listing per call, and only if a dead tree needs it
+    _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass only
     for entry in data.get("crawlers", []):
         wt = cfg.abspath(entry.get("worktree"))
         scratch = cfg.abspath(entry.get("scratch"))
@@ -892,6 +979,10 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         # `waiting` past a consumer's probe timeout.
         f["content_in_base"] = (True if f["merged"] else
                                 content_in_base(cfg, entry.get("branch") or "", base, known))
+        # THE FOURTH GROUND, asked only when the cheaper two did not answer: a branch squash-merged
+        # and then edited again on base. `_landed` keeps the `git log -p` to one per merge-base.
+        f["landed_as"] = (None if f["merged"] or f["content_in_base"] is True else
+                          landed_as(cfg, entry.get("branch") or "", base, known, _landed))
         f["empty"] = is_empty(cfg, entry.get("branch") or "", entry.get("base_sha"), known)
         # What was DISPATCHED against what actually RAN. Imported here rather than at module
         # scope because dispatch imports campaign — the comparison lives with reconciliation,

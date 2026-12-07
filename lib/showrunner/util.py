@@ -712,7 +712,7 @@ def resolve_from_caller(cfg, given, cwd=None):
     return os.path.join(root, given), root
 
 
-def run(cmd, cwd=None, check=False, timeout=None, env=None):
+def run(cmd, cwd=None, check=False, timeout=None, env=None, input=None):
     """Run a command, returning (rc, stdout, stderr). Never raises on non-zero unless asked.
 
     A MISSING `cwd` IS NOT A NON-ZERO EXIT, and it used to escape as an exception. Python raises
@@ -739,7 +739,7 @@ def run(cmd, cwd=None, check=False, timeout=None, env=None):
     try:
         proc = subprocess.run(
             cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
-            env=env, shell=isinstance(cmd, str),
+            env=env, shell=isinstance(cmd, str), input=input,
         )
     except FileNotFoundError as exc:
         return 127, "", "command not found: %s" % (exc.filename or cmd)
