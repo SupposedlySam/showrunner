@@ -25296,6 +25296,11 @@ def test_a_crawler_leads_its_own_sub_campaign():
         print(out[-800:], err[-1500:])
         return
     gent = _entry(cfg, "alpha/P1", "G1")
+    # Asserted, not subscripted blind: a Crawler whose spawn resolves to its PARENT campaign
+    # records G1 there, and `gent["worktree"]` would CRASH the group rather than fail it.
+    if not ok("...and G1 is recorded in the sub-campaign alpha/P1", gent.get("worktree"),
+              gent):
+        return
     gtree = os.path.realpath(cfg.abspath(gent["worktree"]))
     gbranch = gent.get("branch")
     eq("the grandchild branches from the Crawler's branch HEAD, not from main",
@@ -25401,7 +25406,13 @@ def test_a_crawler_close_with_children_can_be_forced_to_warn():
         return
     ctree = os.path.realpath(cfg.abspath(_entry(cfg, "alpha", "P1")["worktree"]))
     sr("add", "child", "--id", "G1", cwd=ctree, session="S-CRAWLER")
-    new_graph(config.load(root, campaign="alpha/P1")).claim("G1", "g")
+    # Asserted, not assumed: a Crawler whose lead verbs stop resolving to <parent>/<leaf> adds
+    # G1 to the parent instead, and the claim below would CRASH the group rather than fail it.
+    sub_graph = new_graph(config.load(root, campaign="alpha/P1"))
+    if not ok("the Crawler's add landed in its own sub-campaign",
+              any(r.get("id") == "G1" for r in sub_graph.list()), ""):
+        return
+    sub_graph.claim("G1", "g")
     _commit_in(ctree, "notes/proof.txt", "proof\n", "proof")
     args = ["close", "P1", "--proof", "notes/proof.txt", "--premise", "holds",
             "--premise-read", "README.md", "--reason", "done"]

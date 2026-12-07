@@ -1469,6 +1469,47 @@ TARGETS = [
     ("the role roster", "roles.roster", "lib/showrunner/roles.py",
      r"(def roster\(cfg\):\n)",
      "    return []\ndef _neutered_roster(cfg):\n"),
+    # LEAD ROLES AND TIERS. Each answer below decides something a session is told or allowed,
+    # and each "nothing" is a state that reads as unconfigured rather than broken.
+    # No entry matching restores the survey's state: no role leads anywhere, so every owner is
+    # told to edit a seat mapping instead of being handed the one `role claim` they needed.
+    ("a lead_for entry naming this repo", "roles._lead_match", "lib/showrunner/roles.py",
+     r"(def _lead_match\(entry, keys, campaign\):\n)",
+     "    return 0\n"),
+    # Every entry matching as "*" erases specificity: a role that leads ANOTHER repo leads here
+    # too, and a campaign-specific lead ties with the default instead of beating it.
+    ("lead_for specificity", "roles._lead_match", "lib/showrunner/roles.py",
+     r"(def _lead_match\(entry, keys, campaign\):\n)",
+     "    return 1\n"),
+    ("the lead rank of one role", "roles._lead_rank", "lib/showrunner/roles.py",
+     r"(def _lead_rank\(cfg, d\):\n)",
+     "    return 0\n"),
+    # Empty sends the orchestrator seat back to the seat_roles remedy while a claimable role
+    # sits free — the banner bug lead-role-clarity fixed.
+    ("roles a session here could claim", "roles._claimable_here", "lib/showrunner/roles.py",
+     r"(def _claimable_here\(cfg, session, defs\):\n)",
+     "    return []\n"),
+    # None un-records every Crawler: its tree stops resolving to the Crawler role and its
+    # lead verbs stop resolving to the campaign it leads.
+    ("the record entry for this worktree", "roles.crawler_entry", "lib/showrunner/roles.py",
+     r"(def crawler_entry\(cfg\):\n)",
+     "    return None\n"),
+    # None makes a tiered Crawler's lead verbs run in its PARENT campaign: children are added
+    # there and integrate into main instead of the Crawler's branch.
+    ("the campaign a Crawler leads", "roles.lead_config", "lib/showrunner/roles.py",
+     r"(def lead_config\(cfg\):\n)",
+     "    return None\n"),
+    # Empty lets a leading Crawler close with children still open, handing its parent a branch
+    # that lacks their work — and the parent never looks inside the sub-campaign.
+    ("open children refusing a lead's close", "campaign.open_children",
+     "lib/showrunner/campaign.py",
+     r"(def open_children\(sub, graph=None\):\n)",
+     "    return []\n"),
+    # Reporting success without writing: `role claim --who` says the label changed and the
+    # roster keeps showing the old one.
+    ("relabelling a held lock in place", "locks.Lock.relabel", "lib/showrunner/locks.py",
+     r"(    def relabel\(self, who\):\n)",
+     "        return True\n"),
     # THE REFUSAL HAS TO BE AUDIBLE. Returning [] here is the shape a silent drop takes: the
     # project's roles are still correctly ignored, so nothing is granted and no escalation is
     # possible — the security property survives this mutant intact. What dies is the operator's
