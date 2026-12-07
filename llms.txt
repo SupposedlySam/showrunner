@@ -314,6 +314,18 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # Deliberately not a rollback: steering a stale claim to `reap` can propose closing chat
 # rooms belonging to another agent's Crawlers, sweeping far wider than the failure.
 #
+# DOCTOR PRINTS `<claude_bin> --version`. No comparison with the model: the CLI's own
+# refusal names the version it needs.
+#
+# SPAWN --LAUNCH AND RESUME WATCH THE FIRST TURN for up to dispatch.first_turn_seconds
+# (default 5; 0 = off). Exit with an error marker ("API Error", ...) in the session.log:
+# the line is printed, the leaf parked with it as the reason, exit 2. Output = producing.
+# Neither within the bound = "still running", exit 0 — a slow start is not a failure.
+#
+# A DEAD HOLDER (leaf in_progress, launched Crawler's process gone) is `dead` in `status`
+# and DEAD in `reconcile`, each with the log's last error line and `showrunner resume <id>`.
+# It is never "harness drifted (idle) ... Harmless" — that is for closed or parked leaves.
+#
 # A LEAF WHOSE ESTIMATE COLLIDES WITH A LIVE CLAIM IS REFUSED (exit 3). The estimate is
 # built from paths the brief names or declares, files carrying symbols it BACKTICKS, and
 # configured globs — that evidence blocks. Files reached only through a bare snake_case or

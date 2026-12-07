@@ -31,6 +31,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import uuid
 
 from . import campaign
@@ -640,6 +641,7 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
 
     log = os.path.join(cfg.abspath(record["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
+    offset = _log_size(log)
     try:
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
@@ -653,11 +655,13 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     # the OS will hand to somebody else, and `reap` acts on it.
     campaign.set_state(cfg, record["crawler"], "running", pid=proc.pid, dispatched_at=now(),
                        pid_started=process_started(proc.pid), restricted=record.get("restricted"))
+    first = confirm_first_turn(cfg, record["crawler"], proc, log, offset)
     return {"session": session_id, "model": model,
             "channel": channel if (chat_ok and _joined) else None,
             "restricted": record.get("restricted"),
             "joined": bool(_joined), "chat": chat_detail, "cmd": cmd, "pid": proc.pid, "log": rel(log, cfg.root),
-            "stop_gate": gate_detail if gate_ok else None, "launched": True}
+            "stop_gate": gate_detail if gate_ok else None, "launched": True,
+            "first_turn": first}
 
 
 def resume(cfg, entry, decision, prompt, dry_run=False):
@@ -696,6 +700,7 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
     srcode_token = crawler_srcode_token(cfg, wt)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
+    offset = _log_size(log)
     try:
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
@@ -706,8 +711,9 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
     campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, dispatched_at=now(),
                        pid_started=process_started(proc.pid), resumed_at=now(),
                        resumes=int(entry.get("resumes") or 0) + 1)
+    first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)
     return {"session": session_id, "model": model, "cmd": cmd, "pid": proc.pid,
-            "log": rel(log, cfg.root), "launched": True, "worktree": wt}
+            "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first}
 
 
 def observed_models(cfg, entry):
@@ -954,6 +960,97 @@ def lingering(entry, grace=LINGER_GRACE_SECONDS):
     if age < grace:
         return None
     return {"pid": pid, "seconds_since_finished": int(age)}
+
+
+# How long `spawn --launch` and `resume` watch a new session before handing back. A BOUND, not a
+# verdict: the costs are asymmetric the way LINGER_GRACE_SECONDS's are. Too short and a session
+# that dies on its first API call (a claude CLI too old for the model: `API Error: 400 ... version
+# 2.1.280 or newer is required`) is reported as dispatched, and nothing wakes anybody until a
+# human looks hours later. Too long holds the caller. A session still running at the bound is NOT
+# a failure — a slow start is normal — so the error is only ever in the direction of waiting a
+# few seconds more. `dispatch.first_turn_seconds` overrides it; 0 turns the watch off.
+FIRST_TURN_SECONDS = 5
+
+
+def first_turn_seconds(cfg):
+    value = dispatch_config(cfg).get("first_turn_seconds")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return FIRST_TURN_SECONDS
+    return value
+
+
+def _log_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def last_error_line(text):
+    """The LAST line of `text` carrying one of ERROR_MARKERS, stripped and capped, or None."""
+    for line in reversed((text or "").splitlines()):
+        low = line.lower()
+        if any(m.lower() in low for m in ERROR_MARKERS):
+            return line.strip()[:300]
+    return None
+
+
+def log_error(cfg, entry):
+    """The last error line in a Crawler's session.log, or None when there is none OR no log.
+
+    Callers print it beside a verdict that already says the process is gone; an absent line
+    means "nothing to quote", never "the session was healthy".
+    """
+    scratch = entry.get("scratch")
+    if not scratch:
+        return None
+    try:
+        with open(os.path.join(cfg.abspath(scratch), "session.log"), errors="ignore") as fh:
+            return last_error_line(fh.read()[-8000:])
+    except OSError:
+        return None
+
+
+def confirm_first_turn(cfg, crawler, proc, log, offset, seconds=None):
+    """Watch a just-started session for up to `seconds`: did it exit, or start producing?
+
+    Returns {"outcome": "exited" | "producing" | "pending" | "unwatched", "rc", "error",
+    "waited"}. `error` is the last API-error-shaped line the session wrote since `offset` (the
+    log is appended to, so a resume must not quote the previous run's error).
+
+    A DEAD FIRST TURN USED TO READ AS A DISPATCH. `spawn` printed the model, pid and rooms — the
+    whole checklist — and the process had already exited on `API Error: 400`. `status` called
+    the leaf claimed, `reconcile` called the idle tree harmless, and no close happened, so no
+    waker fired. The watch ends early on either signal: an exit, or the log growing with no
+    error in it. An exit whose new output carries an error is recorded on the Crawler as
+    `dispatch-failed` with the line, which is what the caller parks on.
+    """
+    seconds = first_turn_seconds(cfg) if seconds is None else seconds
+    if not seconds:
+        return {"outcome": "unwatched", "rc": None, "error": None, "waited": 0}
+    start = time.monotonic()
+    rc, error = None, None
+    while True:
+        rc = proc.poll()
+        error = None
+        try:
+            with open(log, "rb") as fh:
+                fh.seek(offset)
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        error = last_error_line(text)
+        waited = round(time.monotonic() - start, 1)
+        if rc is not None:
+            break
+        if text.strip() and error is None:
+            return {"outcome": "producing", "rc": None, "error": None, "waited": waited}
+        if waited >= seconds:
+            return {"outcome": "pending", "rc": None, "error": error, "waited": waited}
+        time.sleep(0.1)
+    if error:
+        campaign.set_state(cfg, crawler, "dispatch-failed", error=error, exit_code=rc)
+    return {"outcome": "exited", "rc": rc, "error": error, "waited": waited}
 
 
 def session_health(cfg, entry):

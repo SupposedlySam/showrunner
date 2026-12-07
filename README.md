@@ -539,6 +539,25 @@ because that tree may hold the only copy of real work. Deliberately not a rollba
 deliberately not a steer to `reap`, which can propose closing chat rooms belonging to another
 agent's Crawlers, sweeping far wider than the failure.
 
+**`doctor` prints the launch binary's version.** Beside the resolve check it runs
+`<claude_bin> --version` and prints the answer. It does not compare that version with the
+configured model; the CLI's own refusal is the authority on what it supports.
+
+**`spawn --launch` and `resume` watch the first turn.** After starting the session they wait up
+to `dispatch.first_turn_seconds` (default 5; 0 turns the watch off) for its session.log to grow
+or its process to exit. A session that exits with an `API Error` (or another error marker) in its
+log — a binary too old for the configured model, for one — has the line printed, the leaf parked
+with it as the reason, and the command exits 2. Output means it is producing; nothing within the
+bound prints "still running", because a slow start is not a failure, and the caller is never held
+past the bound.
+
+**A Crawler whose process is gone while its leaf is still claimed is DEAD, and said so.**
+`status` marks the leaf `dead` rather than `claimed`, with its pid, the last error line in its
+session.log, and the remedy `showrunner resume <id>`; it is not also steered to `reap`.
+`reconcile` prints a DEAD line under the tree's verdict with the same error and remedy, and a dead
+holder is never filed as harmless harness drift — that wording is kept for idle trees whose leaf
+is closed or parked.
+
 **Config is four layers, and only the middle one ships.** Each is overlaid on the one above:
 
 | | |
