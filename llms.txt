@@ -943,7 +943,8 @@ NAMES resolves, so `git worktree add` is not a way to grant yourself a role. And
 ships unmapped on purpose** — standing in the main checkout is a location, not a record, and
 authority by location is the failure this whole seam replaced. Map it yourself if you want it.
 
-Fields showrunner checks: `acquire`, `capacity`, `reports_to`, `may_create`, `writes`. `notes` is
+Fields showrunner checks: `acquire`, `capacity`, `reports_to`, `may_create`, `writes`,
+`lead_for`. `notes` is
 your prose and is announced as explicitly unchecked. `doctor` refuses a dangling `reports_to` or
 `may_create`, a `reports_to` cycle, an org with no root, nothing claimable at all, a fallback
 role that may create something — which would make the fallback a way around the policy — and a
@@ -988,6 +989,97 @@ for `Write|Edit|NotebookEdit` only is walked past by a heredoc. Announcing enfor
 perform is worse than announcing nothing, because it is the sentence that stops somebody
 checking.
 
+### SEAT vs ROLE
+
+Two different facts, and `whoami` prints both.
+
+- The **SEAT** is WHERE a session stands, derived and never chosen. `crawler` means a worktree, or
+  a scratch dir, that the campaign record names. `orchestrator` means the main checkout of a repo
+  whose campaign has recorded Crawlers. `solo` means the main checkout with no campaign started.
+  `unknown` means it could not tell.
+- The **ROLE** is WHAT a session may do: `writes`, `may_create` and `reports_to`. A session holds
+  a role by claiming one (`role claim`), by being assigned one (the campaign record, or
+  `seat_roles`), or not at all. With no role, it runs under the fallback.
+
+A seat never grants a role. Standing in the main checkout makes a session an orchestrator, not a
+lead. The lead is whoever claims the lead role. A session holds no role until it claims one or is
+assigned one, and `whoami` says which of three things to do:
+
+- **orchestrator seat, with a claimable role here:** the banner prints the exact
+  `showrunner role claim <role> --who <your name>` command, and says why that role (the lead
+  role for this repo or campaign).
+- **solo seat:** holding no role is fine until there is parallel work. The first
+  `showrunner add <title>` starts a campaign.
+- **anywhere no claimable role applies:** the operator maps the seat in `seat_roles`.
+
+Roles divide the work. A lead role that writes only `docs/**`, `tool/**`, `.showrunner/**`,
+`.game_loop/**` and `*.md` can still read any tree and diff, run the suite, integrate (the merge
+commit is git's, not a write the guard judges), and write its release note under `.game_loop/`.
+It is refused feature code in the main checkout and in every Crawler's tree. An owner who wants
+feature code written dispatches it. When a merge conflicts in feature code, integrate aborts and
+prints `NEXT:`: dispatch a Crawler to rebase that branch, then integrate again.
+
+### The lead role: `lead_for`
+
+`lead_for` names where a role is THE lead role. It is a list, and each entry is one of these:
+
+| entry | means |
+|---|---|
+| `"*"` | the default lead, for any repo no other role names; only one role may carry it |
+| `"/path/to/repo"` | the lead of every campaign in that repo |
+| `"/path/to/repo#name"` | the lead of campaign `name` in that repo |
+| `"/path/to/repo#"` | the lead of that repo's repo-wide campaign only |
+
+The most specific entry wins: a campaign beats a repo, and a repo beats `"*"`. Two roles tied at
+the top are reported as TIED in the roster and in the banner. The repo is matched on the common git dir,
+either the main checkout's path or its `.git`. So the lead does not change when you stand in a
+linked worktree. A role carrying `lead_for` must be `acquire: "claim"`, and it applies only where
+`lead_for` names. Elsewhere `role claim` refuses it and the roster lists it as hidden. A role
+without `lead_for` applies everywhere. Like every role field, `lead_for` is read from the user
+file only. A project config cannot scope a role.
+
+```json
+{"roles": {"owner":   {"acquire": "claim", "lead_for": ["*"], "may_create": ["worker"]},
+           "web-lead": {"acquire": "claim", "lead_for": ["/src/app#web"],
+                        "may_create": ["worker"]},
+           "worker":  {"acquire": "assign", "reports_to": "owner"}}}
+```
+
+### Tiers: a Crawler leads its own campaign
+
+A Crawler can lead a campaign of its own. The orchestrator gives it an assigned role:
+`spawn <leaf> --role <role>` records that role in the Crawler's entry. The dispatcher's
+`may_create` must name the role, and the role must be `acquire: "assign"`. Otherwise the spawn is
+refused before anything is created. A recorded Crawler cannot `role claim`, because its role is
+decided by its parent.
+
+The campaign a Crawler leads is DERIVED, never declared: it is `<parent>/<leaf>`
+(`repo-wide/<leaf>` under the repo-wide campaign). `whoami` prints both:
+
+```
+your leaf: P1 in alpha   (close, park, show and your hooks answer there)
+you lead:  alpha/P1      (add, spawn, ready, status, reconcile, integrate, plan, dep, list,
+                          edit, resume, role claim/release/roster answer there)
+```
+
+Inside a Crawler:
+
+- `close`, `park` and its other own-leaf verbs resolve to the parent.
+- The lead verbs resolve to the sub-campaign, and carry the role the parent assigned.
+- A child it spawns branches from the Crawler's branch.
+- `integrate` merges children into the Crawler's branch, never into main.
+- Main gets that work only when the parent integrates the Crawler.
+- The parent's `reconcile`, `gc` and `integrate` read only the parent's campaign, so they never
+  touch a child's leaves.
+
+`SHOWRUNNER_CAMPAIGN` is only an explicit override. A launched Crawler does not inherit it, so
+`SHOWRUNNER_CAMPAIGN=<parent> showrunner status` reads the parent from inside.
+
+A Crawler's `close` is REFUSED (exit 3) while a child is open: a leaf still in progress, or a
+branch not yet integrated into the Crawler's branch. Closing then would hand the parent a branch
+missing that work. `close --leave-children` closes anyway, and prints a warning naming each
+child.
+
 ### Getting a seat, and keeping it
 
 Each mode has one entry point. `assign` is read through `seat_roles`; `claim` is written by
@@ -1001,7 +1093,23 @@ showrunner role release campaign-lead
 
 `role claim` refuses a role declaring `acquire: "assign"`: its whole meaning is that whoever
 created the session decided, so taking it here would be self-nomination into a seat the model says
-cannot be self-nominated. That one is obtained by `seat_roles`.
+cannot be self-nominated. That one is obtained by `seat_roles`, or by the `spawn --role` that dispatched it.
+
+**One role per session per campaign.** A second `role claim` from a session that already holds a
+role in this campaign is REFUSED. Holding the same role, or another role, in a different campaign
+is fine, because capacity is counted per campaign.
+
+**The holder relabels in place.** `role claim <role> --who <new name>` from the session holding
+that seat changes the name and keeps the seat and pid. It prints `RELABELED`, or `ALREADY HELD`
+when the name is unchanged. `--who` labels the seat for the roster. It is independent of
+`spawn --actor`, which names a Crawler's worktree and branch.
+
+**`role roster` lists every role that applies here, held or not.** For each it shows the acquire
+mode, the capacity and its scope ("1 per campaign"), the campaign, whether it is the lead role for
+this repo/campaign, and every holder with who, session, pid and state. It marks "held by you". An
+open seat reads `open — nobody holds it`. Roles that `lead_for` scopes elsewhere are counted and
+named, never dropped silently. `role roster --all` emits the same rows as JSON, and `--json` emits
+the raw claims.
 
 **A CLAIM'S PID IS DISCOVERED, NOT HANDED OVER**, and this is the difference between a seat and a
 seat-shaped file. Liveness is a pid plus a boot token, so a claim keyed to the short-lived process

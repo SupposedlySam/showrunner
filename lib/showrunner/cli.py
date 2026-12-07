@@ -26,16 +26,26 @@ if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
     BOLD = DIM = RED = GRN = YEL = OFF = ""
 
 
-def _cfg(args, required=True, guard=False):
+def _cfg(args, required=True, guard=False, lead=False):
     """`guard=True` lets the resolver fall back to the checkout this code runs from (#74).
 
     ONLY the guards. A guard is asked about a tool call happening right now and has to answer;
     every other verb is asked a question it may refuse, and refusing beats answering about
     whichever repo the binary happens to live in. Making that anchor global made `ready` from a
     scratch directory quietly report on showrunner's own checkout, which the suite catches.
+
+    `lead=True` marks a verb a Crawler runs AS A LEAD (roles.LEAD_VERBS): from a worktree the
+    campaign record names, it resolves to the sub-campaign that Crawler leads, so its children
+    land in their own graph and record and never in its parent's. Never for a guard — a hook
+    judges the Crawler's own leaf, which lives in the parent.
     """
-    return config.load(required=required,
-                       fallback=package_root() if guard else None)
+    cfg = config.load(required=required,
+                      fallback=package_root() if guard else None)
+    if lead and not guard:
+        sub = roles.lead_config(cfg)
+        if sub is not None:
+            return sub
+    return cfg
 
 
 def _graph(cfg, readonly=False):
@@ -1071,7 +1081,7 @@ def cmd_doctor(args):
 
 # ----------------------------------------------------------------- status
 def cmd_status(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg, readonly=True)
     ready = g.ready()
     in_prog = [x for x in g.list(status=G.IN_PROGRESS) if not x.is_epic]
@@ -1174,7 +1184,7 @@ def _gc_nudge(cfg):
 
 # ------------------------------------------------------------------ graph
 def cmd_add(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     body = args.body or ""
     if args.body_file:
@@ -1218,7 +1228,7 @@ def _cited_prs(cfg, body):
 
 
 def cmd_dep(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     if getattr(args, "remove", False):
         # A WRONG EDGE HAD NO WAY BACK. `edit` exists because "the body IS the brief, so a wrong
@@ -1255,8 +1265,20 @@ def cmd_campaign(args):
     verb = getattr(args, "campcmd", None) or "show"
 
     if verb == "show":
-        print("campaign: %s" % (cfg.campaign or "(the repo-wide one)"))
+        _state = roles.campaign_state(cfg)
+        _started = bool(_state and _state["total"]) or bool(campaign.load(cfg).get("crawlers"))
+        if cfg.campaign:
+            print("campaign: %s%s" % (cfg.campaign, "" if _started else
+                                      " — none started (no leaves, no Crawlers yet)"))
+        else:
+            print("campaign: %s" % ("the repo-wide one" if _started else
+                                    "none started — no leaves and no Crawlers in this checkout; "
+                                    "the first `%s add <title>` starts one" % brief.sr_bin(cfg)))
         print("named by: %s" % (cfg.campaign_source or "nothing — this is the default"))
+        _sub = roles.lead_config(cfg)
+        if _sub is not None:
+            print("you lead: %s (add, spawn, ready, status, reconcile and integrate resolve "
+                  "there; they integrate into your branch)" % _sub.campaign)
         if session:
             bound = config.read_session_bindings(cfg.root).get(session)
             # "" IS A BINDING — the repo-wide campaign, chosen deliberately. `or "not bound"`
@@ -1317,7 +1339,7 @@ def cmd_campaign(args):
 
 
 def cmd_list(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     leaves = _graph(cfg, readonly=True).list(status=args.status)
     if args.json:
         print(json.dumps(leaves, indent=2, sort_keys=True))
@@ -1355,7 +1377,7 @@ def cmd_show(args):
 
 
 def cmd_ready(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     ready = _graph(cfg, readonly=True).ready()
     if args.json:
         print(json.dumps(ready, indent=2, sort_keys=True))
@@ -1470,6 +1492,7 @@ def cmd_unpark(args):
 def cmd_close(args):
     cfg = _cfg(args)
     g = _graph(cfg)
+    _close_order_check(cfg, args)
     leaf, notes = gates.close_gate(
         cfg, g, args.id, args.proof, args.reason, refuted=args.refuted,
         evidence=args.evidence, stale_proof_reason=args.stale_proof_reason,
@@ -1496,6 +1519,39 @@ def cmd_close(args):
     for n in notes:
         print("  %s%s%s" % (DIM, n, OFF))
     return 0
+
+
+def _close_order_check(cfg, args):
+    """A Crawler that LEADS may not close while its own children are unintegrated or live.
+
+    The parent integrates this Crawler's branch as ONE leaf and never reads the campaign it
+    led, so a close now would ship a branch missing its children's work and nobody upstream
+    could see that it was. Refused, with the list; `--leave-children` closes anyway and says so
+    loudly, for a lead that has decided the children's work is abandoned.
+    """
+    sub = roles.lead_config(cfg)
+    if sub is None:
+        return
+    try:
+        pending = campaign.open_children(sub)
+    except Exception as exc:                                        # noqa: BLE001
+        eprint("%sWARNING: could not read the campaign you lead (%s): %s — closing without "
+               "knowing whether your children's work reached your branch.%s"
+               % (YEL, sub.campaign, exc, OFF))
+        return
+    if not pending:
+        return
+    lines = "\n".join("    %s — %s" % (leaf, why) for leaf, why in pending)
+    if getattr(args, "leave_children", False):
+        eprint("%sWARNING: closing while %d child leaf/leaves in %s have not reached your "
+               "branch:\n%s\n  Your parent integrates your branch WITHOUT them.%s"
+               % (YEL, len(pending), sub.campaign, lines, OFF))
+        return
+    die("you lead %s, and %d child leaf/leaves there have not reached your branch:\n%s\n"
+        "Your parent integrates your branch as one leaf and never looks inside the campaign you "
+        "lead, so closing now ships it without them. Integrate them first (`%s integrate`), or "
+        "pass --leave-children to close anyway." % (sub.campaign, len(pending), lines,
+                                                     brief.sr_bin(cfg)), code=3)
 
 
 def cmd_stop_gate(args):
@@ -2131,7 +2187,7 @@ def cmd_whoami(args):
 # session resolved to the fallback whatever its roles said, and the only way to seat anything was
 # to import the library and call it from Python.
 def cmd_role_claim(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     defs, problems = roles.spec(cfg)
     for msg in problems:
         eprint("note: %s" % msg)
@@ -2148,9 +2204,43 @@ def cmd_role_claim(args):
         # into a seat the model says it cannot nominate itself for.
         die("role %r declares acquire=%r, so it cannot be claimed — it is assigned by whoever "
             "creates the session, through `seat_roles`" % (args.role, acquire), code=2)
+    if not roles.applies_here(cfg, defs[args.role]):
+        die("role %r is scoped by lead_for to %s, not to this repo/campaign — claiming it here "
+            "would make it the lead of something the operator did not name. `%s role roster` "
+            "lists the roles that apply here."
+            % (args.role, ", ".join(defs[args.role].get("lead_for") or []), brief.sr_bin(cfg)),
+            code=2)
+
+    # A CRAWLER'S ROLE WAS DECIDED BY WHOEVER DISPATCHED IT. A recorded Crawler claiming here
+    # would either take its PARENT's lead seat out from under the session that dispatched it,
+    # or, in the campaign it leads, grant itself a role its parent never gave it. Its role in
+    # the campaign it leads is the one it carries from the parent (see `roles._resolved`).
+    lead_of = getattr(cfg, "lead_of", None)
+    entry = roles.crawler_entry(lead_of["parent_cfg"] if lead_of else cfg)
+    if entry:
+        die("this session is a Crawler (leaf %s in %s), so its role is ASSIGNED and it may not "
+            "claim one — not its parent's lead, and not a role in the campaign it leads%s. Its "
+            "role there is the one it was dispatched with; `%s whoami` names it."
+            % (entry.get("leaf"),
+               ("campaign %s" % lead_of["parent"]) if lead_of and lead_of.get("parent")
+               else ("campaign %s" % cfg.campaign) if (cfg.campaign and not lead_of)
+               else "the repo-wide campaign",
+               (" (%s)" % cfg.campaign) if lead_of else "", brief.sr_bin(cfg)), code=2)
 
     session = args.session or caller_session()
     ok, holder = roles.claim(cfg, args.role, session, pid=args.pid, who=args.who, seat=args.seat)
+    if not ok and holder.get("refused") == "one-role":
+        eprint("REFUSED: %s" % holder.get("why"))
+        return 1
+    if ok and holder.get("already_held"):
+        if holder.get("relabeled"):
+            print("RELABELED %s#%d: now held as %r (same session, same seat, same pid %s — no "
+                  "release, so nobody could take it in between)"
+                  % (args.role, args.seat, holder.get("who"), holder.get("pid")))
+        else:
+            print("ALREADY HELD %s#%d by this session as %r — nothing changed"
+                  % (args.role, args.seat, holder.get("who")))
+        return 0
     if not ok and holder.get("pid_basis") == "unresolved":
         print("showrunner: %s.\n  Nothing was claimed; that is said out loud rather than left to "
               "look like success." % holder.get("why"))
@@ -2172,7 +2262,7 @@ def cmd_role_claim(args):
 
 
 def cmd_role_release(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     ok, before = roles.release(cfg, args.role, pid=args.pid, seat=args.seat, force=args.force)
     if not ok:
         eprint("nothing to release: seat %s#%d is not held" % (args.role, args.seat))
@@ -2189,19 +2279,32 @@ def cmd_role_roster(args):
     the only way to SEE that was to call `roles.roster` from Python. A state nothing surfaces is
     a state nobody debugs.
     """
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     entries = roles.roster(cfg)
+    session = getattr(args, "session", None) or caller_session()
+    if getattr(args, "all", False):
+        # THE APPLICABLE ROSTER AS DATA: every role that applies here, held or not. A separate
+        # flag because `--json` alone is the claims list, a shape guards already parse.
+        rows, hidden = roles.applicable(cfg, session)
+        print(json.dumps({"campaign": cfg.campaign, "roles": rows, "hidden": hidden},
+                         indent=2, sort_keys=True, default=str))
+        return 0
     if args.json:
         print(json.dumps(entries, indent=2, sort_keys=True))
         return 0
+    rows, hidden = roles.applicable(cfg, session)
+    lead_of = getattr(cfg, "lead_of", None)
+    if lead_of:
+        print("you lead %s (your own leaf %s is in %s)"
+              % (cfg.campaign, lead_of.get("leaf"),
+                 lead_of.get("parent") or "the repo-wide campaign"))
+        role, how = roles._resolved(cfg, session, roles.spec(cfg)[0])
+        print("your role here: %s (%s)" % (role, how))
+    for line in roles.render_applicable(cfg, rows, hidden):
+        print(line)
     if not entries:
         print("no role seats have been claimed in this campaign.")
         return 0
-    for e in entries:
-        h = e.get("holder") or {}
-        print("%-24s %-6s pid %s (%s) basis %s" % (e["role"], e["state"], h.get("pid") or "-",
-                                                   h.get("who") or "-",
-                                                   h.get("pid_basis") or "-"))
     stale = [e["role"] for e in entries if e["state"] == locks.STALE]
     if stale:
         eprint("NOTE: %d seat(s) read STALE — the holder is proved dead, so `_resolved` skips "
@@ -2881,7 +2984,7 @@ def cmd_route(args):
 
 
 def cmd_plan(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg, readonly=True)
     ready = g.ready()
     if not ready:
@@ -3093,6 +3196,48 @@ def _live_collision_check(cfg, g, leaf, despite, rehearsing=False):
     print("%sACCEPTED A LIVE COLLISION on purpose (--despite-live %s):%s\n%s"
           % (YEL, ", ".join(sorted(named)), OFF, detail))
     return found
+
+
+def _trunk_branch(cfg):
+    """The branch checked out in this campaign's trunk (a leading Crawler's own branch)."""
+    trunk = getattr(cfg, "trunk", None) or cfg.root
+    rc, out, err = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=trunk)
+    name = (out or "").strip()
+    if rc != 0 or not name or name == "HEAD":
+        die("the campaign you lead integrates into %s, which has no branch checked out (%s) — a "
+            "child has nothing to branch from. Check out your leaf's branch there, or pass "
+            "--base." % (trunk, (err or out or "detached HEAD").strip()), code=2)
+    return name
+
+
+def _assigned_role_check(cfg, role, session):
+    """`spawn --role R`: R must be defined, assignable, and named by the dispatcher's may_create.
+
+    THE RECORD IS THE ASSIGNMENT, so writing a role into it is granting that role to whoever
+    sits in the tree. That is only the dispatcher's to give when its own role says it may create
+    that role — which is what `may_create` names. Checked whether or not `--launch` is passed,
+    because the record outlives this call and the session that later sits in the tree resolves
+    the role from it either way.
+    """
+    if not role:
+        return
+    defs, problems = roles.spec(cfg)
+    if problems or not defs:
+        die("--role %s needs role definitions, and %s" % (
+            role, ("they could not be read: %s" % problems[0]) if problems
+            else "none are defined at %s" % roles.USER_PATH), code=2)
+    d = defs.get(role)
+    if not isinstance(d, dict):
+        die("--role %s: no such role (known: %s)" % (role, ", ".join(sorted(defs))), code=2)
+    if d.get("acquire") != "assign":
+        die("--role %s: that role is acquire=%r, so a session CLAIMS it; only an acquire=assign "
+            "role is given by the dispatcher" % (role, d.get("acquire")), code=2)
+    mine, how = dispatch.resolved_role(cfg, session, defs)
+    may = (defs.get(mine) or {}).get("may_create") or []
+    if role not in may:
+        die("--role %s: your role %s (%s) may_create %s, which does not name %s — a dispatcher "
+            "assigns only what its own role may create"
+            % (role, mine, how, ", ".join(may) if may else "nothing", role), code=3)
 
 
 def _implicit_base_check(cfg, leaf, report, rehearsing=False):
@@ -3367,7 +3512,7 @@ def _child_session_check(cfg, child, caller, rehearsing=False):
 
 
 def cmd_spawn(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     leaf = g.show(args.id)
     if not args.no_claim:
@@ -3403,6 +3548,13 @@ def cmd_spawn(args):
     # project naming its base once, so it counts as explicit — the implicit-base refusals exist
     # for the base nobody chose.
     _configured = (cfg.get("spawn") or {}).get("default_base") if hasattr(cfg, "get") else None
+    _trunk = getattr(cfg, "trunk", None) or cfg.root
+    if getattr(cfg, "lead_of", None) and args.base is None:
+        # A CRAWLER'S CHILD BRANCHES FROM THAT CRAWLER'S BRANCH. Not from the main checkout's
+        # HEAD and not from `spawn.default_base`: the campaign it is being dispatched into
+        # integrates into the Crawler's branch, so that is the only base its work can merge
+        # back onto. A decision derived from the record, so it counts as explicit.
+        _configured = _trunk_branch(cfg)
     _base = args.base or _configured or "HEAD"
     base_seen = worktree.base_report(cfg, g, leaf, _base,
                                      explicit=args.base is not None or bool(_configured))
@@ -3443,6 +3595,8 @@ def cmd_spawn(args):
             else:
                 die(msg, code=3)
 
+    _assigned_role_check(cfg, getattr(args, "role", None), args.session or caller_session())
+
     _child_session_check(cfg, getattr(args, "child_session", None),
                          args.session or caller_session(),
                          rehearsing=bool(getattr(args, "dry_run", False)))
@@ -3474,6 +3628,9 @@ def cmd_spawn(args):
     record = worktree.spawn(cfg, leaf, actor=args.actor, base=_base,
                             branch=args.branch, sparse=getattr(args, "sparse", None),
                             drift=drift)
+    if getattr(args, "role", None):
+        # THE RECORD IS THE ASSIGNMENT: written before the session exists, keyed to its tree.
+        record["role"] = args.role
     # THE ROOM IS OPENED HERE, BEFORE THE BRIEF, and that ordering is the whole fix. The
     # channel still has to be named before the brief is written — a room the agent is never
     # told about is one it never joins, indistinguishable from one that was never opened — but
@@ -3656,7 +3813,7 @@ def cmd_spawn(args):
 
 def cmd_resume(args):
     """Restart a stopped Crawler's recorded session in its existing worktree (#97)."""
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     crawlers = campaign.load(cfg).get("crawlers", [])
     # THE CRAWLER'S NAME IS ACCEPTED TOO (#108). Every watcher message names the Crawler, so the
@@ -3729,7 +3886,7 @@ def _path_args(values):
 
 
 def cmd_edit(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     body = args.body
     if args.body_file:
@@ -3833,7 +3990,7 @@ def _print_follow_up(cfg):
 
 
 def cmd_reconcile(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     findings = campaign.reconcile(cfg, _graph(cfg), base=args.base)
     if args.json:
         print(json.dumps(findings, indent=2, sort_keys=True))
@@ -4273,7 +4430,7 @@ def cmd_check(args):
 
 
 def cmd_integrate(args):
-    cfg = _cfg(args)
+    cfg = _cfg(args, lead=True)
     results, ok = campaign.integrate(cfg, _graph(cfg), base=args.base, only=args.only or None,
                                      dry_run=args.dry_run)
     if not results:
@@ -4289,6 +4446,8 @@ def cmd_integrate(args):
             print("    %s" % line)
         if r.get("detail"):
             print("    %s" % r["detail"].replace("\n", "\n    "))
+        if r.get("next"):
+            print("    NEXT: %s" % r["next"])
         if r.get("note"):
             print("    %s%s%s" % (YEL, r["note"], OFF))
     if not ok:
@@ -4702,6 +4861,9 @@ def build_parser():
               "showrunner close login-redirect --proof test/run.py --premise holds "
               "--premise-read lib/auth/redirect.py --reason 'the redirect keeps the query "
               "string'", worker=True)
+    s.add_argument("--leave-children", action="store_true",
+                   help="close although children in the campaign you lead have not reached "
+                        "your branch (refused without this; loud with it)")
     s.add_argument("id")
     s.add_argument("--proof")
     s.add_argument("--reason")
@@ -4924,6 +5086,9 @@ def build_parser():
     s.add_argument("--branch")
     s.add_argument("--pid", type=int)
     s.add_argument("--session", help="the calling session, for the may-dispatch check")
+    s.add_argument("--role", default=None,
+                   help="ASSIGN this acquire=assign role to the Crawler, written into the "
+                        "campaign record; your own role's may_create must name it")
     s.add_argument("--child-session",
                    help="pin the Crawler's session id; by default a launch mints a new one. "
                         "Refused when it is the caller's or a held seat's session")
@@ -5094,11 +5259,18 @@ def build_parser():
     t.add_argument("--force", action="store_true")
     t.set_defaults(func=cmd_role_release)
 
-    t = rsub.add_parser("roster", help="every seat, its state, and the liveness basis of its "
-                                       "holder — STALE is where a dead claim becomes visible")
-    _guide(t, "Use to see every role seat, who holds it, and whether that holder is still alive.",
-              "showrunner role roster --json")
-    t.add_argument("--json", action="store_true")
+    t = rsub.add_parser("roster", help="every role that applies here, held or not: capacity, "
+                                       "the lead role, each holder (who, session, pid, state) "
+                                       "and which is you — STALE is where a dead claim shows")
+    _guide(t, "Use to see which roles apply in this repo/campaign, which one is the lead, who "
+              "holds each, and whether that holder is still alive.",
+              "showrunner role roster")
+    t.add_argument("--json", action="store_true",
+                   help="the claims only, as a list (the shape guards parse)")
+    t.add_argument("--all", action="store_true",
+                   help="every applicable role, held or not, as JSON")
+    t.add_argument("--session", default=None,
+                   help="whose seats are 'yours' (default: this session)")
     t.set_defaults(func=cmd_role_roster)
 
     s = sub.add_parser("dispatch",

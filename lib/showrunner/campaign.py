@@ -197,7 +197,7 @@ def base_branch(cfg, base=None):
     """
     if base:
         return base
-    _rc, out, _err = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cfg.root)
+    _rc, out, _err = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=trunk(cfg))
     # Detached HEAD abbreviates to "HEAD", which is the honest answer and the one the callers
     # already handled; an empty read means git could not be asked, and "HEAD" is still the
     # closest true statement about where we stand.
@@ -2044,8 +2044,56 @@ def _resolve_only(entries, only):
     return wanted
 
 
+def trunk(cfg):
+    """The checkout whose branch this campaign integrates into (see config.Config.trunk)."""
+    return getattr(cfg, "trunk", None) or cfg.root
+
+
+def open_children(sub, graph=None):
+    """[(leaf, why)] — work in a campaign a Crawler leads that has not reached its branch yet.
+
+    A child is OPEN when its leaf is still in progress (live, or claimed and not closed), or
+    when its Crawler's branch holds commits the trunk's branch does not (closed but not
+    integrated). Either way, closing the leading Crawler now would hand its parent a branch
+    that lacks work its children did — and the parent never looks inside the sub-campaign.
+    """
+    from . import graph as _graph
+    out = []
+    try:
+        g = graph or _graph.open_graph(sub, readonly=True)
+        rows = {r.get("id"): r for r in g.list()}
+    except Exception:                                           # noqa: BLE001
+        rows = {}
+    for r in rows.values():
+        if (r.get("status") or "") == "in_progress":
+            out.append((r.get("id"), "in progress"))
+    base = base_branch(sub)
+    known = existing_branches(sub)
+    for c in load(sub).get("crawlers") or []:
+        leaf, branch = c.get("leaf"), c.get("branch")
+        if not branch or any(leaf == x for x, _ in out):
+            continue
+        merged = is_merged(sub, branch, base, known)
+        if merged is False:
+            out.append((leaf, "branch %s is not integrated into %s" % (branch, base)))
+    return out
+
+
+CONFLICT_NEXT = (
+    "The merge was aborted and nothing landed. A conflict in FEATURE code goes back to a Crawler: "
+    "dispatch one (`showrunner add` a leaf to rebase %(branch)s onto the integration branch and "
+    "resolve it, then `showrunner spawn <that leaf> --launch`) rather than hand-editing it here "
+    "— the integrator verifies and merges; Crawlers write code. Re-run integrate once that "
+    "branch is closed. (Leaf in conflict: %(leaf)s.) A conflict confined to docs or tooling your "
+    "role may write can be resolved in place.")
+
+
 def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
-    rc, out, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cfg.root)
+    # IN THE TRUNK, NOT ALWAYS THE MAIN CHECKOUT. For a campaign a Crawler leads, the trunk is
+    # that Crawler's worktree: its children merge into its branch, and main receives them only
+    # when the parent integrates the Crawler as one leaf. Every HEAD- and working-tree-relative
+    # git call below runs there; ref-only calls are the same from any tree of the repo.
+    rc, out, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=trunk(cfg))
     current = out.strip()
     base = base_branch(cfg, base)
 
@@ -2056,7 +2104,7 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
     # Only TRACKED modifications matter here: integration rewinds a failed merge with
     # `git reset --hard`, which would destroy those. Untracked files survive it, and
     # refusing over them would block every real repo that keeps local scratch around.
-    dirty_now = worktree.dirty(cfg.root, tracked_only=True)
+    dirty_now = worktree.dirty(trunk(cfg), tracked_only=True)
     if dirty_now:
         die("the integration checkout has %d uncommitted change(s) to tracked files. "
             "Integration rewinds a failed merge with `git reset --hard`, which would destroy "
@@ -2183,23 +2231,28 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
                            "different question. Restore its harness, or re-run the checks on "
                            "the merged result yourself and say so."]})
             return results, False
-        rc, before, _ = git(["rev-parse", "HEAD"], cwd=cfg.root)
+        rc, before, _ = git(["rev-parse", "HEAD"], cwd=trunk(cfg))
         before = before.strip()
         if dry_run:
             record({"crawler": entry["crawler"], "branch": branch, "status": "would-merge"})
             continue
 
-        rc, out, err = git(["merge", "--no-ff", "--no-edit", branch], cwd=cfg.root)
+        rc, out, err = git(["merge", "--no-ff", "--no-edit", branch], cwd=trunk(cfg))
         if rc != 0:
-            git(["merge", "--abort"], cwd=cfg.root)
+            git(["merge", "--abort"], cwd=trunk(cfg))
             record({"crawler": entry["crawler"], "branch": branch, "status": "conflict",
-                            "detail": (err or out).strip()[:2000]})
+                            "detail": (err or out).strip()[:2000],
+                            # WHO RESOLVES IT. A lead's role may be slim — it verifies and
+                            # integrates, and Crawlers write feature code — so a conflict in
+                            # feature code is not the integrator's to hand-edit.
+                            "next": CONFLICT_NEXT % {"branch": branch,
+                                                     "leaf": entry.get("leaf") or "?"}})
             return results, False
 
-        current_checks = gates.run_checks(cfg)
+        current_checks = gates.run_checks(cfg, cwd=trunk(cfg))
         ok, report = gates.compare_to_baseline(cfg, current_checks, baseline)
         if ok is False:
-            git(["reset", "--hard", before], cwd=cfg.root)
+            git(["reset", "--hard", before], cwd=trunk(cfg))
             record({"crawler": entry["crawler"], "branch": branch,
                             "status": "checks-failed-on-merged-result", "report": report})
             return results, False

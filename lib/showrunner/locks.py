@@ -185,10 +185,31 @@ class Lock:
             with open(os.path.join(self.dir, key), "w") as fh:
                 fh.write("%s\n" % val)
 
-    def acquire(self, pid, who, session=None, wait=0, poll=1.0, extra=None):
+    def relabel(self, who):
+        """Change the recorded `who` of a lock that is already held, in place. Returns bool.
+
+        The caller decides whether it may: this only rewrites the one display field, never the
+        pid, boot or session, so it cannot move a lock between holders and no liveness answer
+        changes. Written through a temporary file and a rename so a reader never sees a torn
+        name. False when the lock is not held at all.
+        """
+        if not os.path.isdir(self.dir):
+            return False
+        path = os.path.join(self.dir, "holder")
+        tmp = path + ".relabel.%d" % os.getpid()
+        with open(tmp, "w") as fh:
+            fh.write("%s\n" % who)
+        os.replace(tmp, path)
+        return True
+
+    def acquire(self, pid, who, session=None, wait=0, poll=1.0, extra=None, quiet_stale=False):
         """Take the lock, or return False. `wait` seconds of polling is NOT fair —
         there is no queue, so a starved waiter can lose repeatedly. Said out loud
-        because a fairness property nobody stated is one somebody will assume."""
+        because a fairness property nobody stated is one somebody will assume.
+
+        `quiet_stale` drops the "reclaiming stale lock" note, for the one caller that already
+        says what happened in its own words: a role re-seat after a window reload, where the
+        stale holder is the same session and the note read as an alarm about somebody else."""
         deadline = time.time() + max(0, wait)
         while True:
             os.makedirs(self.root, exist_ok=True)
@@ -206,8 +227,9 @@ class Lock:
             # acquire, mid-write, look like corruption.
             state, h = self.settled_state()
             if state == STALE:
-                eprint("note: reclaiming stale lock %r (holder pid %s, boot %s — not alive)"
-                       % (self.name, h.get("pid"), h.get("boot")))
+                if not quiet_stale:
+                    eprint("note: reclaiming stale lock %r (holder pid %s, boot %s — not alive)"
+                           % (self.name, h.get("pid"), h.get("boot")))
                 shutil.rmtree(self.dir, ignore_errors=True)
                 continue
 

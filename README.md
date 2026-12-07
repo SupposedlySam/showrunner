@@ -944,11 +944,71 @@ showrunner role release campaign-lead
 
 A role declaring `assign` is refused here — its meaning is that whoever created the session
 decided, so claiming it would be self-nomination into a seat the model says cannot be
-self-nominated; `seat_roles` is how that one is obtained. **A claim's pid is discovered, not handed
+self-nominated; `seat_roles`, or the `spawn --role` that dispatched it, is how that one is
+obtained. **A claim's pid is discovered, not handed
 over:** liveness is a pid plus a boot token, so a seat keyed to the short-lived process that made
 the call reports success and reads STALE the instant that call returns, and `whoami` announces the
 fallback again. `lock acquire` warns about exactly this. A pid that cannot be resolved is refused rather than recorded, because a claim
 with no liveness is not a weaker claim — it is a lock nothing can ever reclaim.
+
+**One role per session per campaign; the holder relabels in place.** A second `role claim` from a
+session that already holds a role in this campaign is refused. The same role in another campaign
+is fine, because capacity is counted per campaign. `role claim <role> --who <name>` from the
+holder changes the label and keeps the seat (`RELABELED`). `--who` labels a seat for the roster,
+and `spawn --actor` names a Crawler's worktree and branch. The two are independent.
+
+**`role roster` lists every role that applies here, held or not.** Each row gives the capacity
+and its scope (`1 per campaign`), the campaign, whether it is the lead role for this repo or
+campaign, each holder with who and session, and `held by you`. An open seat says so, and roles
+scoped elsewhere are counted, not dropped. `role roster --all` emits the rows as JSON.
+
+**SEAT vs ROLE.** The seat is where a session stands, derived and never chosen: `crawler`,
+`orchestrator` (the main checkout of a campaign with recorded Crawlers), or `solo` (the main
+checkout, no campaign started; `campaign show` says `none started`). The role is what it may do.
+A seat never grants a role. A session holds none until it claims or is assigned one, and the
+banner says what to do from each seat. The orchestrator seat is shown the exact claim command for
+the lead role here. A solo session is told that holding nothing is fine until there is parallel
+work, and that the first `add` starts a campaign. The `seat_roles` remedy is offered only where no
+claimable role applies. A slim lead role (`writes` limited to `docs/**`, `tool/**`,
+`.showrunner/**`, `.game_loop/**`, `*.md`) still reads, diffs, runs the suite, integrates and
+writes its release note. It is refused feature code in main and in every Crawler's tree. An
+owner who wants feature code written dispatches it. A feature-code merge conflict goes back to a
+Crawler, and `integrate` prints that `NEXT:` step.
+
+**`lead_for` names the lead role.** It goes in the user roles file, and a project config cannot
+scope a role. Each entry is one of:
+
+- `"*"`: the default lead. Only one role may carry it.
+- a repo path: that repo's lead.
+- `"path#campaign"`: the lead of that one campaign. `"path#"` names the repo-wide campaign.
+
+The most specific entry wins. A tie is reported as TIED, never picked silently. The repo is
+matched on its common git dir, so the lead survives a linked worktree. A `lead_for` role must be
+`claim`, and outside the places it names, `role claim` refuses it.
+
+```json
+{"roles": {"owner":    {"acquire": "claim", "lead_for": ["*"], "may_create": ["worker"]},
+           "web-lead": {"acquire": "claim", "lead_for": ["/src/app#web"], "may_create": ["worker"]},
+           "worker":   {"acquire": "assign", "reports_to": "owner"}}}
+```
+
+**A Crawler can lead a campaign of its own.** `spawn <leaf> --role <role>` records an `assign`
+role in the Crawler's entry. The dispatcher's `may_create` must name that role, at every tier. A
+recorded Crawler cannot `role claim`.
+
+The campaign it leads is derived as `<parent>/<leaf>`. `whoami` prints `your leaf: X in P` and
+`you lead: P/X`:
+
+- The lead verbs resolve to the sub-campaign: `add`, `spawn`, `ready`, `status`, `reconcile`,
+  `integrate`, `plan`, `dep`, `list`, `edit`, `resume`, and `role claim`/`release`/`roster`.
+- `close`, `park` and its own-leaf verbs resolve to the parent.
+- `SHOWRUNNER_CAMPAIGN` is only an explicit override, and a launched Crawler does not inherit it.
+
+Its children branch from the Crawler's branch, and its `integrate` merges into that branch, never
+main. Main gets the work only when the parent integrates the Crawler. The parent's `reconcile`
+and `gc` leave the child's leaves alone. The Crawler's `close` is refused (exit 3) while a child
+has not reached its branch, and `--leave-children` closes anyway with a warning naming each
+child.
 
 **A guard cannot consume prose.** A hook author who needs the resolved role and can only read
 prose reimplements the resolver — and a copy drifts: a copy that does not resolve through
