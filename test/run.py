@@ -7626,8 +7626,17 @@ def test_a_crawler_that_dies_on_its_first_turn():
         ok("a drifted tree whose open leaf's Crawler is DEAD is not the idle-drift verdict",
            not f2.get("verdict", "").startswith("harness drifted (idle)") and f2.get("dead_holder"),
            f2)
+        ok("...and its dead_holder carries the log's last error line, word for word",
+           (f2.get("dead_holder") or {}).get("error") == API, f2)
         ok("...while a drifted tree whose leaf is PARKED keeps today's idle wording",
            f1.get("verdict", "").startswith("harness drifted (idle)"), f1)
+        # The non-event, paired: an entry with no session.log has no error to report.
+        ok("log_error reads the error line from a Crawler's scratch, and None where there is "
+           "no log",
+           (dispatch.log_error(c, {"scratch": (f2.get("dead_holder") and
+                                               _entry(cfg, None, "F2").get("scratch"))}),
+            dispatch.log_error(c, {"scratch": os.path.join(cfg.root, "no-such-scratch")}))
+           == (API, None), _entry(cfg, None, "F2"))
         import io
         buf, saved_out, cwd = io.StringIO(), sys.stdout, os.getcwd()
         sys.stdout = buf
