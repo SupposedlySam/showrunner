@@ -16424,6 +16424,208 @@ def test_a_dependency_can_be_removed():
        "success that did not happen", "nothing removed" in said, said[:200])
 
 
+def test_gc_sees_a_squash_main_edited_later():
+    group("`gc` reclaims a squash-merged branch whose files main edited again: the branch's whole "
+          "change landed as one commit, matched by patch-id (`landed_as`)")
+    if not have("git"):
+        skip("the landed_as group", "git is not installed")
+        return
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    home = tmpdir("landed-home")
+
+    def commit(tree, name, text, msg):
+        with open(os.path.join(tree, name), "w") as fh:
+            fh.write(text)
+        sh(["git", "add", "-A"], tree)
+        sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", msg], tree)
+
+    def leaf(lid):
+        rec = worktree.spawn(cfg, g.show(g.add(lid, leaf_id=lid)), actor=lid)
+        campaign.record_spawn(cfg, rec)
+        return rec, cfg.abspath(rec["worktree"])
+
+    def squash(branch, subject, extra=None):
+        sh(["git", "merge", "--squash", "-q", branch], cfg.root)
+        if extra:
+            # The squash is edited at merge time: the commit carries a change the branch did not.
+            with open(os.path.join(cfg.root, extra[0]), "w") as fh:
+                fh.write(extra[1])
+            sh(["git", "add", "-A"], cfg.root)
+        sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", subject],
+           cfg.root)
+        return sh(["git", "rev-parse", "HEAD"], cfg.root).stdout.strip()
+
+    cfg = make_repo()
+    g = new_graph(cfg)
+    la, la_wt = leaf("la1")             # the measured shape: squashed, then main edits it again
+    commit(la_wt, "a.txt", "a1\na2\n", "a")
+    commit(la_wt, "a2.txt", "second\n", "a second commit")
+    sq, sq_wt = leaf("sq1")             # squashed, untouched since: content_in_base answers
+    commit(sq_wt, "s.txt", "s\n", "s")
+    ed, ed_wt = leaf("ed1")             # squash edited at merge time
+    commit(ed_wt, "e.txt", "e\n", "e")
+    nl, nl_wt = leaf("nl1")             # never landed
+    commit(nl_wt, "n.txt", "n\n", "n")
+    gn, gn_wt = leaf("gn1")             # its branch is deleted while the tree stays
+    commit(gn_wt, "g.txt", "g\n", "g")
+    ea, ea_wt = leaf("ea1")             # the early leaf of a PR whose final leaf landed_as
+    commit(ea_wt, "x.txt", "v1\n", "v1")
+    fi, fi_wt = leaf("fi1")
+    sh(["git", "reset", "-q", "--hard", ea["branch"]], fi_wt)
+    commit(fi_wt, "x.txt", "v2\n", "v2")
+    em, em_wt = leaf("em1")             # no commits at all: an empty diff has no patch-id
+    nz, nz_wt = leaf("nz1")             # commits that cancel out: not merged, still an empty diff
+    commit(nz_wt, "z.txt", "z\n", "add z")
+    sh(["git", "rm", "-q", "z.txt"], nz_wt)
+    sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "drop z"], nz_wt)
+    # p1 lands, is reverted, and lands again inside p2 (p1 + q): both carry their own landed_as,
+    # and p1's tip is also an ancestor of p2. Its own ground answers, so it gets no via.
+    p1, p1_wt = leaf("pa1")
+    commit(p1_wt, "p.txt", "p\n", "p")
+    p2, p2_wt = leaf("pb1")
+    sh(["git", "reset", "-q", "--hard", p1["branch"]], p2_wt)
+    commit(p2_wt, "q.txt", "q\n", "q")
+
+    la_sha = squash(la["branch"], "Land a (#12)")
+    sq_sha = squash(sq["branch"], "Land s")
+    squash(ed["branch"], "Land e, edited", extra=("e.txt", "e\nreviewer fixup\n"))
+    fi_sha = squash(fi["branch"], "Land x (#14)")
+    squash(p1["branch"], "Land p")
+    sh(["git", "rm", "-q", "p.txt"], cfg.root)
+    sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "revert p"], cfg.root)
+    squash(p2["branch"], "Land p and q")
+    commit(cfg.root, "p.txt", "p\nedited on main\n", "main edits p")
+    commit(cfg.root, "a.txt", "a1\na2\nmain edited it after\n", "main edits a")
+    commit(cfg.root, "x.txt", "v3\n", "main edits x")
+    sh(["git", "checkout", "-q", "--detach", "main"], gn_wt)
+    sh(["git", "branch", "-D", gn["branch"]], cfg.root)
+    g.db.close()
+
+    # THE MEASURED SHAPE. The bytes moved on, so the byte ground cannot see it.
+    eq("a branch squash-merged and then edited on main is NOT content_in_base",
+       campaign.content_in_base(cfg, la["branch"], "main"), False)
+    eq("...and landed_as names the squash commit and its subject",
+       campaign.landed_as(cfg, la["branch"], "main"), {"sha": la_sha, "subject": "Land a (#12)"})
+    eq("a squash edited at merge time carries a different patch-id: landed_as is False",
+       campaign.landed_as(cfg, ed["branch"], "main"), False)
+    eq("a branch that never landed: landed_as is False",
+       campaign.landed_as(cfg, nl["branch"], "main"), False)
+    eq("a missing branch: landed_as is None, could not tell",
+       campaign.landed_as(cfg, gn["branch"], "main"), None)
+    eq("a branch with no change of its own: landed_as is None, not False",
+       campaign.landed_as(cfg, em["branch"], "main"), None)
+    eq("...nor a branch whose commits cancel out, which `merged` does not answer",
+       (campaign.is_merged(cfg, nz["branch"], "main"),
+        campaign.landed_as(cfg, nz["branch"], "main")), (False, None))
+    eq("a base git cannot resolve: landed_as is None",
+       campaign.landed_as(cfg, la["branch"], "no-such-base"), None)
+
+    # THE CACHE IS PER (merge-base, base) AND IS READ: a pre-seeded empty mapping answers False
+    # without the log, and a cold one is filled under that key.
+    mb = sh(["git", "merge-base", "main", la["branch"]], cfg.root).stdout.strip()
+    cache = {}
+    eq("with a cache, the answer is the same",
+       (campaign.landed_as(cfg, la["branch"], "main", cache=cache) or {}).get("sha"), la_sha)
+    eq("...and the patch-ids are cached under (merge-base, base)", sorted(cache), [(mb, "main")])
+    eq("...holding the landing commit",
+       list((cache.get((mb, "main")) or {}).values()).count(la_sha), 1)
+    eq("a cached mapping is what is consulted, not a fresh log",
+       campaign.landed_as(cfg, la["branch"], "main", cache={(mb, "main"): {}}), False)
+    # A decoy in the cache must be what comes back: an answer that differs from the log proves the
+    # cache was read, and a cache filled by one call proves it was kept for the next.
+    decoy = {k: {p: (sq_sha if c == la_sha else c) for p, c in v.items()}
+             for k, v in cache.items()}
+    eq("a cache filled by one call is what the next call reads",
+       (campaign.landed_as(cfg, la["branch"], "main", cache=decoy) or {}).get("sha"), sq_sha)
+    nl_mb = sh(["git", "merge-base", "main", nl["branch"]], cfg.root).stdout.strip()
+    nl_pid = (campaign._patch_id(cfg, sh(["git", "diff", "--no-color", "--no-ext-diff", nl_mb,
+                                          nl["branch"]], cfg.root).stdout) or [("?", "")])[0][0]
+    eq("a cache that says the never-landed branch landed is believed (the cache is the answer)",
+       (campaign.landed_as(cfg, nl["branch"], "main",
+                           cache={(nl_mb, "main"): {nl_pid: sq_sha}}) or {}).get("sha"), sq_sha)
+
+    take, held = campaign.reclaimable(cfg, new_graph(cfg), base="main")
+    took = {t["leaf"]: t.get("why") or "" for t in take}
+    kept = {h["leaf"]: h.get("why") or "" for h in held}
+    ok("`gc` takes the measured shape", "la1" in took, (sorted(took), kept))
+    ok("...and its why names the landing commit and the patch-id fact",
+       la_sha[:12] in took.get("la1", "") and "Land a (#12)" in took.get("la1", "")
+       and "patch-id" in took.get("la1", ""), took.get("la1"))
+    ok("...and does not call it a byte-match", "every byte" not in took.get("la1", ""),
+       took.get("la1"))
+    # (em1 is not here: a branch with no commits is an ancestor of base, so `merged` answers it.)
+    for lid in ("ed1", "nl1", "gn1"):
+        ok("%s is HELD" % lid, lid in kept and lid not in took, (sorted(took), sorted(kept)))
+    ok("the early leaf is taken through the final leaf's landing (landed_as anchors)",
+       "ea1" in took and fi["branch"] in took.get("ea1", ""), (sorted(took), kept.get("ea1")))
+    ok("...and its why names the landing commit, not a byte-match",
+       fi_sha[:12] in took.get("ea1", "") and "byte" not in took.get("ea1", ""),
+       took.get("ea1"))
+    ok("...and quotes the landing commit's subject and the patch-id fact",
+       "Land x (#14)" in took.get("ea1", "") and "patch-id" in took.get("ea1", ""),
+       took.get("ea1"))
+    ok("the final leaf itself is taken on its own landed_as", "fi1" in took
+       and fi_sha[:12] in took.get("fi1", ""), took.get("fi1"))
+
+    findings = {f["leaf"]: f for f in campaign.reconcile(cfg, new_graph(cfg), "main",
+                                                         record=False)}
+    eq("reconcile does not ask when content_in_base already answered",
+       ("landed_as" in findings["sq1"], findings["sq1"].get("landed_as")), (True, None))
+    eq("reconcile records the landing for the measured shape",
+       (findings["la1"].get("landed_as") or {}).get("sha"), la_sha)
+    eq("...False for the never-landed branch", findings["nl1"].get("landed_as"), False)
+    campaign._integrated_via_leaf(cfg, list(findings.values()))
+    ok("_integrated_via_leaf marks the early leaf via the landed_as anchor",
+       (findings["ea1"].get("integrated_via") or {}).get("branch") == fi["branch"],
+       findings["ea1"].get("integrated_via"))
+    eq("a leaf that landed, was reverted, and landed again inside a later leaf reads its own "
+       "landing", ((findings["pa1"].get("landed_as") or {}).get("subject"),
+                   (findings["pb1"].get("landed_as") or {}).get("subject")),
+       ("Land p", "Land p and q"))
+    ok("...and gets no via even though its tip is an ancestor of that anchor: its own ground "
+       "answered, so the via pass skips it",
+       findings["pa1"].get("integrated_via") is None, findings["pa1"].get("integrated_via"))
+    ok("_held_only_unintegrated is False for a landed_as leaf, so `--online` spends no call on it",
+       not campaign._held_only_unintegrated(cfg, findings["la1"]), findings["la1"])
+    for lid in ("fi1", "pa1", "pb1"):
+        ok("...nor for %s, which also landed as one commit" % lid,
+           not campaign._held_only_unintegrated(cfg, findings[lid]), findings[lid])
+    ok("...and True for the never-landed control",
+       bool(campaign._held_only_unintegrated(cfg, findings["nl1"])), findings["nl1"])
+
+    env = dict(os.environ, HOME=home)
+    env.pop("SHOWRUNNER_CAMPAIGN", None)
+    p = subprocess.run([sys.executable, exe, "snapshot", "--base", "main"], cwd=cfg.root,
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+    eq("`snapshot` exits 0 (%s)" % (p.stderr or "").strip()[-80:], p.returncode, 0)
+    try:
+        rows = {r.get("leaf"): r for r in json.loads(p.stdout).get("crawlers") or []}
+    except ValueError:
+        rows = {}
+    eq("the snapshot row carries landed_as for the measured shape",
+       (rows.get("la1") or {}).get("landed_as"), {"sha": la_sha, "subject": "Land a (#12)"})
+    ok("...null where a cheaper ground answered",
+       "landed_as" in (rows.get("sq1") or {}) and rows["sq1"]["landed_as"] is None,
+       rows.get("sq1"))
+    eq("...false for the never-landed branch", (rows.get("nl1") or {}).get("landed_as"), False)
+    eq("...the final leaf of a PR names its own landing commit",
+       ((rows.get("fi1") or {}).get("landed_as") or {}).get("sha"), fi_sha)
+    eq("...and a leaf that landed, was reverted, and landed again names its first landing",
+       ((rows.get("pa1") or {}).get("landed_as") or {}).get("subject"), "Land p")
+    ok("...null for a branch whose commits cancel out: nothing to match is not a no",
+       "landed_as" in (rows.get("nz1") or {}) and rows["nz1"]["landed_as"] is None,
+       rows.get("nz1"))
+    ok("...null for the missing branch",
+       "landed_as" in (rows.get("gn1") or {}) and rows["gn1"]["landed_as"] is None,
+       rows.get("gn1"))
+    eq("the snapshot row of the early leaf names the landed_as anchor it is integrated via",
+       ((rows.get("ea1") or {}).get("integrated_via") or {}).get("branch"), fi["branch"])
+    ok("...and a leaf whose own landed_as answered carries no via, though its tip is an "
+       "ancestor of a landed leaf's branch",
+       "integrated_via" in (rows.get("pa1") or {}) and rows["pa1"]["integrated_via"] is None,
+       rows.get("pa1"))
+
+
 def test_gc_sees_a_squash_merge():
     group("`gc` reclaimed 0 of 48 trees in a squash-merging repo, and the reason it printed was "
           "false (#79)")
@@ -25528,7 +25730,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

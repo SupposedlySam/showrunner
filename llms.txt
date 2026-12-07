@@ -379,9 +379,13 @@ showrunner gc                        # remove worktrees whose branch is MERGED a
                                      # judged against a non-default base says so. It also notes a
                                      # local branch ahead of the remote (unpushed integration).
                                      # INTEGRATED = ancestor of base, OR base carries every byte
-                                     # (squash), OR the tip is an ancestor of another leaf's
-                                     # branch integrated on one of those two (the early leaves of
-                                     # a squashed PR). The reclaim line names the rule. No PR
+                                     # (squash), OR the branch's whole change landed as one
+                                     # commit in base since the merge-base (same `git patch-id
+                                     # --stable`: a squash base later edited; the reclaim line
+                                     # names that commit), OR the tip is an ancestor of another
+                                     # leaf's branch integrated on one of those three (the early
+                                     # leaves of a squashed PR). The reclaim line names the
+                                     # rule. No PR
                                      # state, no network: a HELD tree whose upstream is pruned
                                      # `[gone]` says "possibly squash-merged; re-run with --online"
                                      # (shown only after a `fetch --prune`). A pre-fingerprint
@@ -457,10 +461,17 @@ unintegrated. A null means "could not tell", never "no":
 - `content_in_base`: the base already holds every byte the branch changed, which is how a
   squash-merge shows up (`merged` stays false). true when `merged` is. null when git could not
   answer, the branch is gone, or it changed nothing.
+- `landed_as`: `{sha, subject}` of the commit in the base, since the merge-base, whose
+  `git patch-id --stable` equals that of the branch's whole diff: the branch landed as that one
+  commit, which is how a squash-merge shows up after the base edited the same files again.
+  false when that was checked and no commit matched (including a squash edited at merge time).
+  null when `merged` or `content_in_base` already answered, or when it could not tell: the
+  branch is gone, git failed, or the branch changed nothing. `gc` treats a commit here as
+  integrated.
 - `branch_exists`: the recorded branch still exists locally.
-- `integrated_via`: `{crawler, branch, merged, pr}` of a leaf integrated on its own evidence
-  whose branch carries this one's tip (the early commits of a squashed PR), else null. The
-  same offline ancestry rule `gc` uses.
+- `integrated_via`: `{crawler, branch, merged, landed_as, pr}` of a leaf integrated on its own
+  evidence whose branch carries this one's tip (the early commits of a squashed PR), else null.
+  The same offline ancestry rule `gc` uses.
 - `integrated_pr`: always null here. Proving a merged PR no leaf holds is `gc --online`'s
   network call, and `snapshot` makes none.
 - `leaf_status`: the leaf's status in the graph, or `"unknown"` when the graph has no such leaf.

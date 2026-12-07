@@ -20,7 +20,7 @@ implementation also produces. Restraint is expensive to design and free to break
 This is a question to re-ask whenever a producer is added, so it is committed as a script
 rather than as a one-time result.
 
-    python3 test/mutate.py [--target NAME]
+    python3 test/mutate.py [--target NAME[|NAME...]]
 
 Not part of `test/run.py`: it runs the whole suite once per target and is far too slow to
 owe on every change. Run it when adding a producer, or when a restraint behaviour changes.
@@ -357,6 +357,88 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(def _integrated_via_leaf\(cfg, findings\):\n)",
      "    return None\ndef _neutered_integrated_via_leaf(cfg, findings):\n"),
+    # landed_as, the patch-id ground. Answering None restores the reported state exactly: a
+    # branch squash-merged and then edited again on main reads unintegrated, and `gc` holds it
+    # forever (16 of 24 trees in the measured checkout).
+    ("did the branch land as one commit", "campaign.landed_as", "lib/showrunner/campaign.py",
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None\):\n)",
+     "    return None\ndef _neutered_landed_as(cfg, branch, base, known=None, cache=None):\n"),
+    # NOT A STUB — the detector that fires on everything. Only the held controls (a squash edited
+    # at merge time, a branch that never landed, a missing branch) can kill it.
+    ("landed_as matching every branch", "campaign.landed_as", "lib/showrunner/campaign.py",
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None\):\n)",
+     "    return {'sha': '0' * 40, 'subject': 'mutant'}\n"
+     "def _neutered_landed_as(cfg, branch, base, known=None, cache=None):\n"),
+    # "could not tell" folded into "no": a missing branch reads as checked-and-unmatched.
+    ("landed_as: a missing branch reads False", "campaign.landed_as",
+     "lib/showrunner/campaign.py",
+     r"(rather than once per branch\.\n    \"\"\"\n    if not branch or not branch_exists"
+     r"\(cfg, branch, known\):\n        return )None",
+     "False"),
+    # ...and an empty diff, which has no patch-id at all, reads as checked-and-unmatched.
+    ("landed_as: an empty diff reads False", "campaign.landed_as", "lib/showrunner/campaign.py",
+     r"(        if not mine:\n            return )None",
+     "False"),
+    # The cache ignored: correct answers, one `git log -p` per branch instead of per merge-base.
+    ("landed_as: the per-pass cache is read", "campaign.landed_as",
+     "lib/showrunner/campaign.py",
+     r"(        ids = cache\.get\(key\) if cache is not None else None\n)",
+     "        ids = None\n"),
+    ("landed_as: the per-pass cache is filled", "campaign.landed_as",
+     "lib/showrunner/campaign.py",
+     r"(        sha = ids\.get\(pid\)\n)",
+     "        cache is not None and cache.clear()\n"),
+    ("patch-ids of a patch", "campaign._patch_id", "lib/showrunner/campaign.py",
+     r"(def _patch_id\(cfg, patch\):\n)",
+     "    return None\ndef _neutered_patch_id(cfg, patch):\n"),
+    # reconcile: never asking, and asking when a cheaper ground already answered.
+    ("reconcile never asks landed_as", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(        f\[\"landed_as\"\] = \(None if )f\[\"merged\"\] or f\[\"content_in_base\"\] is True",
+     "True"),
+    ("reconcile asks landed_as past a cheaper ground", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r"(        f\[\"landed_as\"\] = \(None if )f\[\"merged\"\] or f\[\"content_in_base\"\] is True",
+     "False"),
+    # Each reclaim site with the fourth ground dropped from its condition.
+    ("gc: landed_as as a take ground", "campaign.reclaimable", "lib/showrunner/campaign.py",
+     r"(        elif not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
+     r"or f\.get\(\"landed_as\"\)\n",
+     "\n"),
+    # The landing reported as a byte-match: an operator can no longer tell the two grounds apart.
+    ("gc: the landed_as why line", "campaign.reclaimable", "lib/showrunner/campaign.py",
+     r"(                          % base if f\.get\(\"content_in_base\"\) else\n)"
+     r"                          _landed_line\(f\[\"landed_as\"\], base\) if f\.get\(\"landed_as\"\) "
+     r"else\n",
+     "                          \"%s already carries every byte this branch changed "
+     "(squash-merge)\" % base if f.get(\"landed_as\") else\n"),
+    ("gc: a via through a landed_as anchor's why", "campaign.reclaimable",
+     "lib/showrunner/campaign.py",
+     r"(                             _pr_line\(via\[\"pr\"\], base\) if via\.get\(\"pr\"\) else\n)"
+     r"                             _landed_line\(via\[\"landed_as\"\], base\) if "
+     r"via\.get\(\"landed_as\"\) else\n",
+     "                             # mutated\n"),
+    ("a landed_as leaf as a via anchor", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(               and \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) is True )"
+     r"or f\.get\(\"landed_as\"\)\n",
+     "\n"),
+    ("a landed_as leaf skips the via pass", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(        if \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
+     r"or f\.get\(\"landed_as\"\)\n",
+     "\n"),
+    ("the via record's landed_as", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(                                       \"landed_as\": )a\.get\(\"landed_as\"\) or None,\n",
+     "None,\n"),
+    ("gc --online skips a landed_as leaf", "campaign._held_only_unintegrated",
+     "lib/showrunner/campaign.py",
+     r"(            and not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
+     r"or f\.get\(\"landed_as\"\)\n",
+     "\n"),
+    ("snapshot row: landed_as", "cli.cmd_snapshot", "lib/showrunner/cli.py",
+     r'(                      "landed_as": f\.get\("landed_as"\),\n)',
+     '                      "landed_as": None,\n'),
     # #120. A snapshot row that drops a merge-state key restores the reported state: a viewer
     # cannot tell merged work from work waiting on review without calling `reconcile`, which
     # records. Each stub overrides one key with null (a later duplicate key wins in a dict
@@ -2310,9 +2392,10 @@ def all_functions():
 # returns the wrong shape can put a caller into a poll that never ends — `settled_state` and
 # `lock run` both wait on something — and without a deadline the sweep stops at that producer
 # forever, which reads to whoever started it as "still running" rather than as a result.
-# Generous on purpose: the whole suite runs in well under a minute here, so this only fires on
-# a genuine hang and never on a slow machine.
-SUITE_DEADLINE = 600
+# Generous on purpose, and still not generous enough everywhere: on a machine shared with other
+# sessions one suite run can take most of ten minutes, and then a mutant that only adds work
+# (an ignored cache) reads HUNG. `MUTATE_SUITE_DEADLINE` (seconds) raises it for such a run.
+SUITE_DEADLINE = int(os.environ.get("MUTATE_SUITE_DEADLINE") or 600)
 
 
 def run_suite(cwd):
@@ -2555,16 +2638,22 @@ def main():
     # KEY where the filter only ever read the label. Both are matched now, and matching zero
     # is an error rather than a quiet success — the whole point of this tool is that a check
     # which cannot fail is worse than no check.
+    # SEVERAL FILTERS, ONE BASELINE: `--target 'a|b'` sweeps what matches any of them. Each
+    # filter must match something on its own, so a typo in one is not hidden by the others.
+    wants = [w.lower() for w in only.split("|") if w] if only else []
+
+    def wanted(name, key, w=None):
+        return any(x in name.lower() or x in key.lower() for x in ([w] if w else wants))
+
     if only:
-        matched = [t for t in TARGETS + PAYLOAD_TARGETS
-                   if only.lower() in t[0].lower() or only.lower() in t[1].lower()]
-        if not matched:
-            print("--target %r matched no producer. Names and keys available:" % only)
-            for name, key, _r, _p, _s in TARGETS + PAYLOAD_TARGETS:
-                print("  %-34s %s" % (name, key))
-            return 1
+        for w in wants:
+            if not any(wanted(t[0], t[1], w) for t in TARGETS + PAYLOAD_TARGETS):
+                print("--target %r matched no producer. Names and keys available:" % w)
+                for name, key, _r, _p, _s in TARGETS + PAYLOAD_TARGETS:
+                    print("  %-34s %s" % (name, key))
+                return 1
     for name, _key, relpath, pattern, stub in TARGETS + PAYLOAD_TARGETS:
-        if only and not (only.lower() in name.lower() or only.lower() in _key.lower()):
+        if only and not wanted(name, _key):
             continue
         work = tempfile.mkdtemp(prefix="mutate-")
         tree = os.path.join(work, "s")

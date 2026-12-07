@@ -4206,13 +4206,15 @@ def cmd_snapshot(args):
         # nobody running `integrate`, so the verdict alone calls long-merged work unintegrated.
         # null is "could not tell" and never "no": `merged` is null when the branch is gone,
         # `content_in_base` (squash-merge detection) is null when git could not answer or the
-        # branch changed nothing, and `integrated_via` is null when no integrated leaf's branch
-        # carries this one's tip.
+        # branch changed nothing, `landed_as` (the branch's whole change landed as one commit,
+        # matched by patch-id) is null when a cheaper ground already answered or git could not,
+        # and `integrated_via` is null when no integrated leaf's branch carries this one's tip.
         "crawlers": [{"crawler": f["crawler"], "leaf": f["leaf"], "branch": f["branch"],
                       "verdict": f["verdict"], "alive": f["alive"], "blocked": f["blocked"],
                       "harness": f["harness"],
                       "merged": f.get("merged"),
                       "content_in_base": f.get("content_in_base"),
+                      "landed_as": f.get("landed_as"),
                       "branch_exists": f.get("branch_exists"),
                       "integrated_via": f.get("integrated_via"),
                       "integrated_pr": f.get("integrated_pr"),
