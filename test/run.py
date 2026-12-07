@@ -7533,6 +7533,166 @@ def test_launch_binary_and_failed_launch():
        "destructive sweep never appears", "nothing to reap" in reaped, reaped[:200])
 
 
+def test_a_crawler_that_dies_on_its_first_turn():
+    group("A Crawler that dies on its first turn is parked by spawn and reads as DEAD, not as "
+          "claimed or harmless")
+    if not have("git"):
+        skip("the first-turn group", "git is not installed")
+        return
+    from showrunner import cli as _cli, harness as _harness
+    API = ("API Error: 400 Claude Code 2.1.216 does not support this model; version 2.1.280 or "
+           "newer is required.")
+    d = tmpdir("first-turn")
+
+    def fake(name, body):
+        path = os.path.join(d, name)
+        with open(path, "w") as fh:
+            fh.write('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.216 (Claude Code)"; '
+                     'exit 0; fi\n' + body)
+        os.chmod(path, 0o755)
+        return path
+    dies = fake("dies", 'echo "%s"\nexit 1\n' % API)
+    quiet_exit = fake("quiet-exit", "exit 0\n")
+    sleeper = fake("sleeper", "exec sleep 30\n")
+
+    cfg = make_repo(files={"README.md": "seed\n", "src/f1.py": "a = 1\n",
+                           "src/f2.py": "b = 2\n", "src/f3.py": "c = 3\n"})
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    conf_path = os.path.join(cfg.root, ".showrunner", "config.json")
+    env = dict(os.environ, NO_COLOR="1")
+
+    def configure(binary, seconds):
+        with open(conf_path) as fh:
+            conf = json.load(fh)
+        conf.setdefault("dispatch", {}).update(claude_bin=binary, first_turn_seconds=seconds)
+        with open(conf_path, "w") as fh:
+            json.dump(conf, fh)
+
+    def run(*argv):
+        return subprocess.run([sys.executable, sr] + list(argv), cwd=cfg.root,
+                              capture_output=True, text=True, env=env)
+
+    def shown(leaf):
+        return json.loads(run("show", leaf).stdout or "{}")
+
+    # 1. SPAWN WATCHES THE FIRST TURN.
+    configure(dies, 10)
+    run("add", "dies at once", "--id", "F1", "--label", "backend", "--path", "src/f1.py")
+    p = run("spawn", "F1", "--actor", "me", "--launch")
+    ok("a session that exits on an API Error makes spawn exit NONZERO", p.returncode == 2,
+       (p.returncode, p.stderr[-400:]))
+    ok("...printing the CLI's own line, which is the authority on what went wrong",
+       API in p.stderr, p.stderr[-400:])
+    leaf = shown("F1")
+    ok("...and the leaf is PARKED with that line as its reason",
+       leaf.get("parked") == 1 and API in (leaf.get("park_reason") or ""), leaf)
+    ok("...and the Crawler's record says dispatch-failed, carrying the line",
+       _entry_state(cfg, "F1") == ("dispatch-failed", API), _entry_state(cfg, "F1"))
+
+    # 2. STATUS AND RECONCILE ON A DEAD HOLDER. The watch turned off (0), which is what a
+    # session that died after spawn returned looks like.
+    configure(dies, 0)
+    run("add", "dies unwatched", "--id", "F2", "--label", "backend", "--path", "src/f2.py")
+    p = run("spawn", "F2", "--actor", "me", "--launch")
+    eq("with the watch off, spawn returns as before", (p.returncode, p.stderr[-600:] if p.returncode else ""), (0, ""))
+    pid = _entry(cfg, None, "F2").get("pid")
+    for _ in range(100):
+        if not util.pid_alive(pid):
+            break
+        time.sleep(0.05)
+    st = run("status").stdout
+    line = next((ln for ln in st.splitlines() if " F2 " in ln), "")
+    ok("status calls the leaf DEAD rather than claimed", line.strip().startswith("dead"), st)
+    ok("...with its log's last error line and the resume remedy",
+       API.rstrip(".") in st and "showrunner resume F2" in st, st)
+    line1 = next((ln for ln in st.splitlines() if " F1 " in ln), "")
+    ok("...and the PARKED leaf is not called dead — a park is a deliberate pause",
+       line1.strip().startswith("parked"), st)
+    ok("...and the dead leaf is not ALSO counted as a stale claim steering to `reap`",
+       "stale claim" not in st, st)
+    rc = run("reconcile").stdout
+    ok("reconcile says DEAD, with the error line and the resume remedy",
+       "DEAD — leaf F2" in rc and API.rstrip(".") in rc and "showrunner resume F2" in rc, rc)
+    ok("...and no longer claims the dead Crawler's pid is alive",
+       "The pid is alive" not in rc, rc)
+
+    # 3. THE INCIDENT'S WORDING: a dead holder in a harness-drifted tree was "Harmless".
+    saved_check = _harness.check_tree
+    _harness.check_tree = lambda c, wt: ("drifted", "", False)
+    try:
+        c = config.load(cfg.root)
+        found = {f["leaf"]: f for f in campaign.reconcile(c, G.open_graph(c), base="main")}
+        f2, f1 = found.get("F2", {}), found.get("F1", {})
+        ok("a drifted tree whose open leaf's Crawler is DEAD is not the idle-drift verdict",
+           not f2.get("verdict", "").startswith("harness drifted (idle)") and f2.get("dead_holder"),
+           f2)
+        ok("...and its dead_holder carries the log's last error line, word for word",
+           (f2.get("dead_holder") or {}).get("error") == API, f2)
+        ok("...while a drifted tree whose leaf is PARKED keeps today's idle wording",
+           f1.get("verdict", "").startswith("harness drifted (idle)"), f1)
+        # The non-event, paired: an entry with no session.log has no error to report.
+        ok("log_error reads the error line from a Crawler's scratch, and None where there is "
+           "no log",
+           (dispatch.log_error(c, {"scratch": (f2.get("dead_holder") and
+                                               _entry(cfg, None, "F2").get("scratch"))}),
+            dispatch.log_error(c, {"scratch": os.path.join(cfg.root, "no-such-scratch")}))
+           == (API, None), _entry(cfg, None, "F2"))
+        import io
+        buf, saved_out, cwd = io.StringIO(), sys.stdout, os.getcwd()
+        sys.stdout = buf
+        os.chdir(cfg.root)
+        try:
+            _cli.cmd_reconcile(_cli.build_parser().parse_args(["reconcile"]))
+        finally:
+            os.chdir(cwd)
+            sys.stdout = saved_out
+        out = buf.getvalue()
+        harmless = next((ln for ln in out.splitlines() if "Harmless" in ln), "")
+        ok("the printed reconcile does not count the dead Crawler as harmless",
+           "me-f2" not in harmless and "DEAD — leaf F2" in out, out)
+        ok("...and still summarises the parked one as idle drift — the companion that shows the "
+           "summary line is produced at all", "me-f1" in harmless, out)
+    finally:
+        _harness.check_tree = saved_check
+
+    # 4. A SLOW START IS NOT A FAILURE.
+    configure(sleeper, 1)
+    run("add", "stays alive", "--id", "F3", "--label", "backend", "--path", "src/f3.py")
+    p = run("spawn", "F3", "--actor", "me", "--launch")
+    try:
+        eq("a session still running at the bound is not a failure", p.returncode, 0)
+        ok("...is not parked", not shown("F3").get("parked"), shown("F3"))
+        ok("...and says it is still running", "still running" in p.stdout, p.stdout[-300:])
+    finally:
+        _pid = _entry(cfg, None, "F3").get("pid")
+        if _pid and util.pid_alive(_pid):
+            os.kill(int(_pid), 15)
+
+    # 5. RESUME QUOTES ONLY ITS OWN RUN. The log is appended to, so F1's earlier API Error is
+    # still in it; a resumed session that exits cleanly must not be parked on that old line.
+    run("unpark", "F1")
+    configure(quiet_exit, 10)
+    p = run("resume", "F1")
+    eq("a resumed session that exits with no error of its own is not failed on the previous "
+       "run's line", p.returncode, 0)
+    ok("...and the leaf is not parked again", not shown("F1").get("parked"), shown("F1"))
+    configure(dies, 10)
+    p = run("resume", "F1")
+    ok("a resumed session that dies on an API Error exits nonzero and parks the leaf",
+       p.returncode == 2 and shown("F1").get("parked") == 1, (p.returncode, p.stderr[-300:]))
+
+    # 6. DOCTOR SHOWS THE VERSION.
+    configure(dies, 0)
+    doc = run("doctor").stdout
+    ok("doctor prints `<claude_bin> --version` beside the resolve line",
+       "dispatch.claude_bin --version: 2.1.216 (Claude Code)" in doc, doc[-600:])
+
+
+def _entry_state(cfg, leaf):
+    e = _entry(cfg, None, leaf)
+    return e.get("state"), e.get("error")
+
+
 def test_mutation_anchor_refusal():
     group("A mutation that does not apply must not read as a mutation that was tolerated")
 
@@ -25764,6 +25924,7 @@ def main():
                test_boot_token_does_not_drift,
                test_guard_entrypoints_agree,
                test_launch_binary_and_failed_launch,
+               test_a_crawler_that_dies_on_its_first_turn,
                test_mutation_anchor_refusal,
                test_borrowed_claims_are_marked,
                test_zero_inventory_matches_reality,

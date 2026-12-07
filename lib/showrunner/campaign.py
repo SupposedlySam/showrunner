@@ -545,6 +545,39 @@ def live(entry):
     return pid_is_ours(entry) is not False
 
 
+def latest_by_leaf(entries):
+    """The LAST Crawler entry recorded for each leaf: only that one can hold the leaf now."""
+    out = {}
+    for e in entries:
+        if e.get("leaf"):
+            out[e["leaf"]] = e
+    return out
+
+
+def is_dead_holder(entry, leaf_status, parked):
+    """A LAUNCHED Crawler whose leaf is still claimed and open, and whose process is gone.
+
+    Launched means a recorded pid: a Crawler spawned without --launch never had a process to
+    lose. Parked is excluded — a park is a deliberate pause and the claim survives on purpose.
+    Finished and retired entries are excluded: their leaf closing is what ended them.
+    """
+    return bool(entry.get("pid") and leaf_status == "in_progress" and not parked
+                and entry.get("state") not in ("finished", "retired") and not live(entry))
+
+
+def dead_holders(cfg, leaves):
+    """{leaf id: {crawler, pid, error}} for the in_progress leaves whose Crawler is dead."""
+    from . import dispatch as _dispatch
+    latest = latest_by_leaf(load(cfg).get("crawlers", []))
+    out = {}
+    for leaf in leaves:
+        e = latest.get(leaf["id"])
+        if e and is_dead_holder(e, leaf.get("status"), leaf.get("parked")):
+            out[leaf["id"]] = {"crawler": e.get("crawler"), "pid": e.get("pid"),
+                               "error": _dispatch.log_error(cfg, e)}
+    return out
+
+
 def tree_bytes(path):
     """Bytes under a tree, or None if it cannot be walked. None is NOT zero."""
     # `os.walk` DOES NOT RAISE ON A MISSING PATH — it yields nothing, so the naive version
@@ -945,6 +978,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
     findings = []
     _cwds = [None]          # one process listing per call, and only if a dead tree needs it
     _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass only
+    _latest = latest_by_leaf(data.get("crawlers", []))
     for entry in data.get("crawlers", []):
         wt = cfg.abspath(entry.get("worktree"))
         scratch = cfg.abspath(entry.get("scratch"))
@@ -1032,13 +1066,22 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
             f["harness"], f["harness_detail"], f["harness_mis_certified"] = None, "", False
 
         f = _shallow_tail(cfg, graph, entry, f, wt, record)
+        # A DEAD HOLDER, beside the verdict rather than in place of it: the ladder below already
+        # says ABANDONED for this case and `reap` keys on that. What it did not say is WHY it
+        # died, nor that `resume` is the remedy — and when the tree was also harness-drifted it
+        # said "harmless", which is the line that let two first-turn deaths sit for hours.
+        f["dead_holder"] = None
+        if (_latest.get(entry.get("leaf")) is entry and not f["blocked"]
+                and is_dead_holder(entry, f["leaf_status"], f["parked"])):
+            f["dead_holder"] = {"error": _dispatch.log_error(cfg, entry),
+                                "remedy": "`showrunner resume %s`" % entry.get("leaf")}
         if f["harness"] == "drifted" and (f["alive"] or f["blocked"]):
             # Louder than LIVE: this tree's gate is answering a different question than the
             # orchestrator's, so anything it certifies means less than it appears to.
             f["verdict"] = ("HARNESS DRIFTED (LIVE) — this Crawler's rules or its harness "
                             "scripts no longer match the project's; its commit gate owes "
                             "something else, and it is still working")
-        elif f["harness"] == "drifted":
+        elif f["harness"] == "drifted" and not f["dead_holder"]:
             # IDLE DRIFT IS INERT BY CONSTRUCTION (#66). The cost of drift is a refused commit
             # on finished work — which needs somebody still working in the tree. A closed leaf
             # with no live holder cannot pay it.

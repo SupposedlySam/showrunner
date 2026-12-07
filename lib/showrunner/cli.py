@@ -990,6 +990,22 @@ def cmd_doctor(args):
         bad += 1
     else:
         print("  %s dispatch.claude_bin resolves: %s" % (GRN + "ok   " + OFF, _cb_resolved))
+        # THE VERSION, SHOWN NOT JUDGED. A binary too old for the configured model resolves
+        # fine and then dies on every Crawler's first API call. Which versions serve which model
+        # is the CLI's to say, and it does, in its own error; this only makes a stale binary
+        # visible before a fan-out finds it.
+        try:
+            _v = subprocess.run([_cb_resolved, "--version"], capture_output=True, text=True,
+                                timeout=15)
+            _vt = ((_v.stdout or "").strip() or (_v.stderr or "").strip()).splitlines()
+            if _v.returncode == 0 and _vt:
+                print("  %s dispatch.claude_bin --version: %s" % (GRN + "ok   " + OFF, _vt[0][:120]))
+            else:
+                print("  %s dispatch.claude_bin --version exited %d: %s"
+                      % (YEL + "warn " + OFF, _v.returncode, (_vt or ["(no output)"])[0][:120]))
+        except (OSError, subprocess.SubprocessError) as exc:
+            print("  %s dispatch.claude_bin --version could not run: %s"
+                  % (YEL + "warn " + OFF, exc))
 
     # #22 — knowable from the config with nothing running, so it is worth saying here rather
     # than one Crawler at a time in the middle of a fan-out.
@@ -1091,10 +1107,22 @@ def cmd_status(args):
     for leaf in ready[:20]:
         d = lanes.route(cfg, leaf)
         print("  %sready%s  %-16s %-9s %s" % (GRN, OFF, leaf["id"], d["lane"], leaf.get("title", "")[:70]))
+    # A DEAD HOLDER IS NOT A CLAIM (dead-crawler-detect). A Crawler that died on its first turn
+    # left its leaf reading `claimed` here forever, beside a generic stale-claim count whose
+    # remedy is `reap` — which releases the claim, when the tree and the recorded session are
+    # what `resume` needs. Only a LAUNCHED Crawler (a recorded pid) can be called dead; a claim
+    # nobody dispatched is a different question.
+    dead = campaign.dead_holders(cfg, in_prog)
     for leaf in in_prog:
-        tag = "parked" if leaf.get("parked") else "claimed"
-        print("  %s%s%s %-16s %-9s %s" % (YEL, tag, OFF, leaf["id"], leaf.get("actor") or "?",
-                                          leaf.get("title", "")[:70]))
+        d = dead.get(leaf["id"])
+        tag = "parked" if leaf.get("parked") else ("dead" if d else "claimed")
+        print("  %s%s%s %-16s %-9s %s" % (RED if d else YEL, tag, OFF, leaf["id"],
+                                          leaf.get("actor") or "?", leaf.get("title", "")[:70]))
+        if d:
+            print("        its Crawler %s (pid %s) is not running%s — `showrunner resume %s`"
+                  % (d["crawler"], d.get("pid"),
+                     "; its log's last error: %s" % d["error"] if d.get("error") else
+                     "; its session.log carries no error line", leaf["id"]))
     ls = locks.LockSet(cfg)
     for name in ls.names():
         state, h = locks.Lock(ls.root, name).state()
@@ -1106,6 +1134,7 @@ def cmd_status(args):
         stale = g.stale_claims()
     except Refused:
         stale = []
+    stale = [x for x in stale if x[0]["id"] not in dead]
     if stale:
         print("  %s%d stale claim(s)%s — run `showrunner reap`" % (RED, len(stale), OFF))
     # #69 — THE THIRD VERDICT, next to the other two and pointedly NOT offering reap. Every
@@ -3805,10 +3834,45 @@ def cmd_spawn(args):
         if out["launched"]:
             print("  pid      %s" % out["pid"])
             print("  log      %s" % out["log"])
+            return _first_turn_verdict(g, leaf, out, park=not args.no_claim)
         else:
             print("  command  %s" % " ".join(out["cmd"][:2] + ["<brief>"] + out["cmd"][3:]))
             print("  (dry run — nothing started)")
     return 0
+
+
+def _first_turn_verdict(g, leaf, out, park=True):
+    """Print what the new session's first seconds showed, and park the leaf if it died on an
+    error. Returns the exit code for spawn/resume.
+
+    THE CHECKLIST PASSED ON A DEAD SESSION. Model, pid and rooms all print before the process
+    has made a single API call, so a claude CLI too old for the model exited on its first turn
+    with every line of spawn's output looking right. Parked with the CLI's own line as the
+    reason, so `status` shows why and the claim survives `reap`.
+    """
+    first = out.get("first_turn") or {}
+    outcome = first.get("outcome")
+    if outcome == "producing":
+        print("  first    producing output after %ss" % first.get("waited"))
+    elif outcome == "pending":
+        print("  first    no output yet after %ss — still running; a slow start is not a "
+              "failure" % first.get("waited"))
+    elif outcome == "exited" and not first.get("error"):
+        eprint("  %sfirst    the session exited (code %s) after %ss with no error line in its "
+               "log — read %s%s" % (YEL, first.get("rc"), first.get("waited"), out.get("log"), OFF))
+    if outcome != "exited" or not first.get("error"):
+        return 0
+    eprint("%sFIRST TURN FAILED%s — the session exited (code %s) on:\n    %s"
+           % (RED, OFF, first.get("rc"), first["error"]))
+    if park and leaf.get("id"):
+        try:
+            g.park(leaf["id"], "first turn failed: %s" % first["error"])
+            eprint("%sPARKED %s%s — fix what the line above names, then `showrunner unpark %s` "
+                   "and `showrunner resume %s`. The worktree is kept."
+                   % (YEL, leaf["id"], OFF, leaf["id"], leaf["id"]))
+        except Exception as exc:  # noqa: BLE001
+            eprint("%sCOULD NOT PARK %s: %s%s" % (RED, leaf["id"], exc, OFF))
+    return 2
 
 
 def cmd_resume(args):
@@ -3870,7 +3934,7 @@ def cmd_resume(args):
         g.rebind_claim(leaf["id"], out["pid"])
     print("  pid      %s" % out["pid"])
     print("  log      %s" % out["log"])
-    return 0
+    return _first_turn_verdict(g, leaf, out, park=leaf.get("status") == "in_progress")
 
 
 def _path_args(values):
@@ -4055,10 +4119,24 @@ def cmd_reconcile(args):
         # left silent deliberately: a line on every healthy Crawler is how the one that matters
         # gets scrolled past, which is the same argument the idle-drift summary above makes.
         _h = f.get("session_health") or {}
-        if _h.get("verdict") == "errored":
+        _dead = f.get("dead_holder")
+        if _dead:
+            # DEAD, SAID AS DEAD. The verdict above names what is at risk; this names why the
+            # Crawler stopped and what restarts it, in the words of its own log.
+            print("    %sDEAD%s — leaf %s is still claimed and its Crawler's process (pid %s) has "
+                  "exited.%s %s%s restarts its session in this tree."
+                  % (RED, OFF, f["leaf"], f.get("pid"),
+                     " Last error in its log: %s." % _dead["error"].rstrip(".") if _dead.get("error") else
+                     " Its session.log carries no error line.",
+                     "Its harness is drifted too; re-provision, then " if f.get("harness") ==
+                     "drifted" else "", _dead["remedy"]))
+        elif _h.get("verdict") == "errored" and f.get("alive"):
             print("    %sSITTING ON AN ERROR%s — its log carries %s. The pid is alive and the "
                   "work is not moving; read %s" % (RED, OFF, ", ".join(_h.get("errors") or []),
                                                    _h.get("log")))
+        elif _h.get("verdict") == "errored":
+            print("    %sEXITED ON AN ERROR%s — its log carries %s, and its process is gone; read "
+                  "%s" % (YEL, OFF, ", ".join(_h.get("errors") or []), _h.get("log")))
         elif _h.get("verdict") == "quiet":
             print("    %sPRODUCED NOTHING%s — %s is empty. A dispatched session that has written "
                   "no output is not the same as one working quietly, and `LIVE` above is only "
