@@ -966,6 +966,19 @@ def cmd_doctor(args):
                 bad += 1
             else:
                 print("  %s chat %s resolves: %s" % (GRN + "ok   " + OFF, key, path))
+        # RESOLVING IS NOT BEING THE RIGHT ONE. A path into another project's old vendored
+        # copy exists and passed the check above, while the project's own hooks ran a
+        # different llm_chat. Compared with what the project itself runs, not with a layout.
+        _cm_err, _cm_warn = dispatch.chat_mismatch(cfg)
+        for msg in _cm_err:
+            print("  %s %s" % (RED + "ERROR" + OFF, msg))
+            bad += 1
+        for msg in _cm_warn:
+            print("  %s %s" % (YEL + "warn " + OFF, msg))
+        if not _cm_err and not _cm_warn and dispatch.chat_path(cfg, "cli") \
+                and os.path.exists(dispatch.chat_path(cfg, "cli")):
+            print("  %s dispatch.chat.cli is the llm_chat this project's own hooks run"
+                  % (GRN + "ok   " + OFF))
 
     # THE LAUNCH BINARY, resolved rather than assumed. `doctor` refuses configurations that
     # degrade silently, and an unresolvable `claude` is one: EVERY `spawn --launch` fails, the
@@ -1292,6 +1305,10 @@ def _campaign_show_doc(cfg, session, started):
     `bound` KEEPS "" APART FROM None: "" is a deliberate binding to the repo-wide campaign, None
     is no binding. `bound_known` is false when there is no session id to look a binding up by,
     so None there means "could not look", never "not bound".
+
+    `you_lead` is the sub-campaign a recorded Crawler leads at the next tier -- NOT this session's
+    lead role, which is `role` (`lead: true`). Read as the same thing, `you_lead: null` beside a
+    roster saying "LEAD ... held by you" looked like a contradiction.
     """
     bound = None
     if session:
@@ -1306,6 +1323,7 @@ def _campaign_show_doc(cfg, session, started):
         "started": bool(started),
         "named_by": cfg.campaign_source or None,
         "you_lead": sub.campaign if sub is not None else None,
+        "role": roles.held_role(cfg, session),
         "session": session or None,
         "bound": bound,
         "bound_known": bool(session),
@@ -3686,7 +3704,22 @@ def cmd_spawn(args):
     drift = worktree.drift_report(cfg, leaf, base_seen.get("sha"))
     _base_drift_check(leaf, drift, getattr(args, "despite_deleted", None) or [],
                       rehearsing=bool(getattr(args, "dry_run", False)))
+    # THE CHAT TOOL THE CRAWLER WILL BE TOLD TO USE must be the one the project runs. Only a
+    # launch provisions chat, so only a launch can be wrong here; refused before the tree, the
+    # branch and the claim exist, and rehearsed by --dry-run.
+    _chat_unknown = []
+    if getattr(args, "launch", False):
+        _cm_err, _chat_unknown = dispatch.chat_mismatch(cfg)
+        if _cm_err:
+            msg = "\n".join(_cm_err) + ("\nNothing was created: no worktree, branch, scratch "
+                                        "or claim.")
+            if getattr(args, "dry_run", False):
+                eprint("%sWOULD REFUSE: %s%s" % (RED, msg, OFF))
+            else:
+                die(msg, code=3)
     if getattr(args, "dry_run", False):
+        for msg in _chat_unknown:
+            print("  %snote%s     %s" % (YEL, OFF, msg))
         session = getattr(args, "child_session", None) or dispatch.new_session_id()
         model = dispatch.resolve_model(cfg, decision)
         cmd = dispatch.build_command(cfg, {"crawler": worktree.crawler_name(leaf["id"], args.actor)},
@@ -3886,6 +3919,8 @@ def cmd_spawn(args):
             print("  chat     %s" % out["channel"])
         elif out.get("chat"):
             eprint("  %schat     not wired: %s%s" % (YEL, out["chat"], OFF))
+        for msg in _chat_unknown:
+            print("  %snote%s     %s" % (YEL, OFF, msg))
         # NAMED EITHER WAY (#123): a restriction that failed degrades the dispatch rather than
         # refusing it, so this line is the only place the difference is visible.
         _r = out.get("restricted")

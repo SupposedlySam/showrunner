@@ -1662,6 +1662,31 @@ TARGETS = [
      "else []) + ['orchestrator'])\n"
      "    return _d\n"
      "def _orig_campaign_show_doc(cfg, session, started):\n"),
+    # `role` gone from the object: a consumer reads `you_lead`, the one lead-shaped field left,
+    # as the session's lead role, which is the misread the field was added to end.
+    ("campaign show --json's role", "cli._campaign_show_doc", "lib/showrunner/cli.py",
+     r"(def _campaign_show_doc\(cfg, session, started\):\n)",
+     "    _d = _orig_campaign_show_doc(cfg, session, started)\n"
+     "    _d['role'] = None\n"
+     "    return _d\n"
+     "def _orig_campaign_show_doc(cfg, session, started):\n"),
+    # None always is "this session holds nothing", which is what a fresh session really does
+    # hold, so it can only be caught where a claim or an assignment exists.
+    ("the role this session holds", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    return None\ndef _neutered_held_role(cfg, session, defs=None):\n"),
+    # Claims only: a recorded Crawler holds no claim, so it reads null beside `you_lead` set.
+    ("the ASSIGNED role a Crawler holds", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    _r = _orig_held_role(cfg, session, defs)\n"
+     "    return _r if _r and _r['source'] == 'claim' else None\n"
+     "def _orig_held_role(cfg, session, defs=None):\n"),
+    # `lead` never true: the field then disagrees with the roster's LEAD marker.
+    ("the held role's lead flag", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    _r = _orig_held_role(cfg, session, defs)\n"
+     "    return dict(_r, lead=False) if _r else _r\n"
+     "def _orig_held_role(cfg, session, defs=None):\n"),
     # Empty lets a leading Crawler close with children still open, handing its parent a branch
     # that lacks their work — and the parent never looks inside the sub-campaign.
     ("open children refusing a lead's close", "campaign.open_children",
@@ -1781,6 +1806,22 @@ TARGETS = [
     ("chat tool path from CONFIG", "dispatch.chat_path", "lib/showrunner/dispatch.py",
      r"(def chat_path\(cfg, key\):\n)",
      "    return None\ndef _neutered_chat_path(cfg, key):\n"),
+    # Answering "could not tell" always: doctor warns where it should say ok or ERROR, and spawn
+    # launches with a config that names another project's llm_chat -- the reported state.
+    ("which llm_chat the project's hooks run", "dispatch.project_chat_bin",
+     "lib/showrunner/dispatch.py",
+     r"(def project_chat_bin\(root\):\n)",
+     "    return None, 'neutered'\ndef _neutered_project_chat_bin(root):\n"),
+    # Answering ([], []) always is the world before the check: doctor says nothing beyond "the
+    # path resolves" and spawn puts a mismatched copy in every brief and worktree.
+    ("chat cli vs the project's own hooks", "dispatch.chat_mismatch",
+     "lib/showrunner/dispatch.py",
+     r"(def chat_mismatch\(cfg\):\n)",
+     "    return [], []\ndef _neutered_chat_mismatch(cfg):\n"),
+    # Answering None always: a cli and installer from two checkouts pass as "could not tell".
+    ("which checkout a chat path is in", "dispatch._checkout_of", "lib/showrunner/dispatch.py",
+     r"(def _checkout_of\(path\):\n)",
+     "    return None\ndef _neutered_checkout_of(path):\n"),
     ("spin-down on close", "campaign.finish", "lib/showrunner/campaign.py",
      r"(def finish\(cfg, leaf_id, why=\"leaf closed\", outcome=None, reason=None\):\n)",
      "    return []\ndef _neutered_finish(cfg, leaf_id, why=\"x\", outcome=None, reason=None):\n"),

@@ -309,6 +309,16 @@ git clone https://github.com/SupposedlySam/llm_chat.git ../llm_chat
 `spawn --launch` then opens a room per Crawler, installs the tool into its worktree, **joins the
 Crawler to that room on its behalf**, and tells it in its brief to ask rather than guess.
 
+**`cli` must be the llm_chat the project's own hooks run.** `doctor` reads the `llm-chat-*` hook
+commands in the main checkout's `.claude/settings.json` and `settings.local.json` and ERRORs when
+`dispatch.chat.cli` lives in a different directory, printing both paths and the config edit; it
+also ERRORs when `cli` and `installer` sit in different git checkouts. `spawn --launch` refuses on
+either before creating a worktree, branch or claim, because otherwise every brief names the
+config's copy and spawn installs that copy's hooks beside the project's own. When the hooks cannot
+say (none registered, a settings file unreadable, or hooks in two directories) `doctor` warns and
+`spawn` proceeds, printing why in its report. The comparison is against what the project runs, so
+any layout works, vendored or not.
+
 **The join is not left to the Crawler**, because a Crawler goes straight to the work — which is
 what the brief's own task section optimises for — and an unjoined Crawler receives nothing: every
 correction reads `nobody else is in this room yet` and sits unread until after it closes. And
@@ -1071,7 +1081,10 @@ else on stdout; the text's wording is for people and may change.
 | `default` | `true` exactly when `campaign` is `null` |
 | `started` | the campaign has a leaf or a recorded Crawler — the same test as the text's `none started` |
 | `named_by` | the layer that named it: `explicit`, `environment`, `session`, `config`, or `null` when nothing did |
-| `you_lead` | the sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` |
+| `you_lead` | the next-tier sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` — NOT the session's role; always `null` in a main checkout, even for the session holding the lead role |
+| `role` | the role this session holds here: `{"name", "source", "slot", "who", "lead"}`, or `null` when it holds no claim and has no assigned role, or has no session id (then `bound_known` is `false`) |
+| `role.source` | `"claim"` — a `role claim` it holds in this campaign, decided as `role roster`'s "held by you", with its `slot` and `--who`; `"assigned"` — a recorded Crawler's role from its campaign record, reported in the sub-campaign it leads, with `slot` and `who` `null` |
+| `role.lead` | `true` when that role is the lead role here — the roster's `LEAD` marker, from `lead_for` |
 | `session` | the session id looked up, or `null` when there is none |
 | `bound` | this session's binding: a name, `""` for a deliberate repo-wide binding, `null` for none |
 | `bound_known` | `false` when there was no session id to look up, so `bound: null` means "could not look" |
