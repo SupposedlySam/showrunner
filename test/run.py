@@ -20096,6 +20096,221 @@ def test_lock_run_keeps_the_callers_directory():
        child_cwd(sub), os.path.realpath(sub))
 
 
+def test_a_crawler_tree_runs_the_projects_own_binary():
+    group("a Crawler tree runs `.showrunner/bin/showrunner` like the main checkout: linked at "
+          "spawn, fork and resume, ignored, not work, and doctor names a tree without it")
+    if not have("git"):
+        skip("the worktree-bin group", "git is not installed")
+        return
+    # REPORTED (gravity_brew): verify.yaml runs `.showrunner/bin/showrunner lock run suite --wait
+    # -- <tests>`, `.showrunner/bin` is gitignored, and every Crawler tree said "no such file".
+    # LIKE A REAL INSTALL: `bin/` in the TRACKED .showrunner/.gitignore, which install.sh writes.
+    cfg = make_repo({"lanes": []}, files={"README.md": "x\n", ".showrunner/.gitignore": "bin/\n",
+                                          "pkg/sub/keep.txt": "k\n"})
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    main_exe = os.path.join(cfg.root, ".showrunner", "bin", "showrunner")
+    ok("the fixture's main checkout carries .showrunner/bin/showrunner, as an install does",
+       os.access(main_exe, os.X_OK), main_exe)
+    # ...AND ITS LIBRARY, which make_repo does not place and a local install does: the entrypoint
+    # resolves lib/ beside its realpath, so without it the main checkout's own binary exits 70.
+    shutil.copytree(os.path.join(ROOT, "lib", "showrunner"),
+                    os.path.join(cfg.root, ".showrunner", "lib", "showrunner"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    env = dict(os.environ, XDG_CONFIG_HOME=tmpdir("wtbin-xdg"))
+    ctl = subprocess.run([".showrunner/bin/showrunner", "lock", "run", "suite", "--wait", "--",
+                          "sh", "-c", "echo ran-under-lock"], cwd=cfg.root, env=env,
+                         capture_output=True, text=True, timeout=120)
+    ok("CONTROL: the main checkout's own `.showrunner/bin/showrunner lock run` works",
+       ctl.returncode == 0 and "ran-under-lock" in ctl.stdout, (ctl.returncode, ctl.stderr))
+    g = new_graph(cfg)
+    for leaf_id in ("B1", "B2", "B3", "B4", "B5"):
+        g.add("leaf %s" % leaf_id, leaf_id=leaf_id)
+    rec = worktree.spawn(cfg, g.show("B1"), actor="a")
+    campaign.record_spawn(cfg, rec)
+    tree = rec["worktree"]
+    link = os.path.join(tree, ".showrunner", "bin", "showrunner")
+    ok("the tree's .showrunner/bin is a real directory, not one symlink (`bin/` would not ignore "
+       "that)", os.path.isdir(os.path.join(tree, ".showrunner", "bin"))
+       and not os.path.islink(os.path.join(tree, ".showrunner", "bin")))
+    eq("...and its showrunner resolves to the MAIN checkout's", os.path.realpath(link),
+       os.path.realpath(main_exe))
+    ok("the spawn report says it linked it",
+       any(".showrunner/bin" in l and "main checkout" in l for l in rec["provisioned"]),
+       rec["provisioned"])
+
+    # ASSERT THE OUTPUT, not the path: a binary without its library is executable and dies.
+    for where in (tree, os.path.join(tree, "pkg", "sub")):
+        rel_exe = os.path.relpath(link, where)
+        try:
+            p = subprocess.run([rel_exe, "lock", "run", "suite", "--wait", "--", "sh", "-c",
+                                "echo ran-under-lock"], cwd=where, env=env, capture_output=True,
+                               text=True, timeout=120)
+        except OSError as exc:          # "no such file" is the reported failure: fail, not raise
+            p = subprocess.CompletedProcess([rel_exe], 127, "", str(exc))
+        ok("`%s lock run suite --wait -- ...` runs and exits 0 from %s" % (
+            rel_exe, "the tree root" if where == tree else "a subfolder"),
+           p.returncode == 0 and "ran-under-lock" in p.stdout, (p.returncode, p.stdout, p.stderr))
+
+    eq("git status in the tree does not show it", worktree.dirty(tree), [])
+    ign = subprocess.run(["git", "check-ignore", "-q", ".showrunner/bin/showrunner"], cwd=tree)
+    eq("...because the tracked .showrunner/.gitignore ignores it there", ign.returncode, 0)
+    take, held = campaign.reclaimable(cfg, g)
+    ok("gc counts a tree holding only the link as reclaimable, not as work",
+       rec["crawler"] in {t["crawler"] for t in take},
+       {h["crawler"]: h["why"] for h in held}.get(rec["crawler"]))
+    eq("doctor's check has nothing to say about a correctly linked tree",
+       worktree.bin_gap(cfg, tree), [])
+
+    # A HAND-MADE DIRECTORY LINK — the workaround a Crawler used in gravity_brew. git shows it
+    # untracked (a symlink is not a directory to `bin/`), so without the structural exclusion
+    # gc holds the tree for it; one pointing ANYWHERE ELSE is still work.
+    rec2 = worktree.spawn(cfg, g.show("B2"), actor="a")
+    campaign.record_spawn(cfg, rec2)
+    t2 = rec2["worktree"]
+    # EVERY STEP BELOW FAILS RATHER THAN RAISES when provisioning did nothing, so a mutant is
+    # killed by an assertion instead of crashing the group.
+    def _unlink(p):
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p)
+    _unlink(os.path.join(t2, ".showrunner", "bin"))
+    os.makedirs(os.path.join(t2, ".showrunner"), exist_ok=True)
+    os.symlink(os.path.join(cfg.root, ".showrunner", "bin"), os.path.join(t2, ".showrunner", "bin"))
+    ok("a hand-made directory link shows in git status (so the exclusion below is load-bearing)",
+       any(worktree.status_path(l) == ".showrunner/bin" for l in worktree.dirty(t2) or []),
+       worktree.dirty(t2))
+    take, held = campaign.reclaimable(cfg, g)
+    ok("...and gc still counts it as provisioning, not work",
+       rec2["crawler"] in {t["crawler"] for t in take},
+       {h["crawler"]: h["why"] for h in held}.get(rec2["crawler"]))
+    _w, _p = worktree.split_provisioning(cfg, t2, worktree.dirty(t2) or [])
+    ok("...because split_provisioning files the link under provisioning, not work",
+       [worktree.status_path(l) for l in _p] == [".showrunner/bin"] and _w == [], (_w, _p))
+    ok("doctor names it: it runs, but `git add -A` would commit it",
+       any("one symlink" in l for l in worktree.bin_gap(cfg, t2)), worktree.bin_gap(cfg, t2))
+    notes = worktree.provision_bin(cfg, t2)
+    ok("re-provisioning replaces it with the ignored per-file shape, and says so",
+       os.path.isdir(os.path.join(t2, ".showrunner", "bin"))
+       and not os.path.islink(os.path.join(t2, ".showrunner", "bin"))
+       and worktree.dirty(t2) == [] and any("replaced" in n for n in notes), notes)
+    elsewhere = tmpdir("wtbin-elsewhere")
+    _unlink(os.path.join(t2, ".showrunner", "bin"))
+    os.symlink(elsewhere, os.path.join(t2, ".showrunner", "bin"))
+    take, held = campaign.reclaimable(cfg, g)
+    ok("a directory link to somewhere ELSE is work, and holds the tree",
+       rec2["crawler"] in {h["crawler"] for h in held}, sorted(t["crawler"] for t in take))
+    eq("...and provisioning leaves it alone", os.path.realpath(os.path.join(t2, ".showrunner",
+       "bin")), os.path.realpath(elsewhere))
+
+    # DOCTOR: a missing link, and one resolving elsewhere, in registered trees.
+    rec3 = worktree.spawn(cfg, g.show("B3"), actor="a")
+    campaign.record_spawn(cfg, rec3)
+    t3 = rec3["worktree"]
+    _unlink(os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    gap = worktree.bin_gap(cfg, t3)
+    ok("bin_gap names a tree whose link is MISSING", any("MISSING" in l for l in gap), gap)
+    stale = os.path.join(elsewhere, "showrunner")
+    with open(stale, "w") as fh:
+        fh.write("#!/bin/sh\n")
+    os.makedirs(os.path.join(t3, ".showrunner", "bin"), exist_ok=True)
+    os.symlink(stale, os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    gap = worktree.bin_gap(cfg, t3)
+    ok("...and one resolving somewhere other than the main checkout's",
+       any("not the main checkout's" in l for l in gap), gap)
+    dr = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "doctor"],
+                        cwd=cfg.root, env=env, capture_output=True, text=True, timeout=120)
+    ok("`doctor` reports the tree whose .showrunner/bin is not the main checkout's",
+       "do not run the main checkout's .showrunner/bin" in dr.stdout
+       and os.path.basename(t3) in dr.stdout, dr.stdout[-3000:] + dr.stderr[-1000:])
+    ok("...with what is wrong in it, and without also claiming every tree is fine",
+       "not the main checkout's — this tree runs different" in dr.stdout
+       and "every worktree's .showrunner/bin is the main checkout's" not in dr.stdout,
+       dr.stdout[-3000:])
+
+    # RESUME re-provisions a tree that predates this: a dry run touches nothing, a real one links.
+    _unlink(os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    stub_dir = tmpdir("wtbin-stub")
+    stub = os.path.join(stub_dir, "claude")
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\nexec sleep 30\n")
+    os.chmod(stub, 0o755)
+    with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"dispatch": {"claude_bin": stub}}, fh)
+    campaign.record_spawn(cfg, rec3, session="S-WTBIN")
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    dry = subprocess.run([sys.executable, exe, "resume", "B3", "--dry-run"], cwd=cfg.root,
+                         env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    ok("a dry-run resume links nothing", dry.returncode == 0 and not os.path.lexists(
+        os.path.join(t3, ".showrunner", "bin", "showrunner")), dry.stdout[-400:] + dry.stderr[-400:])
+    real = subprocess.run([sys.executable, exe, "resume", "B3"], cwd=cfg.root, env=env,
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        eq("a real resume links the main checkout's binary back into the tree",
+           os.path.realpath(os.path.join(t3, ".showrunner", "bin", "showrunner")),
+           os.path.realpath(main_exe))
+        ok("...and says so", "provision" in real.stdout and ".showrunner/bin" in real.stdout,
+           real.stdout[-600:] + real.stderr[-400:])
+    finally:
+        _e = [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == rec3["crawler"]]
+        if _e and _e[-1].get("pid") and _e[-1].get("resumed_at"):
+            try:
+                os.kill(_e[-1]["pid"], 9)
+            except OSError:
+                pass
+
+    # FORK links it too.
+    path_f, d_f = lease.fork(cfg, os.path.basename(tree), "sess-wtbin-fork", base=rec["base_sha"],
+                             name="wtbin-fork")
+    eq("a forked tree's link resolves to the main checkout's", os.path.realpath(
+        os.path.join(path_f, ".showrunner", "bin", "showrunner")), os.path.realpath(main_exe))
+    ok("...and fork's report says it linked it (the CLI prints these as `provision` lines)",
+       any(".showrunner/bin" in str(n) for n in (d_f or {}).get("provisioned") or []), d_f)
+    eq("...and the forked tree's git status stays clean", worktree.dirty(path_f), [])
+
+    # TIERED: a lead's config, loaded from ITS tree, still links its child to the MAIN checkout.
+    lead_cfg = config.load(start=tree)
+    lead_cfg.data["harness"] = dict(lead_cfg.data.get("harness") or {}, require=False)
+    eq("a config loaded inside the lead's tree resolves root to the main checkout",
+       os.path.realpath(lead_cfg.root), os.path.realpath(cfg.root))
+    grec = worktree.spawn(lead_cfg, g.show("B4"), actor="a", base=rec["branch"])
+    glink = os.path.join(grec["worktree"], ".showrunner", "bin", "showrunner")
+    eq("the grandchild's link points at the MAIN checkout's binary, not the lead tree's link",
+       os.readlink(glink) if os.path.islink(glink) else None, os.path.join(cfg.root, ".showrunner", "bin", "showrunner"))
+
+    # NO BIN IN THE MAIN CHECKOUT (this repo's own layout): nothing created, and the report says so.
+    bare = make_repo({"lanes": []}, files={"README.md": "x\n", ".showrunner/.gitignore": "bin/\n"})
+    bare.data["harness"] = dict(bare.data.get("harness") or {}, require=False)
+    shutil.rmtree(os.path.join(bare.root, ".showrunner", "bin"))
+    bg = new_graph(bare)
+    bg.add("leaf N1", leaf_id="N1")
+    nrec = worktree.spawn(bare, bg.show("N1"), actor="a")
+    ok("with no .showrunner/bin in the main checkout, none is created in the tree",
+       not os.path.lexists(os.path.join(nrec["worktree"], ".showrunner", "bin")))
+    ok("...and the spawn report says nothing was linked",
+       any("no .showrunner/bin in the main checkout" in l for l in nrec["provisioned"]),
+       nrec["provisioned"])
+    eq("...and doctor has nothing to say about it", worktree.bin_gap(bare, nrec["worktree"]), [])
+
+    # NOT IGNORED: the links are made, found stageable, removed, and the report says why.
+    loose = make_repo({"lanes": []})
+    loose.data["harness"] = dict(loose.data.get("harness") or {}, require=False)
+    lg = new_graph(loose)
+    lg.add("leaf L1", leaf_id="L1")
+    lrec = worktree.spawn(loose, lg.show("L1"), actor="a")
+    ok("a repo that does not ignore .showrunner/bin gets NO link (it would be committed)",
+       not os.path.lexists(os.path.join(lrec["worktree"], ".showrunner", "bin", "showrunner")),
+       worktree.dirty(lrec["worktree"]))
+    ok("...and the report says NOT PROVISIONED and how to fix it",
+       any("NOT PROVISIONED" in l and ".showrunner/bin" in l for l in lrec["provisioned"]),
+       lrec["provisioned"])
+    # `.showrunner/` too: with nothing else untracked under it, git collapses the links to
+    # `?? .showrunner/`, which a filter on ".showrunner/bin" never sees.
+    eq("...and nothing of it is left for `git add -A`", [l for l in worktree.dirty(
+        lrec["worktree"]) or [] if worktree.status_path(l).rstrip("/") in (
+        ".showrunner", ".showrunner/bin") or ".showrunner/bin/" in l], [])
+
+
 def test_gc_does_not_count_spawns_own_provisioning_as_work():
     group("gc reclaims a merged tree whose only change is what spawn itself wrote; a Crawler's "
           "edit still holds it (#99)")
@@ -26955,7 +27170,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
