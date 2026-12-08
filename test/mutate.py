@@ -1608,6 +1608,31 @@ TARGETS = [
      "else []) + ['orchestrator'])\n"
      "    return _d\n"
      "def _orig_campaign_show_doc(cfg, session, started):\n"),
+    # `role` gone from the object: a consumer reads `you_lead`, the one lead-shaped field left,
+    # as the session's lead role, which is the misread the field was added to end.
+    ("campaign show --json's role", "cli._campaign_show_doc", "lib/showrunner/cli.py",
+     r"(def _campaign_show_doc\(cfg, session, started\):\n)",
+     "    _d = _orig_campaign_show_doc(cfg, session, started)\n"
+     "    _d['role'] = None\n"
+     "    return _d\n"
+     "def _orig_campaign_show_doc(cfg, session, started):\n"),
+    # None always is "this session holds nothing", which is what a fresh session really does
+    # hold, so it can only be caught where a claim or an assignment exists.
+    ("the role this session holds", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    return None\ndef _neutered_held_role(cfg, session, defs=None):\n"),
+    # Claims only: a recorded Crawler holds no claim, so it reads null beside `you_lead` set.
+    ("the ASSIGNED role a Crawler holds", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    _r = _orig_held_role(cfg, session, defs)\n"
+     "    return _r if _r and _r['source'] == 'claim' else None\n"
+     "def _orig_held_role(cfg, session, defs=None):\n"),
+    # `lead` never true: the field then disagrees with the roster's LEAD marker.
+    ("the held role's lead flag", "roles.held_role", "lib/showrunner/roles.py",
+     r"(def held_role\(cfg, session, defs=None\):\n)",
+     "    _r = _orig_held_role(cfg, session, defs)\n"
+     "    return dict(_r, lead=False) if _r else _r\n"
+     "def _orig_held_role(cfg, session, defs=None):\n"),
     # Empty lets a leading Crawler close with children still open, handing its parent a branch
     # that lacks their work — and the parent never looks inside the sub-campaign.
     ("open children refusing a lead's close", "campaign.open_children",
