@@ -1251,6 +1251,38 @@ def cmd_dep(args):
     return 0
 
 
+def _campaign_show_doc(cfg, session, started):
+    """`campaign show --json`: the same facts the text prints, as data a consumer cannot misparse.
+
+    A consumer that parsed the text had to tell a name apart from "none started", "the repo-wide
+    one" and "<name> — none started", and broke on any rewording. Worse, it rebuilt the
+    orchestrator identity itself, which is wrong wherever `dispatch.chat.identity` or
+    `chat.channel_prefix` is set — so the identity here is the one `spawn` joins rooms under.
+
+    `bound` KEEPS "" APART FROM None: "" is a deliberate binding to the repo-wide campaign, None
+    is no binding. `bound_known` is false when there is no session id to look a binding up by,
+    so None there means "could not look", never "not bound".
+    """
+    bound = None
+    if session:
+        entry = config.read_session_bindings(cfg.root).get(session)
+        if isinstance(entry, dict) and "campaign" in entry:
+            bound = entry["campaign"]
+    sub = roles.lead_config(cfg)
+    name = cfg.campaign or None
+    return {
+        "campaign": name,
+        "default": name is None,
+        "started": bool(started),
+        "named_by": cfg.campaign_source or None,
+        "you_lead": sub.campaign if sub is not None else None,
+        "session": session or None,
+        "bound": bound,
+        "bound_known": bool(session),
+        "orchestrator_identity": dispatch.orchestrator_identity(cfg),
+    }
+
+
 def cmd_campaign(args):
     """Bind THIS session to a campaign, so its hooks resolve it. See config._campaign_from_session.
 
@@ -1267,6 +1299,10 @@ def cmd_campaign(args):
     if verb == "show":
         _state = roles.campaign_state(cfg)
         _started = bool(_state and _state["total"]) or bool(campaign.load(cfg).get("crawlers"))
+        if getattr(args, "json", False):
+            print(json.dumps(_campaign_show_doc(cfg, session, _started), indent=2,
+                             sort_keys=True))
+            return 0
         if cfg.campaign:
             print("campaign: %s%s" % (cfg.campaign, "" if _started else
                                       " — none started (no leaves, no Crawlers yet)"))
@@ -5226,6 +5262,10 @@ def build_parser():
     _guide(t, "Use to see which campaign this session resolves and what named it.",
               "showrunner campaign show", worker=True)
     t.add_argument("--session")
+    t.add_argument("--json", action="store_true",
+                   help="one JSON object: campaign, default, started, named_by, you_lead, "
+                        "session, bound, bound_known, orchestrator_identity — parse this, "
+                        "never the text")
     t = csub.add_parser("clear", help="unbind this session")
     _guide(t, "Use to unbind this session, which then falls back to the checkout's default "
               "campaign.",

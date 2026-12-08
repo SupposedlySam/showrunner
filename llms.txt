@@ -766,8 +766,24 @@ showrunner campaign use --repo-wide     # bind the unnamed repo-wide campaign. N
                                         # CHECKOUT default — so in a checkout that has one,
                                         # `clear` lands on that instead of the repo-wide seat
 showrunner campaign show                # what this session resolves, and which layer named it
+showrunner campaign show --json         # the same facts as ONE JSON object — parse this, not the text
 showrunner campaign clear               # unbind
 ```
+
+`campaign show --json` prints one object and nothing else on stdout. A consumer that needs the
+campaign name or the orchestrator identity reads it here; the text's wording is for people.
+
+| field | value |
+|---|---|
+| `campaign` | the resolved name, or `null` for the repo-wide one |
+| `default` | `true` exactly when `campaign` is `null` |
+| `started` | the campaign has a leaf or a recorded Crawler — the same test as the text's `none started` |
+| `named_by` | the layer that named it: `explicit`, `environment`, `session`, `config`, or `null` when nothing did |
+| `you_lead` | the sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` |
+| `session` | the session id looked up, or `null` when there is none |
+| `bound` | this session's binding: a name, `""` for a deliberate repo-wide binding, `null` for none |
+| `bound_known` | `false` when there was no session id to look up, so `bound: null` means "could not look" |
+| `orchestrator_identity` | the chat identity `spawn` joins Crawler rooms under, honouring `dispatch.chat.identity` and `chat.channel_prefix` — use it rather than rebuilding it |
 
 **`campaign use` is what makes many agents in one monorepo possible.** A binding is keyed by
 session id and read back by anything that can name its own session — which a hook can, from
