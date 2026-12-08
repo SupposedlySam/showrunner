@@ -574,12 +574,21 @@ class Config:
         else:
             out.append(("ok", "worktree_root is inside the repo: %s" % wt))
 
+        from . import locks as _locks
         for r in self.get("resources") or []:
             if not r.get("name"):
                 out.append(("error", "a resource has no name: %r" % r))
-            if not r.get("match"):
+            # A BUILT-IN is taken by its consumer (`lock run suite -- ...`), never routed to by a
+            # pattern, so an entry that only overrides its capacity or scope is not missing one.
+            if not r.get("match") and r.get("name") not in _locks.BUILTIN:
                 out.append(("warn", "resource %r has no match patterns — nothing will route to it"
                             % r.get("name")))
+            if r.get("scope") is not None or r.get("capacity") is not None:
+                problem = _locks.spec_problem({"name": r.get("name"),
+                                               "scope": r.get("scope") or _locks.REPO,
+                                               "capacity": r.get("capacity", 1)})
+                if problem:
+                    out.append(("error", problem))
 
         known = {r.get("name") for r in self.get("resources") or []}
         for lane in self.get("lanes") or []:

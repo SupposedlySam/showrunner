@@ -1016,6 +1016,10 @@ def test_every_rule_can_fail():
         ("an unexpanded variable in a path", cfg_with(lock_root="$HOME/locks"), "NOT expanded"),
         ("an unexpanded variable in an inject path",
          cfg_with(inject=[{"path": "$HOME/.env"}]), "NOT expanded"),
+        ("a resource capacity below 1",
+         cfg_with(resources=[{"name": "x", "match": ["x"], "capacity": 0}]), "capacity 0"),
+        ("a resource scope that is neither repo nor machine",
+         cfg_with(resources=[{"name": "x", "match": ["x"], "scope": "planet"}]), "must be one of"),
     ]
     reached = set()
     for label, c, needle in cases:
@@ -1033,7 +1037,10 @@ def test_every_rule_can_fail():
     # keys, and inject paths) became one loop over `config.path_shaped`, which the user layer
     # reuses so the two cannot disagree about what is path-shaped. NO CASE WAS REMOVED ABOVE —
     # both inputs still reach the surviving branch, which is the property this group is for.
-    EXPECTED_ERROR_BRANCHES = 9
+    #
+    # 9 -> 10 with resource capacity and scope: one branch reporting `locks.spec_problem`, the
+    # check `LockSet.spec` refuses on at acquire time. Both of its messages have a case above.
+    EXPECTED_ERROR_BRANCHES = 10
     with open(os.path.join(ROOT, "lib", "showrunner", "config.py")) as fh:
         branches = fh.read().count('"error"') - 1        # -1: the require_valid() filter
     eq("the validator has exactly the error branches this group accounts for — a new one must "
@@ -19506,6 +19513,373 @@ def test_a_roles_writes_are_enforced_on_bash_too():
        q.returncode == 0 and "DID NOT RUN" in q.stdout and "exited 2" in q.stdout, q.stdout)
 
 
+def _without_resources(cfg):
+    """Drop `resources` from a fixture repo's PROJECT config, so a user-level entry can show."""
+    with open(cfg.path) as fh:
+        data = json.load(fh)
+    data.pop("resources", None)
+    with open(cfg.path, "w") as fh:
+        json.dump(data, fh)
+    return cfg
+
+
+def test_suite_lock():
+    group("The built-in machine-wide `suite` lock: capacity, scope and a visible wait")
+    if not have("git"):
+        skip("the suite-lock group", "git is not installed")
+        return
+    # REPORTED: two Crawlers in one repo ran the whole flutter suite at once while other repos
+    # ran Playwright, and the machine reached a load average near 100. The repo wrote its own
+    # mkdir lock because showrunner's was per-repo, single-holder, config-only and silent.
+    #
+    # ITS OWN MACHINE ROOT. The machine-scoped slots live under the user-level directory, which
+    # every other group in this run shares; a fresh XDG dir keeps one group's held slot from
+    # being another group's mystery.
+    prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = tmpdir("suite-xdg")
+    prev_cpu = locks._cpu_count
+    holders = []
+
+    def sleeper():
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        holders.append(p)
+        return p
+
+    def kill(p):
+        p.kill()
+        p.wait()
+
+    # A producer that hands back None, or a slot it never took, must FAIL the assertions that
+    # follow rather than raise out of the group and hide them.
+    def refused_as_none(fn):
+        try:
+            return fn()
+        except util.Refused:
+            return None
+
+    def free(*taken):
+        for lock in taken:
+            if lock is not None and os.path.isdir(lock.dir):
+                lock.release(force=True)
+
+    try:
+        bare = make_repo({"resources": [], "lanes": []})
+        ls = locks.LockSet(bare)
+        ok("`suite` EXISTS in a repo that configures no resources at all",
+           ls.spec("suite") is not None and "suite" in ls.all_names(), ls.all_names())
+        eq("...and is not a CONFIGURED resource, which is what lanes and the guard read",
+           ls.names(), [])
+        locks._cpu_count = lambda: 11
+        eq("below 12 logical CPUs it holds ONE suite at a time", ls.spec("suite")["capacity"], 1)
+        locks._cpu_count = lambda: 12
+        eq("...and at 12 or more, TWO", ls.spec("suite")["capacity"], 2)
+        eq("it is machine-scoped by default", ls.spec("suite")["scope"], locks.MACHINE)
+        over = make_repo({"resources": [{"name": "suite", "capacity": 3}], "lanes": []})
+        eq("a config entry's capacity WINS over the computed default",
+           locks.LockSet(over).spec("suite")["capacity"], 3)
+        eq("...and an entry that overrides only capacity keeps the machine scope",
+           locks.LockSet(over).spec("suite")["scope"], locks.MACHINE)
+        user_cfg = os.path.join(os.environ["XDG_CONFIG_HOME"], "showrunner", "config.json")
+        os.makedirs(os.path.dirname(user_cfg), exist_ok=True)
+        with open(user_cfg, "w") as fh:
+            json.dump({"resources": [{"name": "suite", "capacity": 4}]}, fh)
+        _prev_user = config.USER_PATH
+        config.USER_PATH = user_cfg
+        try:
+            plain = config.Config({"resources": []}, bare.root, bare.path, tree=bare.root)
+            from_user = config.load(start=_without_resources(make_repo({"lanes": []})).root)
+        finally:
+            config.USER_PATH = _prev_user
+        os.unlink(user_cfg)
+        eq("the USER-level config can set it for every repo that does not set resources itself",
+           locks.LockSet(from_user).spec("suite")["capacity"], 4)
+        ok("(control: the same repo without that user file computes the default)",
+           locks.LockSet(plain).spec("suite")["capacity"] == 2)
+
+        mroot = locks.machine_lock_root()
+        pool = ls.pool("suite")
+        eq("machine scope puts the slots under the ONE per-user root", pool.root, mroot)
+        eq("...beside the user-level config, so XDG isolation covers it",
+           mroot, os.path.join(os.environ["XDG_CONFIG_HOME"], "showrunner", "locks"))
+        ok("...which is absolute and outside the repo", os.path.isabs(mroot)
+           and not os.path.realpath(mroot).startswith(os.path.realpath(bare.root) + os.sep),
+           mroot)
+        eq("its slots are `suite` then `suite.2`", [l.name for l in pool.slots],
+           ["suite", "suite.2"])
+
+        # CAPACITY 2: two holders at once, the third waits, a dead one is reclaimed.
+        p1, p2 = sleeper(), sleeper()
+        a = pool.acquire(p1.pid, "crawler-a")
+        b = pool.acquire(p2.pid, "crawler-b")
+        ok("with capacity 2, TWO holders get a slot at once",
+           a is not None and b is not None and a.name != b.name, (a, b))
+        eq("...and a third is refused at --wait 0", pool.acquire(os.getpid(), "crawler-c"), None)
+        kill(p1)
+        c = pool.acquire(os.getpid(), "crawler-c")
+        eq("a slot whose holder is PROVED DEAD is reclaimed by the next acquire",
+           c.name if c else None, a.name)
+        free(c, b)
+        kill(p2)
+
+        # MACHINE SCOPE: two repos contend for the same slots.
+        locks._cpu_count = lambda: 11
+        other = make_repo({"resources": [], "lanes": []})
+        p3 = sleeper()
+        mine = ls.pool("suite").acquire(p3.pid, "repo-a")
+        theirs = locks.LockSet(other).pool("suite").acquire(os.getpid(), "repo-b")
+        ok("a DIFFERENT repo is refused while the first holds the machine's one slot",
+           mine is not None and theirs is None, (mine, theirs))
+        eq("...and the holder record names the repo that holds it",
+           (locks.LockSet(other).pool("suite").slots[0].holder() or {}).get("repo"), bare.root)
+        free(mine)
+        kill(p3)
+        # The companion: REPO scope does not contend across repos.
+        rs = {"resources": [{"name": "suite", "scope": "repo"}], "lanes": []}
+        ra, rb = make_repo(rs), make_repo(rs)
+        p4 = sleeper()
+        ga = locks.LockSet(ra).pool("suite").acquire(p4.pid, "repo-a")
+        gb = locks.LockSet(rb).pool("suite").acquire(os.getpid(), "repo-b")
+        ok("with `\"scope\": \"repo\"` two repos each get their own slot",
+           ga is not None and gb is not None, (ga, gb))
+        eq("...under their own lock roots", os.path.dirname(gb.dir) if gb else None, rb.lock_root)
+        ok("...and a repo-scoped record carries no repo field, as a single lock never did",
+           ga is not None and "repo" not in (ga.holder() or {}), ga and ga.holder())
+        free(ga, gb)
+        kill(p4)
+
+        # CAPACITY 1 ON DISK IS TODAY'S LOCK, byte for byte.
+        cfg = make_repo()
+        def snapshot(lock):
+            if lock is None or not os.path.isdir(lock.dir):
+                return None
+            return {f: open(os.path.join(lock.dir, f)).read() for f in sorted(os.listdir(lock.dir))
+                    if f != "ts"}
+        direct = locks.Lock(cfg.lock_root, "device")
+        direct.acquire(os.getpid(), "w", session="s")
+        before = snapshot(direct)
+        direct.release(force=True)
+        via = locks.LockSet(cfg).pool("device").acquire(os.getpid(), "w", session="s")
+        eq("a capacity-1 resource taken through the pool writes the SAME directory",
+           via.dir if via else None, os.path.join(cfg.lock_root, "device.lock"))
+        eq("...with the same files and contents as the single lock it always was",
+           snapshot(via), before)
+        eq("...and `on_disk` sees exactly one lock, as before", locks.LockSet(cfg).on_disk(),
+           ["device"])
+        free(via)
+
+        # UNREADABLE STILL REFUSES, per slot.
+        two = make_repo({"resources": [{"name": "suite", "capacity": 2}], "lanes": []})
+        bad = locks.LockSet(two).pool("suite").slots[0]
+        os.makedirs(bad.dir)
+        with open(os.path.join(bad.dir, "pid"), "wb") as fh:
+            fh.write(b"\x00rubbish")
+        p5 = sleeper()
+        took = refused_as_none(lambda: locks.LockSet(two).pool("suite").acquire(p5.pid, "x"))
+        eq("an UNREADABLE slot is skipped while another slot is free — never reclaimed",
+           (took.name if took else None, os.path.isdir(bad.dir)), ("suite.2", True))
+        raises("...and with every other slot held, the acquire REFUSES rather than waiting",
+               lambda: locks.LockSet(two).pool("suite").acquire(os.getpid(), "y", wait=5),
+               "UNREADABLE")
+        # Companions: the refusal is not merely "something raised". It is the SAME refusal at
+        # --wait 0 (not a quiet BLOCKED None), it names the slot's own repair, and it touched
+        # nothing on disk.
+        raises("...at --wait 0 too, rather than answering an ordinary BLOCKED",
+               lambda: locks.LockSet(two).pool("suite").acquire(os.getpid(), "y", wait=0),
+               "UNREADABLE")
+        raises("...naming the manual repair for THAT slot",
+               lambda: locks.LockSet(two).pool("suite").acquire(os.getpid(), "y", wait=0),
+               "lock release suite --force")
+        with open(os.path.join(bad.dir, "pid"), "rb") as fh:
+            eq("...and leaving the unreadable pid exactly as it found it", fh.read(),
+               b"\x00rubbish")
+        free(took)
+        kill(p5)
+        shutil.rmtree(bad.dir, ignore_errors=True)
+
+        # THE VISIBLE WAIT: one line, again only when holders change, one on acquiring.
+        p6, p7 = sleeper(), sleeper()
+        held = ls.pool("suite").acquire(p6.pid, "first-holder")
+        lines = []
+
+        def swap_then_release():
+            # A slot handed back but never taken has no directory to write into.
+            if held is None or not os.path.isdir(held.dir):
+                return
+            time.sleep(0.5)
+            with open(os.path.join(held.dir, "pid"), "w") as fh:
+                fh.write("%d\n" % p7.pid)
+            with open(os.path.join(held.dir, "holder"), "w") as fh:
+                fh.write("second-holder\n")
+            time.sleep(0.5)
+            held.release(force=True)
+        t = threading.Thread(target=swap_then_release)
+        t.start()
+        got = ls.pool("suite").acquire(os.getpid(), "waiter", wait=30, poll=0.05,
+                                       announce=lines.append)
+        t.join()
+        eq("a wait prints THREE lines across ~20 polls: start, holder change, acquired",
+           len(lines), 3)
+        ok("the first names the holder, its pid and its repo",
+           bool(lines) and lines[0].startswith("waiting for suite lock held by first-holder")
+           and ("pid %d" % p6.pid) in lines[0] and bare.root in lines[0], lines)
+        ok("...the second is printed because the holder CHANGED, and names the new one",
+           len(lines) > 1 and "second-holder" in lines[1] and ("pid %d" % p7.pid) in lines[1],
+           lines)
+        ok("...and the last says it was acquired and how long it waited",
+           len(lines) > 2 and lines[2].startswith("acquired suite lock")
+           and "after waiting" in lines[2], lines)
+        free(got)
+        kill(p6)
+        kill(p7)
+        quiet = []
+        q = ls.pool("suite").acquire(os.getpid(), "fast", announce=quiet.append)
+        eq("an acquire that did not wait prints nothing", quiet, [])
+        free(q)
+
+        # NOT A COLLISION RESOURCE. One configured resource routes unmatched work to it; a
+        # built-in that joined the configured list would make that "two" and route to none.
+        one = make_repo({"resources": [{"name": "device", "match": [r"\bdeploy\b"]}],
+                         "lanes": []})
+        g = new_graph(one)
+        g.add("unclassified", leaf_id="u1")
+        eq("lanes: the single-resource default still names the ONE configured resource",
+           lanes.route(one, g.show("u1"))["resource"], "device")
+        p8 = sleeper()
+        s1 = locks.LockSet(one).pool("suite").acquire(p8.pid, "suite-holder")
+        allow, msg = locks.LockSet(one).guard("flutter test --coverage")
+        ok("guard: a held built-in suite blocks nothing in a repo that never declared it",
+           allow is True, msg)
+        eq("...because it has no match patterns to fire", locks.LockSet(one).matching(
+            "flutter test"), [])
+        declared = make_repo({"resources": [{"name": "suite", "match": [r"\bflutter test\b"]}],
+                              "lanes": []})
+        allow2, msg2 = locks.LockSet(declared).guard("flutter test")
+        ok("...while a repo that DECLARES it with a pattern is blocked by the same holder",
+           allow2 is False and "suite-holder" in msg2, msg2)
+        free(s1)
+        kill(p8)
+
+        # STALE SLOTS ARE VISIBLE TO reap AND resume, under the machine root too.
+        locks._cpu_count = lambda: 12
+        p9 = sleeper()
+        pool = ls.pool("suite")
+        pool.slots[0].acquire(os.getpid(), "alive")
+        dead_slot = pool.acquire(p9.pid, "crawler-dead", session="dead-sess")
+        kill(p9)
+        actions, _ = campaign.reap(bare, new_graph(bare), apply=False)
+        ok("reap finds a dead holder's SECOND slot under the machine root",
+           any(x.get("kind") == "lock" and x.get("resource") == "suite.2" for x in actions),
+           actions)
+        eq("resume's own-dead-locks finds it too",
+           [l.name for l, _ in ls.stale_held_by(["crawler-dead"])],
+           [dead_slot.name if dead_slot else None])
+        eq("`lock release suite.2` resolves to the machine root",
+           getattr(refused_as_none(lambda: ls.existing("suite.2")), "dir", None), os.path.join(locks.machine_lock_root(), "suite.2.lock"))
+        free(dead_slot, pool.slots[0])
+
+        # VALIDATION: one rule for doctor and for acquire.
+        badcap = make_repo({"resources": [{"name": "suite", "capacity": 0},
+                                          {"name": "x", "match": ["x"], "scope": "galaxy"}],
+                            "lanes": []})
+        errs = [m for lvl, m in badcap.validate() if lvl == "error"]
+        ok("validate refuses a capacity below 1", any("capacity 0" in m for m in errs), errs)
+        ok("...and a scope that is neither repo nor machine", any("galaxy" in m for m in errs),
+           errs)
+        raises("...and so does acquiring it", lambda: locks.LockSet(badcap).pool("suite"),
+               "capacity")
+        warns = [m for lvl, m in over.validate() if lvl == "warn"]
+        ok("a `suite` override with no match patterns is not warned about as unroutable",
+           not any("'suite'" in m and "match" in m for m in warns), warns)
+        ok("(control: an ordinary resource with no patterns still is)",
+           any("no match patterns" in m for lvl, m in make_repo(
+               {"resources": [{"name": "plain"}]}).validate() if lvl == "warn"))
+    finally:
+        locks._cpu_count = prev_cpu
+        for p in holders:
+            if p.poll() is None:
+                kill(p)
+        if prev_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = prev_xdg
+
+
+def test_suite_lock_cli():
+    group("`lock run suite` from the CLI: --wait with no deadline, from a bare repo and a worktree")
+    if not have("git"):
+        skip("the suite-lock CLI group", "git is not installed")
+        return
+    env = dict(os.environ, XDG_CONFIG_HOME=tmpdir("suite-cli-xdg"))
+    # ONE SLOT, set the way a user would: the user-level config.
+    os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "showrunner"))
+    with open(os.path.join(env["XDG_CONFIG_HOME"], "showrunner", "config.json"), "w") as fh:
+        json.dump({"resources": [{"name": "suite", "capacity": 1}]}, fh)
+    # NO `resources` KEY in either project config: a project list replaces the user's wholesale,
+    # so a fixture that wrote `[]` would silently put both repos back on the computed default.
+    cfg = _without_resources(make_repo({"lanes": []}))
+    other = _without_resources(make_repo({"lanes": []}))
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    def run(where, *argv, timeout=60):
+        return subprocess.run([sys.executable, exe] + list(argv), cwd=where, env=env,
+                              capture_output=True, text=True, timeout=timeout)
+
+    status = run(cfg.root, "lock", "status")
+    ok("`lock status` in a repo with no resources lists `suite`, its scope and its slot",
+       status.returncode == 0 and "suite" in status.stdout and "machine-wide" in status.stdout
+       and "FREE" in status.stdout, status.stdout + status.stderr)
+
+    holder = subprocess.Popen([sys.executable, exe, "lock", "run", "suite", "--holder", "long",
+                               "--", sys.executable, "-c", "import time; time.sleep(3)"],
+                              cwd=other.root, env=env)
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline and "HELD" not in run(cfg.root, "lock", "status").stdout:
+            time.sleep(0.1)
+        refused = run(cfg.root, "lock", "run", "suite", "--wait", "0", "--", "echo", "no")
+        ok("`--wait 0` still refuses at once while another repo holds it",
+           refused.returncode == 2 and "BLOCKED" in refused.stderr and "no" not in
+           refused.stdout, refused.stdout + refused.stderr)
+        ok("...and the refusal names the holder, not `pid None`",
+           re.search(r"held by pid \d+ \(long\)", refused.stderr) is not None, refused.stderr)
+        took = run(cfg.root, "lock", "acquire", "suite", "--holder", "probe", "--wait", "0")
+        ok("`lock acquire` refuses the same way and names the same holder",
+           took.returncode == 2 and re.search(r"held by pid \d+ \(long\)", took.stderr)
+           is not None, took.stdout + took.stderr)
+        zero = run(cfg.root, "lock", "run", "suite", "--wait", "0", "echo", "zero")
+        ok("the bare form reads `--wait 0 echo` as zero SECONDS, so it refuses at once",
+           zero.returncode == 2 and "BLOCKED" in zero.stderr and "zero" not in zero.stdout,
+           zero.stdout + zero.stderr)
+        waited = run(cfg.root, "lock", "run", "suite", "--wait", "--", "echo", "ran")
+        ok("bare `--wait` waits past the old default of 0 and then runs the command",
+           waited.returncode == 0 and waited.stdout.strip() == "ran",
+           waited.stdout + waited.stderr)
+        ok("...saying who it waited for, in which repo, on stderr",
+           "waiting for suite lock held by long" in waited.stderr and other.root in waited.stderr,
+           waited.stderr)
+        ok("...and that it acquired the lock after waiting",
+           "acquired suite lock" in waited.stderr and "after waiting" in waited.stderr,
+           waited.stderr)
+    finally:
+        holder.wait(timeout=30)
+    numeric = run(cfg.root, "lock", "run", "suite", "--wait", "5", "--", "echo", "num")
+    eq("`--wait SECONDS` keeps working", (numeric.returncode, numeric.stdout.strip()), (0, "num"))
+    barecmd = run(cfg.root, "lock", "run", "suite", "--wait", "echo", "bare")
+    eq("...and the bare form without `--` still finds where the command starts",
+       (barecmd.returncode, barecmd.stdout.strip()), (0, "bare"))
+    barenum = run(cfg.root, "lock", "run", "suite", "--wait", "5", "echo", "seconds")
+    eq("...including when `--wait` is given its seconds in the bare form",
+       (barenum.returncode, barenum.stdout.strip()), (0, "seconds"))
+    frac = run(cfg.root, "lock", "run", "suite", "--wait", "0.5", "echo", "frac")
+    eq("...and fractional seconds in the bare form",
+       (frac.returncode, frac.stdout.strip()), (0, "frac"))
+    tree = os.path.join(cfg.root, ".worktrees", "suite-probe")
+    sh(["git", "worktree", "add", "-q", "-b", "suite-probe", tree], cfg.root)
+    from_tree = run(tree, "lock", "run", "suite", "--wait", "--", "echo", "tree")
+    eq("`lock run suite` works from a linked worktree", (from_tree.returncode,
+       from_tree.stdout.strip()), (0, "tree"))
+
+
 def test_lock_run_keeps_the_callers_directory():
     group("`lock run` runs its command where the CALLER stands, not in the main checkout (#100)")
     if not have("git"):
@@ -26100,7 +26474,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

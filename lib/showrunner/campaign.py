@@ -1318,8 +1318,11 @@ def reap(cfg, graph, base="HEAD", apply=False):
     # self-heals on the next `worktree enter` (it goes STALE and is reclaimed), which is exactly
     # the "silently absorbed" this loop exists to end, one lock namespace over.
     ls = locks.LockSet(cfg)
-    for name in sorted(set(ls.names()) | set(ls.on_disk())):
-        state, holder = locks.Lock(ls.root, name).state()
+    # EVERY SLOT, AND THE MACHINE ROOT TOO: a pool's slots 2..N and this repo's machine-scoped
+    # slots (`suite`) are left behind by a dead Crawler exactly as a single lock is.
+    for lock in ls.every_lock():
+        name = lock.name
+        state, holder = lock.state()
         if state == locks.STALE:
             actions.append({
                 "kind": "lock",
@@ -1328,7 +1331,7 @@ def reap(cfg, graph, base="HEAD", apply=False):
                 "action": "release",
             })
             if apply:
-                locks.Lock(ls.root, name).release(force=True)
+                lock.release(force=True)
                 # RECLAIM IS NOT RELEASE. A holder letting go and a reaper taking a resource
                 # off a dead one are different facts, and only the second says something went
                 # wrong. Collapsing them into one event would hand a viewer a lock that looks

@@ -834,6 +834,53 @@ TARGETS = [
     ("the user-level config layer", "config.user_layer", "lib/showrunner/config.py",
      r"(def user_layer\(path=None\):\n)",
      "    return {}\ndef _neutered_user_layer(path=None):\n"),
+    # THE POOL IS THE MUTEX NOW, for every resource taken through `lock run`. Neutered in the
+    # SILENT direction, as `Lock.acquire` is: handing back slot 1 without taking it gives two
+    # callers the same resource and reports success to both.
+    ("taking a slot of a pool", "locks.Pool.acquire", "lib/showrunner/locks.py",
+     r"(    def acquire\(self, pid, who, session=None, wait=0, poll=1\.0, extra=None, announce=None\):\n)",
+     "        return self.slots[0]\n    def _neutered_pool_acquire(self, pid, who, session=None, "
+     "wait=0, poll=1.0, extra=None, announce=None):\n"),
+    # NOT None. None is "no such resource", and `pool()` dies on it: every lock in every group
+    # refuses, which is loud and crashes groups instead of measuring them. The SILENT direction
+    # is the one that matters — the plain single repo lock it replaced, ignoring the built-in
+    # and the config — so `suite` stops being machine-wide and capacity stops counting.
+    ("a resource's capacity and scope", "locks.LockSet.spec", "lib/showrunner/locks.py",
+     r"(    def spec\(self, name\):\n)",
+     "        return {'name': name, 'scope': REPO, 'capacity': 1}\n"
+     "    def _neutered_spec(self, name):\n"),
+    # None is "this capacity and scope are fine": a capacity of 0 is accepted and a typo'd scope
+    # silently means repo, which is a machine-wide mutex quietly scoped to one repo.
+    ("an unusable capacity or scope", "locks.spec_problem", "lib/showrunner/locks.py",
+     r"(def spec_problem\(spec\):\n)",
+     "    return None\ndef _neutered_spec_problem(spec):\n"),
+    # Configured names only: `lock status` stops listing the built-in, so a repo that never
+    # configured it cannot see who holds the machine's suite slots.
+    ("configured AND built-in resources", "locks.LockSet.all_names", "lib/showrunner/locks.py",
+     r"(    def all_names\(self\):\n)",
+     "        return self.names()\n    def _neutered_all_names(self):\n"),
+    # [] is "reap found no stale locks", which is what a machine holding none says too.
+    ("every lock reap looks at", "locks.LockSet.every_lock", "lib/showrunner/locks.py",
+     r"(    def every_lock\(self\):\n)",
+     "        return []\n    def _neutered_every_lock(self):\n"),
+    # 1 everywhere is the old single-holder world: still correct, just slower — the direction
+    # nobody notices.
+    ("suite capacity from the CPU count", "locks.default_capacity", "lib/showrunner/locks.py",
+     r"(def default_capacity\(name\):\n)",
+     "    return 1\ndef _neutered_default_capacity(name):\n"),
+    # A refusal that returns instead of exiting falls through to polling, and an UNREADABLE lock
+    # then reads exactly like a busy one.
+    ("the UNREADABLE refusal", "locks.Lock.refuse_unreadable", "lib/showrunner/locks.py",
+     r"(    def refuse_unreadable\(self, h\):\n)",
+     "        return None\n    def _neutered_refuse_unreadable(self, h):\n"),
+    # {} makes every BLOCKED line say "held by pid None", which is a refusal naming nobody.
+    ("who a BLOCKED line names", "cli._first_holder", "lib/showrunner/cli.py",
+     r"(def _first_holder\(pool\):\n)",
+     "    return {}\ndef _neutered_first_holder(pool):\n"),
+    # False makes `--wait 5 cmd` read "5" as the command, in the bare form only.
+    ("is this word --wait's seconds", "cli._is_number", "lib/showrunner/cli.py",
+     r"(def _is_number\(tok\):\n)",
+     "    return False\ndef _neutered_is_number(tok):\n"),
     ("where the bare form's command begins", "cli._bare_command_start",
      "lib/showrunner/cli.py",
      r"(def _bare_command_start\(node, argv, i\):\n)",
