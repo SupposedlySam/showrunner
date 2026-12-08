@@ -14,8 +14,8 @@ import subprocess
 import sys
 import time
 
-from . import (__version__, brief, campaign, collide, config, dispatch, events, gates,
-               reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
+from . import (__version__, brief, campaign, collide, config, dispatch, events, galley,
+               gates, reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
                worktree)
 from .util import (RESOLVED_BASIS, Refused, caller_session, die, eprint, git, now,
                    package_root,
@@ -982,6 +982,14 @@ def cmd_doctor(args):
             print("  %s dispatch.chat.cli is the llm_chat this project's own hooks run"
                   % (GRN + "ok   " + OFF))
 
+    # GALLEY, only when it is on. The version, the app dir, the ignore rule and a round to gate
+    # on: each is a way `spawn`'s brief or `integrate`'s gate would fail later, one leaf at a time.
+    for level, msg in galley.doctor(cfg):
+        print("  %s %s" % ({"ok": GRN + "ok   ", "warn": YEL + "warn ",
+                            "error": RED + "ERROR"}[level] + OFF, msg))
+        if level == "error":
+            bad += 1
+
     # THE LAUNCH BINARY, resolved rather than assumed. `doctor` refuses configurations that
     # degrade silently, and an unresolvable `claude` is one: EVERY `spawn --launch` fails, the
     # whole parallel lane is unavailable, and the first sign is a failed spawn that has already
@@ -1605,6 +1613,19 @@ def cmd_close(args):
                                 + done["announce_detail"], OFF))
     for n in notes:
         print("  %s%s%s" % (DIM, n, OFF))
+    if galley.enabled(cfg):
+        # SAID, NOT ENFORCED. Close is the Crawler's verdict on its own work; approval is a
+        # reviewer's, and often arrives after the Crawler's last round. `integrate` owns the
+        # galley gate, so a leaf closed before approval waits there instead of being refused here.
+        try:
+            verdict, why = galley.gate(cfg, _closed, worktree.branch_for(leaf["id"]),
+                                       campaign.base_branch(cfg), campaign.trunk(cfg))
+        except Exception as exc:                                    # noqa: BLE001
+            verdict, why = "unknown", "could not be read: %s" % exc
+        print("  %sgalley: %s — %s. integrate %s.%s" % (
+            DIM if verdict in ("pass", "opt-out") else YEL, verdict, why,
+            "will merge it on this" if verdict in ("pass", "opt-out") else "will hold it until "
+            "that clears", OFF))
     return 0
 
 
@@ -4689,8 +4710,18 @@ def cmd_integrate(args):
         if r.get("note"):
             print("    %s%s%s" % (YEL, r["note"], OFF))
     if not ok:
-        eprint("\nSTOPPED on the first failure rather than stacking branches onto a broken trunk. "
-               "A branch is integrated only when the checks pass on the MERGED result.")
+        held = [r for r in results if r["status"].startswith("galley-")]
+        if held:
+            eprint("\nHELD BY GALLEY: %d branch(es) were not merged because their newest round "
+                   "is not clear or could not be read. The others were judged on their own."
+                   % len(held))
+        # A never-integrated row is reported above with its own reason; it stops nothing.
+        others = [r for r in results if r["status"] not in (
+            "integrated", "would-merge", "skipped", "never-integrated")
+            and not r["status"].startswith("galley-")]
+        if others or not held:
+            eprint("\nSTOPPED on the first failure rather than stacking branches onto a broken "
+                   "trunk. A branch is integrated only when the checks pass on the MERGED result.")
         return 2
     integrated = [r for r in results if r["status"] == "integrated"]
 

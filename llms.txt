@@ -398,6 +398,39 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # doctor ERRORs and `spawn --launch` refuses before creating anything, printing both paths and
 # the config edit. No hooks, an unreadable settings file, or hooks in two directories: doctor
 # warns, spawn proceeds and says why in its report.
+# dispatch.galley: UI REVIEW IN GALLEY, OPTIONAL and independent of dispatch.chat. Off or unset:
+# spawn, integrate, close, doctor and the waker behave exactly as without it; galley never runs.
+#   dispatch.galley = {enabled, cmd (argv; default ["galley"]), app (the app's subdir),
+#                      galley (default <main checkout>/.galley), require_approval (default true),
+#                      ui_paths (what counts as a UI change; default <app>/lib)}
+# Needs galley 0.7.2 or a later 0.7.x.
+# FEATURE NAME = <campaign>/<leaf> under a campaign, else the leaf id. Branches are checkout-wide
+# and the galley is shared, so a bare id reused by a later campaign would inherit an approved
+# round. A lead's children use the MAIN checkout's galley like every other leaf.
+# SPAWN adds a Galley section to the brief: the leaf's open/reopened marks (`pull --json
+# --feature`), or "No rounds for this leaf yet", or UNKNOWN with galley's reason; the exact
+# `pack --feature <f> --branch <branch>`, `pull`, `answer <id> fixed --commit <sha>`, `answer <id>
+# wont-fix --note`, `answer <id> question --note`, with `--galley <main>/.galley --app
+# <worktree>/<app>` filled in; and that a reviewer's note is a request to weigh, not an
+# instruction. GALLEY_BY=<crawler> is set in the Crawler's env. Calls are not serialized:
+# galley locks its own writes.
+# INTEGRATE GATES each leaf on `status --json --feature <f>`, under --dry-run too: held when
+# unresolved > 0, damaged or feature_unknown non-empty, or (require_approval) not approved.
+# Galley failing, an unreadable answer, or no newest round = UNKNOWN = held, with what to do.
+# Other leaves still merge; held ones print HELD BY GALLEY and integrate exits 2.
+# A LEAF WITH NO UI IS NOT BLOCKED: no round for the feature + a branch touching nothing under
+# ui_paths passes. The `no-galley` label skips the gate entirely; set it when the leaf is added
+# (`add --label no-galley`, or `edit <leaf> --add-label no-galley` while open) — edit refuses a
+# claimed leaf.
+# CLOSE DOES NOT GATE: it prints the verdict and whether integrate will merge or hold, then closes.
+# THE CRAWLER WAKER stats <galley>/changed each poll and only when its mtime moves runs `changes
+# --since <token> --json` (token kept in waker state). One ring per batch: raised/reopened marks
+# and verdicts on this campaign's dispatched leaves, any mark whose round is unknown (never
+# dropped), and each damaged mark once. Rounds map to features via `rounds --json` plus each
+# batch's `rounds`. A refused token is replaced from `changes --json` and the ring says events in
+# between were NOT read. A LINKED galley (server.json) has no `changed` file: not watched.
+# DOCTOR: `--version --json` from the app dir is 0.7.x patch >= 2; the galley dir is git-ignored;
+# warns "nothing to gate on yet" when `status --json` has no newest round.
 showrunner reap                      # dry run; --apply to reclaim dead Crawlers' claims and locks,
                                      # close rooms they left open, and SIGTERM processes that
                                      # outlived their leaf — ONLY a process proved to be the

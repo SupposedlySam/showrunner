@@ -45,7 +45,7 @@ import time
 from .util import (atomic_write_json, boot_token, die, eprint, file_lock, git, now,
                    pid_alive, pid_is_ours, rel, run, same_boot, short_session,
                    try_file_lock)
-from . import events, gates, locks, worktree
+from . import events, galley, gates, locks, worktree
 
 RECORD = "campaign.json"
 
@@ -2288,6 +2288,8 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
         from .collide import never_integrated
         if _leaf is not None and never_integrated(_leaf):
             entry = dict(entry, _never=True)
+        if _leaf is not None:
+            entry = dict(entry, _leaf=_leaf)
         # Do not merge work certified by a gate that was answering a different question.
         wt = cfg.abspath(entry.get("worktree"))
         if wt and os.path.isdir(wt):
@@ -2344,6 +2346,7 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
                      "merged_proof": outcome.get("merged_proof")})
 
     refused_never = False
+    galley_held = False
     for entry in candidates:
         branch = entry["branch"]
         if entry.get("_never"):
@@ -2368,10 +2371,25 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
                            "different question. Restore its harness, or re-run the checks on "
                            "the merged result yourself and say so."]})
             return results, False
+        if galley.enabled(cfg):
+            # THE GALLEY GATE, before the merge and under --dry-run too. Only "pass" and
+            # "opt-out" merge: a held leaf and an UNKNOWN answer both refuse. The other branches
+            # go on — a held leaf is waiting on a reviewer, not broken, and its merge was never
+            # attempted, so nothing later stacks on it.
+            verdict, why = galley.gate(cfg, entry.get("_leaf"), branch, base, trunk(cfg))
+            if verdict not in ("pass", "opt-out"):
+                record({"crawler": entry["crawler"], "branch": branch,
+                        "status": "galley-%s" % verdict,
+                        "report": [why],
+                        "next": galley.HELD_NEXT % {"label": galley.NO_GALLEY}})
+                galley_held = True
+                continue
+            entry = dict(entry, _galley_note="galley %s — %s" % (verdict, why))
         rc, before, _ = git(["rev-parse", "HEAD"], cwd=trunk(cfg))
         before = before.strip()
         if dry_run:
-            record({"crawler": entry["crawler"], "branch": branch, "status": "would-merge"})
+            record({"crawler": entry["crawler"], "branch": branch, "status": "would-merge",
+                    "note": entry.get("_galley_note")})
             continue
 
         rc, out, err = git(["merge", "--no-ff", "--no-edit", branch], cwd=trunk(cfg))
@@ -2415,7 +2433,9 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
             "crawler": entry["crawler"], "branch": branch, "status": "integrated",
             "merged_proof": proof_path,
             "report": report,
-            "note": None if ok else "no baseline — merged without a no-new-failures comparison",
+            "note": "; ".join(n for n in (
+                None if ok else "no baseline — merged without a no-new-failures comparison",
+                entry.get("_galley_note")) if n) or None,
         })
         set_state(cfg, entry["crawler"], "integrated", integrated_ts=now())
         data = load(cfg)
@@ -2451,4 +2471,4 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
              "merged_proof": rel(proof_path, cfg.root) if proof_path else None,
              "proof_tracked": _is_tracked(cfg, proof_path) if proof_path else None})
         save(cfg, data)
-    return results, not refused_never
+    return results, not (refused_never or galley_held)

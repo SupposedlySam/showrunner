@@ -26953,9 +26953,595 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
        sh(["git", "status", "--porcelain", "--untracked-files=no"], root).stdout.strip(), "")
 
 
+# --------------------------------------------------------------- dispatch.galley
+# A FAKE GALLEY, answering from fixtures, so no Dart is needed. It strips the global
+# `--galley`/`--app` options, logs every call (argv, cwd, GALLEY_BY) and answers the first
+# fixture key that matches: the whole command, then its first two words, then the first.
+# The JSON shapes are galley 0.7.2's, captured from the real CLI.
+_FAKE_GALLEY = r'''#!%(py)s
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+glob = {}
+while argv and argv[0] in ("--galley", "--app"):
+    glob[argv[0]] = argv[1]
+    argv = argv[2:]
+with open(os.path.join(here, "calls.log"), "a") as fh:
+    fh.write(json.dumps({"argv": argv, "glob": glob, "cwd": os.getcwd(),
+                         "by": os.environ.get("GALLEY_BY")}) + "\n")
+fx = json.load(open(os.path.join(here, "fixtures.json")))
+for key in (" ".join(argv), " ".join(argv[:2]), " ".join(argv[:1])):
+    if key in fx:
+        a = fx[key]
+        out = a.get("out")
+        if out is not None:
+            sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+        if a.get("err"):
+            sys.stderr.write(a["err"] + "\n")
+        sys.exit(a.get("rc", 0))
+sys.stderr.write("fake galley: no fixture for %%r\n" %% (argv,))
+sys.exit(64)
+'''
+
+GALLEY_VERSION = {"out": {"galley": "0.7.2", "format": {"read": [1], "write": "1.0"}}}
+GALLEY_NO_ROUNDS = {"rc": 1, "err": 'galley: no round was pushed for feature "x": there are '
+                                    'no rounds yet'}
+
+
+def _galley_status(**over):
+    d = {"feature": "L1", "newest": {"round": 3, "commit": "abc",
+                                     "feature": {"name": "L1", "branch": "showrunner/L1"}},
+         "approved": True, "unresolved": 0,
+         "marks": {"open": 0, "answered": 0, "verified": 2, "reopened": 0, "withdrawn": 0},
+         "damaged": [], "feature_unknown": []}
+    d.update(over)
+    return {"out": d}
+
+
+def _fake_galley(fixtures):
+    d = tmpdir("fake-galley")
+    path = os.path.join(d, "galley")
+    with open(path, "w") as fh:
+        fh.write(_FAKE_GALLEY % {"py": sys.executable})
+    os.chmod(path, 0o755)
+    _galley_fixtures(d, fixtures)
+    return path, d
+
+
+def _galley_fixtures(d, fixtures):
+    with open(os.path.join(d, "fixtures.json"), "w") as fh:
+        json.dump(fixtures, fh)
+
+
+def _galley_calls(d):
+    try:
+        with open(os.path.join(d, "calls.log")) as fh:
+            return [json.loads(l) for l in fh if l.strip()]
+    except OSError:
+        return []
+
+
+def _galley_repo(fixtures, files=None, **gcfg):
+    """A repo with dispatch.galley enabled against a fake galley, app in `app/`."""
+    cfg = make_repo(files=files or {"README.md": "seed\n", "app/lib/main.dart": "x\n",
+                                    "server/api.py": "x\n", ".gitignore": ".galley/\n"})
+    exe, d = _fake_galley(fixtures)
+    cfg.data["dispatch"] = dict(cfg.data.get("dispatch") or {}, galley=dict(
+        {"enabled": True, "cmd": [exe], "app": "app"}, **gcfg))
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    config.write(cfg)
+    return cfg, d
+
+
+def _galley_leaf(cfg, g, leaf_id, path, labels=("backend",)):
+    """A closed leaf whose branch changes `path`."""
+    g.add("work " + leaf_id, leaf_id=leaf_id, labels=list(labels))
+    rec = worktree.spawn(cfg, g.show(leaf_id), actor=leaf_id)
+    campaign.record_spawn(cfg, rec, pid=DeadPid().pid)
+    full = os.path.join(rec["worktree"], path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "a") as fh:
+        fh.write("changed by %s\n" % leaf_id)
+    sh(["git", "add", "-A"], rec["worktree"])
+    sh(["git", "commit", "-q", "-m", "work " + leaf_id], rec["worktree"])
+    g.claim(leaf_id, leaf_id, pid=os.getpid())
+    g.close(leaf_id, "closed", rec["worktree"], "done")
+    return rec
+
+
+def test_galley_off_changes_nothing():
+    group("dispatch.galley OFF: spawn's brief, integrate and doctor are byte-for-byte what they "
+          "were, and galley is never run")
+    if not have("git"):
+        skip("the galley-off group", "git is not installed")
+        return
+    from showrunner import galley as GL
+    cfg = make_repo(files={"README.md": "seed\n", "app/lib/main.dart": "x\n"})
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    config.write(cfg)
+    exe, d = _fake_galley({"status": _galley_status(approved=False, unresolved=4),
+                           "pull": GALLEY_NO_ROUNDS, "--version": GALLEY_VERSION})
+    g = new_graph(cfg)
+    rec = _galley_leaf(cfg, g, "OFF1", "app/lib/main.dart")
+    sr = os.path.join(ROOT, "bin", "showrunner")
+
+    def surfaces():
+        b = brief.build(cfg, g.show("OFF1"), rec)
+        res, ok_ = campaign.integrate(cfg, g, dry_run=True)
+        doc = subprocess.run([sys.executable, sr, "doctor"], capture_output=True, text=True,
+                             cwd=cfg.root, stdin=subprocess.DEVNULL)
+        return b, (res, ok_), doc.stdout, GL.crawler_env(cfg, rec)
+
+    before = surfaces()
+    cfg.data["dispatch"] = dict(cfg.data.get("dispatch") or {},
+                                galley={"enabled": False, "cmd": [exe], "app": "app"})
+    config.write(cfg)
+    after = surfaces()
+    eq("the brief with galley configured but OFF is byte-for-byte the brief without it",
+       after[0], before[0])
+    eq("...integrate's verdict too — a held round does not hold a leaf when galley is off",
+       after[1], before[1])
+    ok("...and integrate still merges it (would-merge)",
+       [r["status"] for r in after[1][0]] == ["would-merge"], after[1])
+    eq("...doctor's report too", after[2], before[2])
+    eq("...and the Crawler's environment gains nothing", after[3], {})
+    eq("galley was NEVER RUN with it off", _galley_calls(d), [])
+    cfg.data["dispatch"]["galley"]["enabled"] = True
+    GL.brief_block(cfg, g.show("OFF1"), rec)
+    ok("THE PAIR: the same fake IS run once galley is on — one pull for the brief", [c["argv"][0] for c in _galley_calls(d)] == ["pull"],
+       _galley_calls(d))
+
+
+def test_galley_brief():
+    group("dispatch.galley ON: the brief carries the leaf's open marks and the exact commands, "
+          "and the Crawler's environment carries GALLEY_BY")
+    if not have("git"):
+        skip("the galley brief group", "git is not installed")
+        return
+    from showrunner import galley as GL
+    item = lambda i, st, note: {  # noqa: E731
+        "id": i, "status": st, "round": 2, "raised_in": 1, "frame": "home", "where": "home/fab",
+        "mark": {"id": i, "frame": "home", "note": note, "by": "rev@x", "history": []}}
+    pull = {"out": {"latest_round": 2, "items": [
+        item("m-open", "open", "the button is cramped"),
+        item("m-again", "reopened", "still clipped"),
+        item("m-done", "answered", "ANSWERED NOTE")], "damaged": [], "feature": "B1",
+        "feature_unknown": [], "of_other_features": 0}}
+    cfg, d = _galley_repo({"pull": pull})
+    g = new_graph(cfg)
+    g.add("ui work", leaf_id="B1", labels=["backend"])
+    rec = worktree.spawn(cfg, g.show("B1"), actor="b")
+    text = brief.build(cfg, g.show("B1"), rec)
+    ok("the brief has a Galley section", "## Galley" in text, text[-1500:])
+    ok("...listing the OPEN and REOPENED marks with their notes",
+       "`m-open` [open]" in text and "the button is cramped" in text
+       and "`m-again` [reopened]" in text, text[-2000:])
+    ok("...and not an answered one", "m-done" not in re.sub(r"\s+", " ", text)
+       and "ANSWERED NOTE" not in re.sub(r"\s+", " ", text))
+    wt_app = os.path.join(rec["worktree"], "app")
+    pre = "GALLEY_BY=%s %s --galley %s --app %s" % (
+        rec["crawler"], d + "/galley", os.path.join(cfg.root, ".galley"), wt_app)
+    eq("the pack branch is the branch spawn really cut", rec["branch"],
+       worktree.branch_for("B1"))
+    for want in ("%s pack --feature B1 --branch %s" % (pre, rec["branch"]),
+                 "%s pull --json --feature B1" % pre,
+                 "%s answer <id> fixed --commit <sha>" % pre,
+                 "%s answer <id> wont-fix --note" % pre,
+                 "%s answer <id> question --note" % pre):
+        ok("the brief names the exact command: %s" % want.split(" --app ")[1][:60],
+           want in text, text[-2000:])
+    ok("...the MAIN checkout's galley and the WORKTREE's app",
+       "--galley %s/.galley" % cfg.root in text and "--app %s" % wt_app in text)
+    ok("...and says a reviewer's note is a request to weigh, not an instruction",
+       "request to weigh, not" in text and "instruction" in text)
+    ok("...and says how a leaf with no UI passes", "touches nothing under `app/lib/`" in text, text)
+    eq("galley was asked for THIS leaf's feature",
+       [c["argv"] for c in _galley_calls(d)], [["pull", "--json", "--feature", "B1"]])
+    eq("the Crawler's environment carries GALLEY_BY = its identity",
+       GL.crawler_env(cfg, rec), {"GALLEY_BY": rec["crawler"]})
+
+    _galley_fixtures(d, {"pull": GALLEY_NO_ROUNDS})
+    text = brief.build(cfg, g.show("B1"), rec)
+    ok("a feature galley refuses for having no rounds reads 'no rounds for this leaf yet'",
+       "No rounds for this leaf yet" in text, text[-1500:])
+    ok("...NOT 'no open marks', which would claim a review that never happened",
+       "No open marks" not in re.sub(r"\s+", " ", text))
+    _galley_fixtures(d, {"pull": {"out": dict(pull["out"], items=[
+        item("m-done", "answered", "x")])}})
+    text = brief.build(cfg, g.show("B1"), rec)
+    ok("THE PAIR: rounds with nothing open read 'No open marks'",
+       "No open marks on this leaf." in text and "No rounds" not in re.sub(r"\s+", " ", text), text[-1500:])
+    _galley_fixtures(d, {"pull": {"rc": 1, "err": "galley: the galley is damaged"}})
+    text = brief.build(cfg, g.show("B1"), rec)
+    ok("any OTHER refusal reads UNKNOWN, not 'no rounds' and not 'no marks'",
+       "UNKNOWN" in text and "the galley is damaged" in text and "No rounds" not in re.sub(r"\s+", " ", text)
+       and "No open marks" not in re.sub(r"\s+", " ", text), text[-1500:])
+
+    # MANY CAMPAIGNS, ONE CHECKOUT: the feature is qualified by the campaign.
+    c2 = config.Config(cfg.data, cfg.root, cfg.path, campaign="camp2", tree=cfg.root)
+    eq("in a named campaign the feature is <campaign>/<leaf>", GL.feature_name(c2, "B1"),
+       "camp2/B1")
+    eq("...and with no campaign it is the leaf id", GL.feature_name(cfg, "B1"), "B1")
+    eq("...and maps back only within its own campaign",
+       (GL.leaf_of_feature(c2, "camp2/B1"), GL.leaf_of_feature(c2, "camp9/B1")), ("B1", None))
+    # TIERED: a lead's sub-campaign config still points at the MAIN checkout's galley.
+    eq("a lead Crawler's children use the main checkout's galley",
+       GL.galley_dir(c2), os.path.join(cfg.root, ".galley"))
+
+
+def test_galley_integrate_gate():
+    group("dispatch.galley ON: integrate refuses a leaf whose newest round is not clear, and "
+          "reads an unknown as a refusal, never as a pass")
+    if not have("git"):
+        skip("the galley gate group", "git is not installed")
+        return
+    from showrunner import galley as GL
+    cfg, d = _galley_repo({"status": _galley_status()})
+    g = new_graph(cfg)
+    rec = _galley_leaf(cfg, g, "L1", "app/lib/main.dart")
+    leaf = g.show("L1")
+    base = campaign.base_branch(cfg)
+
+    def verdict(fx, **gcfg):
+        _galley_fixtures(d, {"status": fx})
+        cfg.data["dispatch"]["galley"].update(gcfg)
+        return GL.gate(cfg, leaf, rec["branch"], base, cfg.root)
+
+    def through_integrate(fx):
+        """The same answer seen by INTEGRATE, a second observer of each reason: (status, report)."""
+        _galley_fixtures(d, {"status": fx})
+        res, _ = campaign.integrate(cfg, g, only=["L1"], dry_run=True)
+        row = next((r for r in res if r.get("crawler") == rec["crawler"]), {})
+        return row.get("status"), " ".join(row.get("report") or [])
+
+    eq("all clear passes", verdict(_galley_status())[0], "pass")
+    eq("...and integrate --dry-run would merge it", through_integrate(_galley_status())[0],
+       "would-merge")
+    v = verdict(_galley_status(unresolved=2))
+    ok("unresolved > 0 refuses, saying how many", v[0] == "held" and "2 unresolved" in v[1], v)
+    v = verdict(_galley_status(damaged=[{"id": "m9", "why": "bad anchor"}]))
+    ok("a damaged mark refuses, naming it", v[0] == "held" and "m9" in v[1], v)
+    v = through_integrate(_galley_status(damaged=[{"id": "m9", "why": "bad anchor"}]))
+    ok("...and integrate holds it, reporting the damaged mark",
+       v[0] == "galley-held" and "damaged: m9" in v[1], v)
+    v = verdict(_galley_status(feature_unknown=[{"round": 2, "why": "?"}]))
+    ok("an unknown feature refuses", v[0] == "held" and "unknown feature" in v[1], v)
+    v = through_integrate(_galley_status(feature_unknown=[{"round": 2, "why": "?"}]))
+    ok("...and integrate holds it, reporting the unknown feature",
+       v[0] == "galley-held" and "unknown feature on: 2" in v[1], v)
+    v = verdict(_galley_status(approved=False))
+    ok("approved false refuses while require_approval is on (the default)",
+       v[0] == "held" and "not approved" in v[1], v)
+    v = through_integrate(_galley_status(approved=False))
+    ok("...and integrate holds it, reporting the missing approval",
+       v[0] == "galley-held" and "not approved" in v[1], v)
+    eq("...and passes with require_approval off",
+       verdict(_galley_status(approved=False), require_approval=False)[0], "pass")
+    cfg.data["dispatch"]["galley"]["require_approval"] = True
+    v = verdict({"rc": 1, "err": "galley: the galley is locked by a bad writer"})
+    ok("galley exiting 1 for any other reason is UNKNOWN and refuses, saying what to do",
+       v[0] == "unknown" and "locked by a bad writer" in v[1] and "doctor" in v[1], v)
+    v = verdict({"rc": 70, "err": "boom"})
+    eq("...as is any other exit", v[0], "unknown")
+    v = verdict(_galley_status(newest=None))
+    ok("a null newest is UNKNOWN and refuses", v[0] == "unknown" and "Pack a round" in v[1], v)
+    v = through_integrate(_galley_status(newest=None))
+    ok("...and integrate holds it as UNKNOWN, saying there is nothing to gate on",
+       v[0] == "galley-unknown" and "nothing to gate on" in v[1], v)
+    st = _galley_status()
+    del st["out"]["feature_unknown"]
+    eq("a status missing a field it must read is UNKNOWN, not clear", verdict(st)[0], "unknown")
+    eq("a reply that is not JSON is UNKNOWN", verdict({"out": "not json"})[0], "unknown")
+    v = verdict(GALLEY_NO_ROUNDS)
+    ok("no round for a leaf that CHANGED UI holds it, naming the file and the opt-out",
+       v[0] == "held" and "app/lib/main.dart" in v[1] and "no-galley" in v[1], v)
+    v = through_integrate(GALLEY_NO_ROUNDS)
+    ok("...and integrate holds it, naming the UI file it changed",
+       v[0] == "galley-held" and "app/lib/main.dart" in v[1], v)
+
+    # THE OPT-OUTS: a leaf that never touched UI is not blocked.
+    rec2 = _galley_leaf(cfg, g, "S1", "server/api.py")
+    _galley_fixtures(d, {"status": GALLEY_NO_ROUNDS})
+    v = GL.gate(cfg, g.show("S1"), rec2["branch"], base, cfg.root)
+    ok("no round and a branch that touches nothing under the UI paths OPTS OUT",
+       v[0] == "opt-out" and "app/lib" in v[1], v)
+    v = GL.gate(cfg, g.show("S1"), "showrunner/no-such-branch", base, cfg.root)
+    ok("...but when the diff cannot be read it is UNKNOWN, not an opt-out", v[0] == "unknown", v)
+    ok("...and says the diff could not be read, so whether it touched UI is unknown",
+       "could not be read" in v[1] and "unknown" in v[1], v)
+    rec3 = _galley_leaf(cfg, g, "N1", "app/lib/other.dart", labels=("backend", GL.NO_GALLEY))
+    n = len(_galley_calls(d))
+    _galley_fixtures(d, {"status": _galley_status(unresolved=5)})
+    v = GL.gate(cfg, g.show("N1"), rec3["branch"], base, cfg.root)
+    ok("the no-galley label opts a leaf out even when it changed UI, without asking galley",
+       v[0] == "opt-out" and len(_galley_calls(d)) == n, v)
+
+    # THROUGH integrate itself. Per feature: S1 never packed a round.
+    s1_none = {"status --json --feature S1": GALLEY_NO_ROUNDS}
+    _galley_fixtures(d, dict(s1_none, status=_galley_status(unresolved=1)))
+    res, ok_ = campaign.integrate(cfg, g)
+    by = {r["crawler"]: r for r in res}
+    ok("integrate HOLDS the leaf with an unresolved mark and does not merge it",
+       by.get(rec["crawler"], {}).get("status") == "galley-held"
+       and not campaign.is_merged(cfg, rec["branch"], "HEAD"), res)
+    ok("...while the other leaves, judged on their own, are merged — the UI-free one and the "
+       "labelled one", by.get(rec2["crawler"], {}).get("status") == "integrated"
+       and by.get(rec3["crawler"], {}).get("status") == "integrated", res)
+    eq("...and the batch is not ok", ok_, False)
+    feats = [c["argv"][-1] for c in _galley_calls(d) if c["argv"][:1] == ["status"]]
+    ok("galley is asked per leaf, by feature name", "L1" in feats, feats)
+    calls = [c for c in _galley_calls(d) if c["argv"][:1] == ["status"]]
+    ok("showrunner's own calls name the main checkout's galley and app",
+       calls and calls[-1]["glob"] == {"--galley": os.path.join(cfg.root, ".galley"),
+                                       "--app": os.path.join(cfg.root, "app")}, calls[-1:])
+    res, ok_ = campaign.integrate(cfg, g, dry_run=True)
+    ok("--dry-run applies the gate too", [r["status"] for r in res] == ["galley-held"], res)
+    # THE VERB: a held leaf is reported as HELD, not as integrate STOPPING on a failure — and a
+    # never-integrated leaf beside it does not turn it into a STOPPED either.
+    _galley_leaf(cfg, g, "X1", "server/x.py", labels=("backend", "no-integrate"))
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    p = subprocess.run([sys.executable, sr, "integrate", "--dry-run"], capture_output=True,
+                       text=True, cwd=cfg.root)
+    err = re.sub(r"\s+", " ", p.stderr)
+    eq("`integrate` exits 2 while a leaf is held", p.returncode, 2)
+    ok("...printing HELD BY GALLEY", "HELD BY GALLEY: 1 branch(es)" in err, p.stderr[-800:])
+    ok("...saying the other branches were judged on their own",
+       "The others were judged on their own" in err, p.stderr[-800:])
+    ok("...and NOT 'STOPPED on the first failure', since nothing was stopped",
+       "STOPPED on the first failure" not in err, p.stderr[-800:])
+    p = subprocess.run([sys.executable, sr, "integrate", "--dry-run", "--only", "X1"], capture_output=True,
+                       text=True, cwd=cfg.root)
+    err = re.sub(r"\s+", " ", p.stderr)
+    ok("THE PAIR: a never-integrated leaf asked for BY NAME, with nothing held, still prints "
+       "the STOPPED line it always did", p.returncode == 2
+       and "STOPPED on the first failure" in err and "HELD BY GALLEY" not in err,
+       p.stdout[-600:] + p.stderr[-600:])
+    _galley_fixtures(d, dict(s1_none, status=_galley_status()))
+    res, ok_ = campaign.integrate(cfg, g)
+    ok("once the round is clear the leaf merges",
+       ok_ and [r["status"] for r in res if r["crawler"] == rec["crawler"]] == ["integrated"],
+       res)
+    ok("...and the merge records the galley verdict it passed on",
+       "galley pass" in (next((r for r in res if r["crawler"] == rec["crawler"]), {}).get("note")
+                         or ""), res)
+
+
+def test_galley_close_does_not_gate():
+    group("dispatch.galley ON: close SAYS the galley verdict and does not refuse on it — "
+          "integrate owns the gate")
+    if not have("git"):
+        skip("the galley close group", "git is not installed")
+        return
+    cfg, d = _galley_repo({"status": _galley_status(unresolved=3, approved=False)})
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    p = subprocess.run([sys.executable, sr, "add", "ui leaf", "--id", "C1", "--label", "backend"],
+                       capture_output=True, text=True, cwd=cfg.root, stdin=subprocess.DEVNULL)
+    ok("add C1", p.returncode == 0, p.stderr[-300:])
+    g = new_graph(cfg)
+    g.claim("C1", "c", pid=os.getpid())
+    proof = os.path.join(cfg.root, "proof-C1.txt")
+    with open(proof, "w") as fh:
+        fh.write("done\n")
+    p = subprocess.run([sys.executable, sr, "close", "C1", "--proof", "proof-C1.txt",
+                        "--reason", "done", "--premise", "holds", "--premise-read", "README.md"],
+                       capture_output=True, text=True, cwd=cfg.root, stdin=subprocess.DEVNULL)
+    ok("close with unresolved marks and no approval SUCCEEDS", p.returncode == 0,
+       (p.stdout + p.stderr)[-600:])
+    ok("...and says the leaf is held, and that integrate holds it",
+       "galley: held" in p.stdout and "3 unresolved" in p.stdout
+       and "integrate will hold it" in p.stdout, p.stdout[-600:])
+    eq("...the leaf is closed", new_graph(cfg).show("C1")["status"], "closed")
+
+
+def test_galley_wake():
+    group("dispatch.galley ON: the Crawler waker reads galley only when `changed` moves, and "
+          "rings once per batch for this campaign's leaves")
+    if not have("git"):
+        skip("the galley wake group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    from showrunner import galley as GL
+    cfg, g, rec, tp = _crawler_fixture("W1")
+    _append_tx(tp, [_tx("tool_use", time.time())])
+    exe, d = _fake_galley({
+        "changes --json": {"out": {"token": "T0"}},
+        "rounds": {"out": {"newest": 1, "rounds": [
+            {"round": 1, "feature": {"name": "W1", "branch": "showrunner/W1"}},
+            {"round": 2, "feature": {"name": "OTHER", "branch": "showrunner/OTHER"}}]}}})
+    cfg.data["dispatch"] = {"galley": {"enabled": True, "cmd": [exe]}}
+    cfg.data["crawler_waker"] = {"quiet_sec": 180, "poll_sec": 20, "budget_sec": 60}
+    gdir = os.path.join(cfg.root, ".galley")
+    os.makedirs(gdir, exist_ok=True)
+    changed = os.path.join(gdir, "changed")
+    with open(changed, "w") as fh:
+        fh.write("2026-12-08T00:00:00Z\n")
+    clock = [float(time.time())]
+    quiet = lambda _c: {"blocked_crawlers": [], "stalled_crawlers": []}  # noqa: E731
+
+    def drive():
+        return CW.run(cfg, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                      now=lambda: clock[0], ask=quiet)
+
+    def touch(t):
+        os.utime(changed, (t, t))
+
+    touch(1000)
+    code, text = drive()
+    eq("the first waker takes a token and rings nothing", code, 0)
+    eq("...from one plain `changes --json` and one `rounds --json`",
+       [c["argv"] for c in _galley_calls(d)], [["changes", "--json"], ["rounds", "--json"]])
+    st = CW.load_state(cfg).get("galley") or {}
+    ok("...kept in showrunner's state, with the round map seeded",
+       st.get("token") == "T0" and st.get("rounds", {}).get("1") == "W1", st)
+    n = len(_galley_calls(d))
+    code, text = drive()
+    eq("with `changed` untouched: no ring", code, 0)
+    eq("...and NO galley call at all over a whole waker's budget", len(_galley_calls(d)), n)
+
+    mark = lambda m, ev, rnd, note: {  # noqa: E731
+        "mark": m, "seq": 1, "event": ev, "by": "rev@x", "at": "t", "frame": "f",
+        "note": note, "raised_in": rnd}
+    _galley_fixtures(d, {"changes --since": {"out": {
+        "token": "T1", "rounds": [{"round": 3, "feature": {"name": "W1"}}],
+        "marks": [mark("m1", "raised", 1, "cramped"), mark("m2", "reopened", 3, "still"),
+                  mark("m3", "raised", 2, "NOT MINE"), mark("m4", "answered", 1, "ANSWERED"),
+                  mark("m5", "raised", None, "where")],
+        "verdicts": [{"round": 3, "verdict": "approved", "by": "lead@x", "at": "t"},
+                     {"round": 2, "verdict": "approved", "by": "OTHERREV", "at": "t"}],
+        "damaged": [{"id": "m7", "why": "anchor lost"}]}}})
+    touch(2000)
+    code, text = drive()
+    eq("`changed` moved: ONE ring", code, 2)
+    sinces = [c["argv"] for c in _galley_calls(d)[n:]]
+    eq("...from one `changes --since <token>`", sinces, [["changes", "--since", "T0", "--json"]])
+    ok("...naming a raised mark on this campaign's leaf", "`m1` raised" in text
+       and "leaf W1" in text and "cramped" in text, text)
+    ok("...a reopened mark on a round the batch itself introduced", "`m2` reopened" in text, text)
+    ok("...a verdict on this leaf's round", "verdict `approved` by lead@x" in text, text)
+    ok("...a mark whose round is UNKNOWN (raised_in null), rung rather than dropped",
+       "`m5`" in text and "UNKNOWN round" in text, text)
+    ok("...and the damaged mark", "`m7`" in text and "anchor lost" in text, text)
+    ok("NOT another feature's mark or verdict", "NOT MINE" not in re.sub(r"\s+", " ", text)
+       and "OTHERREV" not in re.sub(r"\s+", " ", text) and "m3" not in text, text)
+    ok("...nor an event that is not a raise or a reopen", "ANSWERED" not in re.sub(r"\s+", " ", text), text)
+    eq("the token advanced", (CW.load_state(cfg).get("galley") or {}).get("token"), "T1")
+
+    _galley_fixtures(d, {"changes --since": {"out": {
+        "token": "T2", "rounds": [], "marks": [], "verdicts": [],
+        "damaged": [{"id": "m7", "why": "anchor lost"}]}}})
+    touch(3000)
+    code, text = drive()
+    eq("damaged repeats on every call, and rings once per mark id", code, 0)
+    eq("...while the token still advances",
+       (CW.load_state(cfg).get("galley") or {}).get("token"), "T2")
+
+    _galley_fixtures(d, {"changes --since": {"rc": 1, "err": "the token is not one `galley "
+                                                             "changes` gave"},
+                         "changes --json": {"out": {"token": "T9"}},
+                         "rounds": {"out": {"newest": None, "rounds": []}}})
+    touch(4000)
+    code, text = drive()
+    ok("a REFUSED token rings, and says so — it is not 'nothing changed'",
+       code == 2 and "REFUSED the saved token" in text and "NOT read" in text, (code, text))
+    eq("...and resets with a plain `changes --json`",
+       (CW.load_state(cfg).get("galley") or {}).get("token"), "T9")
+
+    # A LINKED galley has no `changed` file and is not polled.
+    with open(os.path.join(gdir, "server.json"), "w") as fh:
+        fh.write("{}")
+    n = len(_galley_calls(d))
+    touch(5000)
+    code, _ = drive()
+    eq("a linked galley is never polled: no galley call at all", len(_galley_calls(d)), n)
+    eq("...and nothing rings for it", code, 0)
+    eq("...and changed_mtime reads it as unwatched", GL.changed_mtime(cfg), None)
+    os.remove(os.path.join(gdir, "server.json"))
+
+    # The pure function, for the counts the ring text cannot show.
+    _galley_fixtures(d, {"changes --since": {"out": {
+        "token": "B", "marks": [mark("x1", "raised", 1, "a"), mark("x2", "raised", 1, "b")]}}})
+    lines, new = GL.wake(cfg, {"token": "A", "rounds": {"1": "W1"}}, ["W1"])
+    eq("two raised marks in one batch are two lines of ONE ring", len(lines), 2)
+    lines, new = GL.wake(cfg, {"token": "A", "rounds": {"1": "W1"}}, ["OTHER-LEAF"])
+    eq("...and none for a campaign that did not dispatch that leaf", lines, [])
+    _galley_fixtures(d, {"changes --since": {"out": {
+        "token": "C", "marks": [mark("u1", "raised", None, "where"),
+                                mark("u2", "reopened", 99, "what round")],
+        "damaged": [{"id": "dz", "why": "lost"}]}},
+        "rounds": {"out": {"newest": 1, "rounds": [{"round": 1, "feature": {"name": "W1"}}]}}})
+    lines, new = GL.wake(cfg, {"token": "A", "rounds": {"1": "W1"}}, ["W1"])
+    ok("a null raised_in rings as an UNKNOWN round", any("`u1`" in l and "UNKNOWN round" in l
+                                                         for l in lines), lines)
+    ok("...and a round no `rounds` answer names rings too, saying so",
+       any("`u2`" in l and "no `rounds` answer names" in l for l in lines), lines)
+    eq("...with the damaged mark: three lines", len(lines), 3)
+    lines2, _ = GL.wake(cfg, new, ["W1"])
+    ok("the SAME damaged id in the next batch does not ring again",
+       not any("`dz`" in l for l in lines2), lines2)
+    ok("...while the marks in it still do", any("`u1`" in l for l in lines2), lines2)
+    # NO TOKEN HELD (state lost, or a waker that never seeded): a fresh token is taken, and the
+    # ring says the events before it were never read — silence would read as "nothing happened".
+    _galley_fixtures(d, {"changes --json": {"out": {"token": "FRESH"}},
+                         "rounds": {"out": {"newest": 1, "rounds": [
+                             {"round": 1, "feature": {"name": "W1"}}]}}})
+    lines, new = GL.wake(cfg, {}, ["W1"])
+    ok("with no token held, wake rings that events before now were NOT read",
+       len(lines) == 1 and "no token was held" in lines[0] and "NOT read" in lines[0], lines)
+    eq("...and holds the fresh token and round map afterwards",
+       (new.get("token"), new.get("rounds")), ("FRESH", {"1": "W1"}))
+    _galley_fixtures(d, {"changes --json": {"rc": 2, "err": "boom"}})
+    lines, new = GL.wake(cfg, {}, ["W1"])
+    ok("THE PAIR: a seed that FAILS rings that nothing was read, and holds no token",
+       len(lines) == 1 and "no events read" in lines[0] and not new.get("token"), (lines, new))
+
+
+def test_galley_doctor():
+    group("dispatch.galley ON: doctor checks the version, the app dir, the ignore rule and a "
+          "round to gate on")
+    if not have("git"):
+        skip("the galley doctor group", "git is not installed")
+        return
+    from showrunner import galley as GL
+    cfg, d = _galley_repo({"--version": GALLEY_VERSION,
+                           "status": _galley_status()})
+
+    def levels():
+        return [(lvl, msg) for lvl, msg in GL.doctor(cfg)]
+
+    def first_level():
+        # The version line comes first; an empty report fails here instead of raising.
+        return (levels() or [(None, "")])[0][0]
+
+    got = levels()
+    ok("a healthy setup reports ok on every line",
+       got and all(l == "ok" for l, _ in got) and len(got) == 3, got)
+    ok("...and the version came from the app dir",
+       any(c["argv"] == ["--version", "--json"] and c["cwd"].endswith("/app")
+           for c in _galley_calls(d)), _galley_calls(d))
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.6.10"}}, "status": _galley_status()})
+    got = levels()
+    ok("a wrong MINOR is an error naming the minimum",
+       bool(got) and got[0][0] == "error" and "0.7.2" in got[0][1], got)
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.8.0"}}, "status": _galley_status()})
+    eq("...a NEWER minor is refused too, not assumed compatible", first_level(), "error")
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.7.1"}}, "status": _galley_status()})
+    eq("...and patch 1 of the right minor", first_level(), "error")
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.7.3"}}, "status": _galley_status()})
+    eq("...while patch 3 passes", first_level(), "ok")
+    eq("MIN_VERSION is the one constant", GL.MIN_VERSION, (0, 7, 2))
+    with open(os.path.join(cfg.root, ".gitignore"), "w") as fh:
+        fh.write("other\n")
+    got = levels()
+    ok("a .galley that git does not ignore is an error",
+       any(l == "error" and "not git-ignored" in m for l, m in got), got)
+    with open(os.path.join(cfg.root, ".gitignore"), "w") as fh:
+        fh.write(".galley/\n")
+    _galley_fixtures(d, {"--version": GALLEY_VERSION, "status": _galley_status(newest=None)})
+    got = levels()
+    ok("no round warns 'nothing to gate on yet'",
+       any(l == "warn" and "nothing to gate on yet" in m for l, m in got), got)
+    os.makedirs(os.path.join(cfg.root, ".galley"), exist_ok=True)
+    with open(os.path.join(cfg.root, ".galley", "server.json"), "w") as fh:
+        fh.write("{}")
+    got = levels()
+    ok("a linked galley is named, and that the waker does not watch it",
+       any(l == "warn" and "LINKED" in m and "does not watch" in m for l, m in got), got)
+    cfg.data["dispatch"]["galley"]["app"] = "nope"
+    got = levels()
+    ok("an app dir that does not exist is an error", any(
+        l == "error" and "not a directory" in m for l, m in got), got)
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    cfg.data["dispatch"]["galley"]["app"] = "app"
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.6.10"}}, "status": _galley_status()})
+    p = subprocess.run([sys.executable, sr, "doctor"], capture_output=True, text=True,
+                       cwd=cfg.root, stdin=subprocess.DEVNULL)
+    ok("the doctor VERB prints the galley error",
+       "galley 0.6.10; showrunner needs 0.7.x" in p.stdout, p.stdout[-800:])
+
+
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
