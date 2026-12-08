@@ -33,7 +33,7 @@ import shutil
 import time
 
 from .util import (UNKNOWN_BOOT, boot_token, die, eprint, now, pid_alive, pid_readable,
-                   same_boot)
+                   same_boot, stamp, user_config_dir)
 
 FREE, HELD, STALE = "FREE", "HELD", "STALE"
 # A fourth state, and the reason it exists is the whole point of this module. STALE means
@@ -239,16 +239,21 @@ class Lock:
                 # busy resource and leaves the corruption in place for the next caller to
                 # rediscover. A human clears this, because only a human can find out whether
                 # the holder is still running.
-                die("lock %r holds an UNREADABLE pid (%r) — it cannot be proved dead, so it "
-                    "will not be reclaimed. A partial write by a LIVE holder looks exactly "
-                    "like this. Find out whether %s is still running, then "
-                    "`showrunner lock release %s --force` if it is not."
-                    % (self.name, (h.get("pid") or "")[:40], h.get("who") or "the holder",
-                       self.name), code=2)
+                self.refuse_unreadable(h)
 
             if time.time() >= deadline:
                 return False
             time.sleep(poll)
+
+    def refuse_unreadable(self, h):
+        """Exit 2 naming the holder and the manual repair. One wording for a single lock and
+        for any slot of a pool, so the refusal a human reads does not depend on capacity."""
+        die("lock %r holds an UNREADABLE pid (%r) — it cannot be proved dead, so it "
+            "will not be reclaimed. A partial write by a LIVE holder looks exactly "
+            "like this. Find out whether %s is still running, then "
+            "`showrunner lock release %s --force` if it is not."
+            % (self.name, ((h or {}).get("pid") or "")[:40], (h or {}).get("who") or "the holder",
+               self.name), code=2)
 
     def release(self, pid=None, force=False):
         h = self.holder()
@@ -261,6 +266,149 @@ class Lock:
         return True
 
 
+# ------------------------------------------------------------------ capacity and scope
+#
+# A RESOURCE MAY HAVE N HOLDERS. Each slot is the primitive above, unchanged — its own mkdir, pid,
+# boot token and proof-of-death — so capacity adds no new liveness rule, only more doors. Slot 1
+# is `<name>.lock`, exactly the directory a single-holder lock has always used, and slots 2..N
+# are `<name>.2.lock`, ...; a capacity-1 resource is therefore byte-for-byte what it was, and
+# `reap`, `on_disk` and every older reader see nothing new.
+#
+# SCOPE SAYS WHOSE MACHINE-SHARE IT IS. "repo" (the default) keeps slots under the repo's own lock
+# root. "machine" puts them under one per-user root every repo on this machine shares, because a
+# test suite heavy enough to hurt the machine hurts it whichever repo started it — two repos each
+# holding "their" one slot is the per-repo mutex that serialises nothing that matters.
+
+REPO, MACHINE = "repo", "machine"
+SCOPES = (REPO, MACHINE)
+
+# BUILT IN, so a verify.yaml can name it in a repo that configures nothing. It has no `match`
+# patterns, on purpose: it is taken by the consumer (`lock run suite -- ...`) and never inferred
+# from a command line, so it cannot route a leaf, block a guard or serialise a lane in a repo
+# that never mentions it. Capacity is computed (see `default_capacity`).
+BUILTIN = {"suite": {"scope": MACHINE}}
+
+
+def _cpu_count():
+    """Logical CPUs. A seam so the suite can measure both sides of the threshold."""
+    return os.cpu_count() or 1
+
+
+def default_capacity(name):
+    """`suite` runs two at once on a machine with 12+ logical CPUs and one below that. Every
+    other resource holds one: a single-consumer resource is the reason this module exists."""
+    if name == "suite":
+        return 2 if _cpu_count() >= 12 else 1
+    return 1
+
+
+def machine_lock_root():
+    """The ONE per-user root machine-scoped slots live under. Beside the user-level config, via
+    the same helper, so the suite's XDG isolation covers it and two repos cannot disagree about
+    where "machine" is. Absolute by construction and never inside a worktree."""
+    return os.path.join(user_config_dir(), "locks")
+
+
+def _waited(seconds):
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm%02ds" % divmod(seconds, 60)
+    h, rest = divmod(seconds, 3600)
+    return "%dh%02dm" % (h, rest // 60)
+
+
+class Pool:
+    """N slots of one resource. Acquire takes any FREE slot, or reclaims a PROVED-DEAD one."""
+
+    def __init__(self, root, name, capacity=1, scope=REPO, record=None):
+        self.root = root
+        self.name = name
+        self.scope = scope
+        self.capacity = max(1, int(capacity))
+        # Written into every slot this pool takes, beside the caller's own extras. A machine-scoped
+        # pool records the repo it was taken from, so a waiter in ANOTHER repo can say which one.
+        self.record = dict(record or {})
+        self.slots = [Lock(root, slot_name(name, i)) for i in range(self.capacity)]
+
+    def states(self):
+        return [(lock,) + lock.state() for lock in self.slots]
+
+    def _holder_line(self, rows):
+        parts = []
+        for lock, _, h in rows:
+            parts.append("%s (pid %s, %s, since %s)"
+                         % (h.get("who") or "?", h.get("pid") or "?",
+                            h.get("repo") or ("this repo" if self.scope == REPO else "?"),
+                            stamp(h.get("ts"))))
+        return "; ".join(parts)
+
+    def acquire(self, pid, who, session=None, wait=0, poll=1.0, extra=None, announce=None):
+        """The slot taken (a `Lock`), or None when every slot stayed HELD to the deadline.
+
+        `wait` is seconds, and `float("inf")` has no deadline. UNREADABLE is never reclaimed and
+        never waited on: a slot in that state is skipped while another slot can be taken, and
+        refuses (exit 2, the single-lock wording) when none can — polling would spin to the
+        deadline and hand back a False that reads exactly like a busy resource.
+
+        `announce`, when given, is called with ONE line when the wait starts, again only when
+        the set of holders changes, and once more on acquiring after a wait. Never per poll.
+        """
+        start = time.time()
+        deadline = start + max(0, wait)
+        shown = None
+        while True:
+            unreadable = None
+            held = []
+            for lock in self.slots:
+                state, h = lock.state()
+                if state == UNREADABLE:
+                    state, h = lock.settled_state()
+                if state == UNREADABLE:
+                    unreadable = unreadable or (lock, h)
+                    continue
+                if state == HELD:
+                    held.append((lock, state, h))
+                    continue
+                # FREE or STALE: the primitive takes it, or reclaims it by proof of death. It can
+                # still lose a race to another acquirer, which just means look at the next slot.
+                if lock.acquire(pid, who, session=session, wait=0,
+                                extra=dict(self.record, **(extra or {})) or None):
+                    if announce and shown is not None:
+                        announce("acquired %s lock (%s) after waiting %s"
+                                 % (self.name, lock.name, _waited(time.time() - start)))
+                    return lock
+            if unreadable:
+                unreadable[0].refuse_unreadable(unreadable[1])
+            if time.time() >= deadline:
+                return None
+            if announce:
+                key = sorted((lock.name, str(h.get("pid")), str(h.get("ts"))) for lock, _, h in held)
+                if key != shown:
+                    announce("waiting for %s lock held by %s" % (self.name, self._holder_line(held)))
+                    shown = key
+            time.sleep(poll)
+
+
+def spec_problem(spec):
+    """Why a resource's capacity or scope is unusable, or None. Shared by `Config.validate` and
+    `LockSet.spec`, so the doctor's finding and the refusal at acquire time cannot disagree."""
+    if spec.get("scope") not in SCOPES:
+        return ("resource %r has scope %r — it must be one of %s"
+                % (spec.get("name"), spec.get("scope"), ", ".join(SCOPES)))
+    cap = spec.get("capacity")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        return ("resource %r has capacity %r — it must be a whole number of 1 or more"
+                % (spec.get("name"), cap))
+    return None
+
+
+def slot_name(name, index):
+    """Slot 0 IS the resource's own name — the single-lock directory, unchanged."""
+    return name if index == 0 else "%s.%d" % (name, index + 1)
+
+
 # SAID WHERE STALE IS PRINTED (#108). A lead read STALE as "something has to release this" and
 # ran `release --force` by hand before resuming — but `acquire` already reclaims a proved-dead
 # holder itself, so the remedy was the next acquire, not a manual repair.
@@ -271,16 +419,57 @@ class LockSet:
     def __init__(self, cfg):
         self.cfg = cfg
         self.root = cfg.lock_root
+        # CONFIGURED resources only. Lanes, `guard` matching and the single-resource lane default
+        # read this, and a built-in must not reach any of them in a repo that never names it.
         self.resources = cfg.get("resources") or []
 
     def names(self):
+        """The CONFIGURED resources. Built-ins are in `all_names`."""
         return [r["name"] for r in self.resources if r.get("name")]
 
-    def lock(self, name):
-        if not self.cfg.resource(name):
+    def all_names(self):
+        """Configured resources, then every built-in this repo has not configured itself."""
+        names = self.names()
+        return names + [n for n in BUILTIN if n not in names]
+
+    def spec(self, name):
+        """{name, capacity, scope} for a configured or built-in resource, else None.
+
+        A config entry overrides the built-in's fields one by one, under the normal config
+        precedence, so `{"name": "suite", "capacity": 3}` keeps the machine scope.
+        """
+        conf = self.cfg.resource(name)
+        base = BUILTIN.get(name)
+        if conf is None and base is None:
+            return None
+        out = {"name": name, "scope": REPO, "capacity": default_capacity(name)}
+        out.update(base or {})
+        for key in ("scope", "capacity"):
+            if (conf or {}).get(key) is not None:
+                out[key] = conf[key]
+        problem = spec_problem(out)
+        if problem:
+            die(problem, code=2)
+        out["capacity"] = int(out["capacity"])
+        return out
+
+    def root_for(self, spec):
+        return machine_lock_root() if spec["scope"] == MACHINE else self.root
+
+    def pool(self, name):
+        spec = self.spec(name)
+        if spec is None:
             die("no resource named %r in config (known: %s)"
-                % (name, ", ".join(self.names()) or "<none>"), code=2)
-        return Lock(self.root, name)
+                % (name, ", ".join(self.all_names()) or "<none>"), code=2)
+        record = {"repo": self.cfg.root} if spec["scope"] == MACHINE else None
+        return Pool(self.root_for(spec), name, spec["capacity"], spec["scope"], record=record)
+
+    def lock(self, name):
+        """Slot 1 of a resource — for a capacity-1 resource, THE lock."""
+        return self.pool(name).slots[0]
+
+    def slot_locks(self, name):
+        return self.pool(name).slots
 
     def on_disk(self):
         """Every lock directory under the root, configured or not.
@@ -315,14 +504,40 @@ class LockSet:
         """
         names = {n for n in names if n}
         out = []
-        for name in self.names():
-            lock = Lock(self.root, name)
-            state, h = lock.state()
-            if state == STALE and ({h.get("who"), h.get("session")} & names):
-                out.append((lock, h))
+        for name in self.all_names():
+            for lock in self.slot_locks(name):
+                state, h = lock.state()
+                if state == STALE and ({h.get("who"), h.get("session")} & names):
+                    out.append((lock, h))
         return out
 
-    def existing(self, name):
+    def every_lock(self):
+        """Every lock `reap` should look at: the repo root's directories, every configured slot,
+        and the slots of this repo's machine-scoped resources under the machine root.
+
+        Machine slots are listed by PREFIX on disk, not by today's capacity, so a slot left by a
+        larger capacity than the one now configured is still found.
+        """
+        seen = {}
+        names = set(self.on_disk())
+        for name in self.names():
+            if self.spec(name)["scope"] == REPO:
+                names.update(l.name for l in self.slot_locks(name))
+        for name in sorted(names):
+            seen[os.path.join(self.root, name)] = Lock(self.root, name)
+        machine = [n for n in self.all_names() if self.spec(n)["scope"] == MACHINE]
+        if machine:
+            mroot = machine_lock_root()
+            try:
+                present = [d[:-len(".lock")] for d in os.listdir(mroot) if d.endswith(".lock")]
+            except OSError:
+                present = []
+            for d in sorted(present):
+                if any(d == n or re.match(r"^%s\.\d+$" % re.escape(n), d) for n in machine):
+                    seen[os.path.join(mroot, d)] = Lock(mroot, d)
+        return [seen[k] for k in sorted(seen)]
+
+    def existing(self, name, pid=None):
         """A lock to RELEASE. Configured, or merely present — releasing is the remedial path.
 
         `lock()` resolves configured resources only, which is right for taking a lock: a typo
@@ -338,9 +553,25 @@ class LockSet:
         A lock that physically exists can be released by name. Refusing to name something that
         is really there is refusing to repair a real state.
         """
-        if self.cfg.resource(name) or os.path.isdir(os.path.join(self.root, "%s.lock" % name)):
+        base = re.sub(r"\.\d+$", "", name)
+        for cand in (name, base):
+            spec = self.spec(cand)
+            if spec is None:
+                continue
+            root = self.root_for(spec)
+            if cand == name:
+                slots = self.slot_locks(name)
+                # A POOL RELEASED BY ITS NAME gives back the caller's own slot when it holds one,
+                # else the first one held — never a free slot while a held one is named.
+                mine = [l for l in slots if pid is not None
+                        and str((l.holder() or {}).get("pid")) == str(pid)]
+                held = [l for l in slots if os.path.isdir(l.dir)]
+                return (mine or held or slots)[0]
+            if os.path.isdir(os.path.join(root, "%s.lock" % name)):
+                return Lock(root, name)
+        if os.path.isdir(os.path.join(self.root, "%s.lock" % name)):
             return Lock(self.root, name)
-        known = sorted(set(self.names()) | set(self.on_disk()))
+        known = sorted(set(self.all_names()) | set(self.on_disk()))
         die("no lock named %r — nothing configured under that name and nothing held under it "
             "on disk (known: %s)" % (name, ", ".join(known) or "<none>"), code=2)
 
@@ -368,11 +599,14 @@ class LockSet:
         if not hits:
             return True, "allow (matches no single-consumer resource): %s" % command
         for name, pat in hits:
-            state, h = Lock(self.root, name).state()
-            if state != HELD:
+            # BLOCKED ONLY WHEN EVERY SLOT IS HELD BY SOMEBODY ELSE. A capacity-1 resource has
+            # one slot, so this is the single-lock rule unchanged.
+            rows = [r for r in self.pool(name).states()]
+            if any(state != HELD for _, state, _ in rows):
                 continue
-            if session and h.get("session") == session:
+            if session and any(h.get("session") == session for _, _, h in rows):
                 continue  # we hold it
+            state, h = rows[0][1], rows[0][2]
             return False, (
                 "BLOCKED: %r is held by pid %s (%s). Matched pattern %r.\n"
                 "  Command: %s\n"

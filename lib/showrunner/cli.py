@@ -402,9 +402,11 @@ def cmd_doctor(args):
     if ls.names():
         print("  %s resources: %s" % (GRN + "ok   " + OFF, ", ".join(ls.names())))
         for name in ls.names():
-            state, h = locks.Lock(ls.root, name).state()
-            if state != locks.FREE:
-                print("        %s: %s (pid %s, %s)" % (name, state, h.get("pid"), h.get("who")))
+            for lock in ls.slot_locks(name):
+                state, h = lock.state()
+                if state != locks.FREE:
+                    print("        %s: %s (pid %s, %s)" % (lock.name, state, h.get("pid"),
+                                                          h.get("who")))
     else:
         print("  %s no resources configured — nothing is serialized, so `default_lane: "
               "serialized` has no lock to take." % (YEL + "warn " + OFF))
@@ -1139,11 +1141,12 @@ def cmd_status(args):
                      "; its session.log carries no error line", leaf["id"]))
     ls = locks.LockSet(cfg)
     for name in ls.names():
-        state, h = locks.Lock(ls.root, name).state()
-        if state != locks.FREE:
-            print("  lock %-10s %s by pid %s (%s)%s"
-                  % (name, state, h.get("pid"), h.get("who"),
-                     " — " + locks.STALE_NOTE if state == locks.STALE else ""))
+        for lock in ls.slot_locks(name):
+            state, h = lock.state()
+            if state != locks.FREE:
+                print("  lock %-10s %s by pid %s (%s)%s"
+                      % (lock.name, state, h.get("pid"), h.get("who"),
+                         " — " + locks.STALE_NOTE if state == locks.STALE else ""))
     try:
         stale = g.stale_claims()
     except Refused:
@@ -1661,18 +1664,25 @@ def cmd_stop_gate(args):
 def cmd_lock_status(args):
     cfg = _cfg(args)
     ls = locks.LockSet(cfg)
-    names = [args.resource] if args.resource else ls.names()
-    if not names:
-        print("no resources configured")
-        return 0
+    names = [args.resource] if args.resource else ls.all_names()
     for name in names:
-        state, h = ls.lock(name).state()
-        if state == locks.FREE:
-            print("%-14s FREE" % name)
-        else:
-            print("%-14s %s by pid %s (%s) since %s%s"
-                  % (name, state, h.get("pid"), h.get("who"), h.get("ts"),
-                     " — " + locks.STALE_NOTE if state == locks.STALE else ""))
+        pool = ls.pool(name)
+        # A POOL OR A MACHINE-WIDE RESOURCE SAYS SO, then one line per slot. A capacity-1 repo
+        # resource prints exactly the one line it always has.
+        indent = ""
+        if pool.capacity > 1 or pool.scope != locks.REPO:
+            print("%-14s capacity %d, %s (%s)"
+                  % (name, pool.capacity,
+                     "machine-wide" if pool.scope == locks.MACHINE else "this repo", pool.root))
+            indent = "  "
+        for lock, state, h in pool.states():
+            if state == locks.FREE:
+                print("%s%-14s FREE" % (indent, lock.name))
+            else:
+                print("%s%-14s %s by pid %s (%s)%s since %s%s"
+                      % (indent, lock.name, state, h.get("pid"), h.get("who"),
+                         " in %s" % h["repo"] if h.get("repo") else "", h.get("ts"),
+                         " — " + locks.STALE_NOTE if state == locks.STALE else ""))
     return 0
 
 
@@ -2970,10 +2980,11 @@ def cmd_lease_status(args):
 
 def cmd_lock_acquire(args):
     cfg = _cfg(args)
-    lock = locks.LockSet(cfg).lock(args.resource)
-    ok = lock.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait)
-    if not ok:
-        _, h = lock.state()
+    pool = locks.LockSet(cfg).pool(args.resource)
+    lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
+                        announce=eprint)
+    if not lock:
+        h = _first_holder(pool)
         events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
                                           "held_by": h.get("who"), "held_pid": h.get("pid"),
                                           "path": "acquire"})
@@ -2981,7 +2992,7 @@ def cmd_lock_acquire(args):
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "acquire"})
-    print("ACQUIRED %s (pid %s — %s)" % (args.resource, os.getpid(), args.holder))
+    print("ACQUIRED %s (pid %s — %s)" % (lock.name, os.getpid(), args.holder))
     eprint("NOTE: the holder recorded is THIS shell, which exits immediately. `lock run` is the "
            "authoritative path — there the holder is the consumer process itself.")
     return 0
@@ -2991,7 +3002,7 @@ def cmd_lock_release(args):
     cfg = _cfg(args)
     # `existing`, not `lock`: this is the remedy the UNREADABLE refusal prints, and the locks a
     # human most needs to clear — `worktree:<tree>` leases — are not configured resources.
-    lock = locks.LockSet(cfg).existing(args.resource)
+    lock = locks.LockSet(cfg).existing(args.resource, pid=args.pid or os.getpid())
     if lock.release(pid=args.pid or os.getpid(), force=args.force):
         events.emit(cfg, "lock.released", {"resource": args.resource, "forced": bool(args.force),
                                            "path": "release"})
@@ -3021,25 +3032,43 @@ def cmd_lock_guard(args):
     return 2
 
 
+def _first_holder(pool):
+    """The holder a BLOCKED line names: the first slot somebody holds, else {}."""
+    for _, state, h in pool.states():
+        if state != locks.FREE and h:
+            return h
+    return {}
+
+
+def _waited_field(wait):
+    """`--wait` with no value is no deadline, which JSON cannot spell as a number."""
+    return None if wait == float("inf") else wait
+
+
 def cmd_lock_run(args):
     cfg = _cfg(args)
-    lock = locks.LockSet(cfg).lock(args.resource)
+    pool = locks.LockSet(cfg).pool(args.resource)
     cmd = args.command
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         die("nothing to run — usage: `showrunner lock run <resource> --holder <who> -- <cmd...>`",
             code=64)
-    if not lock.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait):
-        _, h = lock.state()
+    # THE WAIT IS SAID, on stderr: one line when it starts, one when the holders change, one on
+    # acquiring. A verify step sitting silent behind another repo's suite reads as a hang.
+    lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
+                        announce=eprint)
+    if not lock:
+        h = _first_holder(pool)
         events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
                                           "held_by": h.get("who"), "held_pid": h.get("pid"),
-                                          "path": "run", "waited": args.wait})
+                                          "path": "run", "waited": _waited_field(args.wait)})
         eprint("BLOCKED: %r held by pid %s (%s). One consumer at a time."
                % (args.resource, h.get("pid"), h.get("who")))
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
-                                       "lock_pid": os.getpid(), "path": "run"})
+                                       "lock_pid": os.getpid(), "path": "run",
+                                       "slot": lock.name})
     rc = None
     try:
         import subprocess
@@ -4387,9 +4416,10 @@ def cmd_snapshot(args):
     ls = locks.LockSet(cfg)
     resources = []
     for name in ls.names():
-        state, h = locks.Lock(ls.root, name).state()
-        resources.append({"resource": name, "state": state,
-                          "holder": (h or {}).get("who"), "pid": (h or {}).get("pid")})
+        for lock in ls.slot_locks(name):
+            state, h = lock.state()
+            resources.append({"resource": lock.name, "state": state,
+                              "holder": (h or {}).get("who"), "pid": (h or {}).get("pid")})
 
     snap = {
         "project": cfg.project_name,
@@ -5191,8 +5221,8 @@ def build_parser():
     lsub = s.add_subparsers(dest="lockcmd")
 
     t = lsub.add_parser("status", help="each resource: FREE, HELD or STALE, and by whom")
-    _guide(t, "Use to see whether each configured resource is free, held, or held by a process "
-              "that has died.",
+    _guide(t, "Use to see whether each resource (configured, and the built-in machine-wide "
+              "`suite`) is free, held, or held by a process that has died, slot by slot.",
               "showrunner lock status device", worker=True)
     t.add_argument("resource", nargs="?")
     t.set_defaults(func=cmd_lock_status)
@@ -5204,7 +5234,8 @@ def build_parser():
     t.add_argument("resource")
     t.add_argument("--holder", default="manual")
     t.add_argument("--session")
-    t.add_argument("--wait", type=float, default=0)
+    t.add_argument("--wait", type=float, nargs="?", const=float("inf"), default=0,
+                   help="seconds to wait for a free slot; with no value, wait with no deadline")
     t.set_defaults(func=cmd_lock_acquire)
 
     t = lsub.add_parser("release", help="give a resource back; --force if its holder is gone")
@@ -5223,14 +5254,17 @@ def build_parser():
     t.set_defaults(func=cmd_lock_guard)
 
     t = lsub.add_parser("run", help="authoritative: acquire, exec, release — holder is the consumer")
-    _guide(t, "Use for any command that needs a single-consumer resource: it acquires, runs and "
-              "releases, with the command itself recorded as holder.",
-              "showrunner lock run device --holder crawler-login-redirect -- ./deploy.sh",
+    _guide(t, "Use for any command that needs a resource held while it runs, such as a heavy "
+              "test suite in a verify.yaml line wrapped in the built-in machine-wide `suite` "
+              "lock: it acquires, runs and releases with the command recorded as holder, and "
+              "bare --wait waits with no deadline and says who it is waiting for.",
+              "showrunner lock run suite --wait -- flutter test",
               worker=True)
     t.add_argument("resource")
     t.add_argument("--holder", default="run")
     t.add_argument("--session")
-    t.add_argument("--wait", type=float, default=0)
+    t.add_argument("--wait", type=float, nargs="?", const=float("inf"), default=0,
+                   help="seconds to wait for a free slot; with no value, wait with no deadline")
     # nargs="*" AND NOT REMAINDER, and the `--` is split off before argparse ever sees it — see
     # `_split_trailing_command`. REMAINDER takes everything after the first positional, so
     # `lock run device --holder crawler-a -- ./deploy.sh` — the form documented in the README,
@@ -5887,6 +5921,14 @@ def _trailing_command_node(parser, argv):
     return node, i
 
 
+def _is_number(tok):
+    try:
+        float(tok)
+        return True
+    except ValueError:
+        return False
+
+
 def _bare_command_start(node, argv, i):
     """Index in `argv` where the command words begin WITHOUT a `--`, or None if undecidable.
 
@@ -5905,7 +5947,9 @@ def _bare_command_start(node, argv, i):
     for a in node._actions:
         if a.option_strings:
             n = 1 if a.nargs is None else a.nargs
-            if not isinstance(n, int):
+            if n == "?" and a.type is float:
+                n = "?num"             # `--wait [SECONDS]`: takes the next word only if numeric
+            elif not isinstance(n, int):
                 return None            # '?', '*', '+' on an OPTION — not modelled, so not guessed
             for s in a.option_strings:
                 opts[s] = n
@@ -5926,6 +5970,11 @@ def _bare_command_start(node, argv, i):
             n = opts.get(tok.split("=", 1)[0])
             if n is None:
                 return None            # unrecognized: leave it for argparse to refuse
+            if n == "?num":
+                j += 1
+                if "=" not in tok and j < len(argv) and _is_number(argv[j]):
+                    j += 1
+                continue
             j += 1 + (0 if "=" in tok else n)
             continue
         if slots:

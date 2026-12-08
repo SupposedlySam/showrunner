@@ -1803,6 +1803,24 @@ branch's tool and its build output lands in your tree. The lock records your ses
 The lock is a guarantee only where the *consumer* takes it. `lock guard` catches the honest mistake; a
 raw command that matches no pattern escapes it.
 
+**Heavy test suites go through the built-in `suite` lock**, which exists in every repo with no
+config and is shared by every repo on the machine (`"scope": "machine"`; slots under
+`~/.config/showrunner/locks`). It holds one suite at a time below 12 logical CPUs and two at 12 or
+more; a `resources` entry `{"name": "suite", "capacity": N}` in the project or user-level config
+overrides it. In `.game_loop/verify.yaml`:
+
+```
+showrunner lock run suite --wait -- flutter test
+```
+
+Use it for any suite heavy enough that two at once hurt the machine. `--wait` with no value waits
+with no deadline; `--wait SECONDS` sets one; `--wait 0` (the default) refuses at once. While
+waiting it prints one stderr line naming each holder's pid, repo and start time, again only when
+the holders change, and one line when it acquires, with how long it waited — a verify step that
+went quiet is waiting, not hung. Any resource can take `"capacity": N` (N slots, each the same
+live-PID lock) and `"scope": "machine"`; `suite` has no match patterns, so it changes no lane,
+guard or collision decision in a repo that does not declare it with patterns.
+
 **6. If a shared-state gate refuses you, wait or escalate. Never bypass.** Your worktree isolates
 tracked files and nothing else — the harness's state directory, lock paths and caches are shared, so a
 gate may be reporting on a tree you do not own. `--no-verify` starts looking reasonable exactly when

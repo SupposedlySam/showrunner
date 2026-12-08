@@ -192,6 +192,35 @@ by every worktree**, validated at config load. A worktree-relative lock root is 
 because N worktrees would get N sibling lock directories and the mutex would silently do nothing —
 which is the worst available failure, since it looks like it is working.
 
+### The built-in `suite` lock: heavy test suites, machine-wide
+
+A resource can take **N holders** (`"capacity": N`, default 1) and can be **machine-scoped**
+(`"scope": "machine"`): its slots then live under one per-user root (`~/.config/showrunner/locks`)
+shared by every repo, instead of under the repo's lock root (`"scope": "repo"`, the default). Each
+slot is the same live-PID lock as above, so a dead holder's slot is reclaimed by proof of death and
+an unreadable one is refused, slot by slot. A capacity-1 resource is the single lock directory it
+always was.
+
+One resource is built in and needs no config: **`suite`**, machine-scoped, capacity 1 below 12
+logical CPUs and 2 at 12 or more. Wrap any test suite heavy enough that two at once hurt the
+machine — in a `.game_loop/verify.yaml` line, for example:
+
+```bash
+showrunner lock run suite --wait -- flutter test
+```
+
+`--wait` with no value waits with no deadline (`--wait SECONDS` sets one; `0`, the default,
+refuses at once). While it waits it prints one line to stderr naming each holder, its pid, its repo
+and since when, again only when the holders change, and one line when it acquires, with how long it
+waited. It works from a Crawler's worktree and from a repo whose config declares no resources.
+`lock status` lists `suite` with its slots and holders.
+
+Override it like any resource, in the project or the user-level config:
+`{"name": "suite", "capacity": 3}` keeps the machine scope and changes only the capacity. A project
+`resources` list replaces the user's wholesale, so a project that configures resources and wants a
+machine-wide `suite` override lists it too. `suite` has no `match` patterns, so it routes no leaf,
+blocks no `lock guard` and changes no lane in a repo that does not declare it with patterns.
+
 > **What the lock does not cover**, stated in the guard itself: `lock guard` is a verb matcher, and a
 > rogue raw command that matches no pattern escapes it. Routing and guarding are optimisations; the
 > lock is the guarantee only where the *consumer* takes it. Belt and suspenders.
