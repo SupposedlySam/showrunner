@@ -25725,6 +25725,9 @@ def test_campaign_show_json_is_the_text_as_data():
                                                      session="S-E1", campaign="eps")[0], 0)
     eq("...who updates", (doc(session="S-E1", campaign="eps")[1].get("role") or {}).get("who"),
        "bea")
+    eq("...and nothing else about the seat moved: still the lead, still slot 0",
+       doc(session="S-E1", campaign="eps")[1].get("role"),
+       {"name": "owner", "source": "claim", "slot": 0, "who": "bea", "lead": True})
     sr("role", "claim", "reviewer", "--who", "x", session="S-E2", campaign="eps")
     sr("role", "claim", "reviewer", "--who", "cy", "--seat", "1", session="S-E3",
        campaign="eps")
@@ -25732,6 +25735,14 @@ def test_campaign_show_json_is_the_text_as_data():
     eq("a non-lead claim role in its second slot: lead false, slot 1",
        d.get("role"), {"name": "reviewer", "source": "claim", "slot": 1, "who": "cy",
                        "lead": False})
+    # THE FLAG AGREES WITH THE ROSTER, for the lead and the non-lead alike: `lead` is the
+    # roster's LEAD marker, so the two can be compared line for line.
+    for sess, want in (("S-E1", True), ("S-E3", False)):
+        r = doc(session=sess, campaign="eps")[1].get("role") or {}
+        mine = [l for l in sr("role", "roster", session=sess, campaign="eps")[1].splitlines()
+                if l.strip().startswith("%s  [" % r.get("name"))]
+        eq("%s: role.lead agrees with the roster's LEAD marker on its row" % sess,
+           (r.get("lead"), bool(mine) and "LEAD" in mine[0]), (want, want))
     rc, d = doc(session="S-E3", campaign="zeta")
     eq("...and in another campaign the same session holds nothing", d.get("role"), None)
     eq("text output does not carry the role (unchanged)",
@@ -25868,6 +25879,13 @@ def test_a_crawler_leads_its_own_sub_campaign():
     ok("...under the role its dispatcher assigned", "role: worker" in gw, gw)
     grost = sr("role", "roster", cwd=gtree, session="S-GRAND")[1]
     ok("the grandchild's roster is of alpha/P1/G1", "campaign alpha/P1/G1" in grost, grost)
+    try:
+        gshown = json.loads(sr("campaign", "show", "--json", cwd=gtree, session="S-GRAND")[1])
+    except ValueError:
+        gshown = {}
+    eq("`campaign show --json` in the grandchild: worker, ASSIGNED, leading alpha/P1/G1",
+       (gshown.get("you_lead"), (gshown.get("role") or {}).get("name"),
+        (gshown.get("role") or {}).get("source")), ("alpha/P1/G1", "worker", "assigned"))
     orost = sr("role", "roster", session="S-A", campaign="alpha")[1]
     ok("...while the orchestrator's roster is still alpha's, held by lead-a",
        "campaign alpha " in orost and "lead-a" in orost, orost)
