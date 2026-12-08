@@ -438,6 +438,42 @@ def _row(cfg, session, name, d, held, lead, lead_why, undefined=False):
             "held_by_you": any(x["you"] and x["state"] == locks.HELD for x in holders)}
 
 
+def held_role(cfg, session, defs=None):
+    """The role THIS session holds here, as `campaign show --json` reports it, or None. Read-only.
+
+        {"name", "source": "claim"|"assigned", "slot": n|None, "who": str|None, "lead": bool}
+
+    A CLAIM is decided from `applicable`, the rows `role roster` prints "held by you" from, so the
+    JSON and the roster cannot disagree about it; one per session per campaign. A recorded Crawler
+    holds no claim -- `role claim` refuses it -- because its role is ASSIGNED by the record, so it
+    is reported as `_resolved` gives it in the campaign that Crawler leads, with no slot or who.
+    Reporting null there beside `you_lead` would recreate the misread this field exists to stop.
+    `lead` is the roster's LEAD test, in the campaign the role is reported for.
+
+    No session id means nothing can be matched: None, and `bound_known` is false beside it.
+    """
+    if not session:
+        return None
+    if defs is None:
+        defs, _problems = spec(cfg)
+    rows, _hidden = applicable(cfg, session, defs)
+    for r in rows:
+        if not r["held_by_you"]:
+            continue
+        for h in r["holders"]:
+            if h["you"] and h["state"] == locks.HELD:
+                seat = (h["seat"] or "").rsplit("#", 1)
+                slot = int(seat[1]) if len(seat) == 2 and seat[1].isdigit() else 0
+                return {"name": r["role"], "source": "claim", "slot": slot, "who": h["who"],
+                        "lead": r["lead"]}
+    where = lead_config(cfg) or cfg
+    role, how = _resolved(where, session, defs)
+    if not role or role == FALLBACK or how.startswith("claimed"):
+        return None
+    return {"name": role, "source": "assigned", "slot": None, "who": None,
+            "lead": role == lead_role(where, defs)[0]}
+
+
 def render_applicable(cfg, rows, hidden):
     """Lines for `role roster` without --json."""
     where = cfg.campaign or "the repo-wide campaign"
