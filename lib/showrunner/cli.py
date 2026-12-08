@@ -3009,11 +3009,9 @@ def cmd_lock_acquire(args):
     lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
                         announce=eprint)
     if not lock:
-        h = _first_holder(pool)
-        events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
-                                          "held_by": h.get("who"), "held_pid": h.get("pid"),
-                                          "path": "acquire"})
-        eprint("BLOCKED: %r held by pid %s (%s)" % (args.resource, h.get("pid"), h.get("who")))
+        events.emit(cfg, "lock.refused", dict({"resource": args.resource, "who": args.holder,
+                                               "path": "acquire"}, **_refused_fields(pool)))
+        eprint("BLOCKED: %s" % pool.blocked())
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "acquire"})
@@ -3057,12 +3055,18 @@ def cmd_lock_guard(args):
     return 2
 
 
-def _first_holder(pool):
-    """The holder a BLOCKED line names: the first slot somebody holds, else {}."""
-    for _, state, h in pool.states():
-        if state != locks.FREE and h:
-            return h
-    return {}
+def _refused_fields(pool):
+    """The `lock.refused` fields naming who holds the pool: EVERY holder, plus the first.
+
+    `held_by`/`held_pid` stay (the first holder) for readers written against one holder;
+    `holders` lists each one and `capacity` says how many slots there were.
+    """
+    hs = pool.holders()
+    first = hs[0] if hs else {}
+    return {"held_by": first.get("who"), "held_pid": first.get("pid"),
+            "holders": [{"who": h.get("who"), "pid": h.get("pid"), "repo": h.get("repo")}
+                        for h in hs],
+            "capacity": pool.capacity}
 
 
 def _waited_field(wait):
@@ -3084,12 +3088,11 @@ def cmd_lock_run(args):
     lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
                         announce=eprint)
     if not lock:
-        h = _first_holder(pool)
-        events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
-                                          "held_by": h.get("who"), "held_pid": h.get("pid"),
-                                          "path": "run", "waited": _waited_field(args.wait)})
-        eprint("BLOCKED: %r held by pid %s (%s). One consumer at a time."
-               % (args.resource, h.get("pid"), h.get("who")))
+        events.emit(cfg, "lock.refused", dict({"resource": args.resource, "who": args.holder,
+                                               "path": "run", "waited": _waited_field(args.wait)},
+                                              **_refused_fields(pool)))
+        eprint("BLOCKED: %s.%s" % (pool.blocked(),
+                                   " One consumer at a time." if pool.capacity == 1 else ""))
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "run",

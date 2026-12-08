@@ -335,6 +335,29 @@ class Pool:
     def states(self):
         return [(lock,) + lock.state() for lock in self.slots]
 
+    def holders(self):
+        """Every holder a refusal names: each slot somebody holds (HELD or STALE), in slot order."""
+        return [h for _, state, h in self.states() if state != FREE and h]
+
+    def blocked(self, holders=None):
+        """What a BLOCKED line says after the colon, naming EVERY holder of the pool.
+
+        Capacity 1 keeps the single-lock wording, `'x' held by pid N (who)`. Above 1 it states
+        the capacity and lists each holder — pid, who, and the repo for a machine-scoped pool —
+        because naming one holder of a full pool reads as "one consumer at a time", which is
+        false there, and sends the reader to wait on the one pid that may not free first.
+        """
+        hs = self.holders() if holders is None else holders
+        if self.capacity == 1:
+            h = hs[0] if hs else {}
+            return "%r held by pid %s (%s)" % (self.name, h.get("pid"), h.get("who"))
+        parts = []
+        for h in hs:
+            extra = ", %s" % (h.get("repo") or "?") if self.scope == MACHINE else ""
+            parts.append("pid %s (%s%s)" % (h.get("pid"), h.get("who"), extra))
+        return "%r: all %d slots held, by %s" % (self.name, self.capacity,
+                                                 "; ".join(parts) or "nobody readable")
+
     def _holder_line(self, rows):
         parts = []
         for lock, _, h in rows:
@@ -606,11 +629,20 @@ class LockSet:
                 continue
             if session and any(h.get("session") == session for _, _, h in rows):
                 continue  # we hold it
-            state, h = rows[0][1], rows[0][2]
+            pool = self.pool(name)
+            held = [h for _, _, h in rows]
+            if pool.capacity == 1:
+                h = held[0]
+                head = "%r is held by pid %s (%s)" % (name, h.get("pid"), h.get("who"))
+                rule = "This is a single-consumer resource: one Crawler in the boss room at a time."
+            else:
+                head = pool.blocked(held)
+                rule = ("This resource admits %d consumers at a time, and every slot is taken."
+                        % pool.capacity)
             return False, (
-                "BLOCKED: %r is held by pid %s (%s). Matched pattern %r.\n"
+                "BLOCKED: %s. Matched pattern %r.\n"
                 "  Command: %s\n"
-                "  This is a single-consumer resource: one Crawler in the boss room at a time.\n"
+                "  %s\n"
                 "  Wait, or run it through: `showrunner lock run %s --holder <who> -- <cmd>`"
-                % (name, h.get("pid"), h.get("who"), pat, command, name))
+                % (head, pat, command, rule, name))
         return True, "allow (%s free): %s" % (", ".join(n for n, _ in hits), command)

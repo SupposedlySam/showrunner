@@ -20221,6 +20221,110 @@ def test_suite_lock():
             os.environ["XDG_CONFIG_HOME"] = prev_xdg
 
 
+def test_a_refusal_names_every_holder():
+    group("A lock refusal names EVERY holder of a full pool, and the capacity")
+    from showrunner import events as EV
+    if not have("git"):
+        skip("the refusal-names-every-holder group", "git is not installed")
+        return
+    # OBSERVED: `suite` at capacity 2, both slots held, and `lock run suite --wait 0` printed
+    # "held by pid 34352 (run). One consumer at a time." — one holder, and a rule that is false.
+    env = dict(os.environ, XDG_CONFIG_HOME=tmpdir("refusal-xdg"))
+    os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "showrunner"))
+    with open(os.path.join(env["XDG_CONFIG_HOME"], "showrunner", "config.json"), "w") as fh:
+        json.dump({"resources": [{"name": "suite", "capacity": 2}]}, fh)
+    prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+    cfg = _without_resources(make_repo({"lanes": []}))
+    other = _without_resources(make_repo({"lanes": []}))
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    sleepers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                for _ in range(3)]
+    taken = []
+
+    def run(*argv):
+        return subprocess.run([sys.executable, exe] + list(argv), cwd=cfg.root, env=env,
+                              capture_output=True, text=True, timeout=60)
+    try:
+        pool = locks.LockSet(config.load(other.root)).pool("suite")
+        eq("the fixture pool has two slots", pool.capacity, 2)
+        taken = [pool.acquire(sleepers[0].pid, "alpha"), pool.acquire(sleepers[1].pid, "beta")]
+        ok("...and both are taken", all(taken), taken)
+
+        refused = run("lock", "run", "suite", "--wait", "0", "--", "echo", "no")
+        err = refused.stderr
+        ok("`lock run --wait 0` on a full capacity-2 pool refuses", refused.returncode == 2
+           and "BLOCKED" in err and "no" not in refused.stdout, refused.stdout + err)
+        ok("...naming BOTH holders by pid and name",
+           ("pid %d (alpha" % sleepers[0].pid) in err and ("pid %d (beta" % sleepers[1].pid) in err,
+           err)
+        ok("...and the repo each holds it from, since `suite` is machine-wide",
+           err.count(other.root) == 2, err)
+        ok("...stating the capacity", "all 2 slots held" in err, err)
+        ok("...and NOT the false single-consumer rule", "One consumer" not in err, err)
+
+        took = run("lock", "acquire", "suite", "--holder", "probe", "--wait", "0")
+        ok("`lock acquire` refuses naming both holders and the capacity",
+           took.returncode == 2 and "all 2 slots held" in took.stderr
+           and ("pid %d" % sleepers[0].pid) in took.stderr
+           and ("pid %d" % sleepers[1].pid) in took.stderr, took.stdout + took.stderr)
+
+        refusals = [e for e in EV.read(cfg)[0] if e["kind"] == "lock.refused"]
+        eq("each refusal is journalled", len(refusals), 2)
+        if refusals:
+            ev = refusals[0]
+            eq("...listing every holder in `holders`",
+               sorted((h.get("who"), h.get("pid")) for h in ev.get("holders") or []),
+               sorted([("alpha", str(sleepers[0].pid)), ("beta", str(sleepers[1].pid))]))
+            eq("...with the capacity", ev.get("capacity"), 2)
+            ok("...and still the single-holder fields older readers use",
+               ev.get("held_by") in ("alpha", "beta") and ev.get("held_pid"), ev)
+
+        # THE GUARD, on a repo-scoped pool with a match pattern.
+        g = make_repo({"lanes": [], "resources": [
+            {"name": "device", "capacity": 2, "match": [r"\bdeploy\b"]}]})
+        ls = locks.LockSet(g)
+        gtaken = [ls.pool("device").acquire(sleepers[0].pid, "gamma", session="s1"),
+                  ls.pool("device").acquire(sleepers[1].pid, "delta", session="s2")]
+        taken += gtaken
+        allow, msg = ls.guard("deploy now", session="s3")
+        ok("the guard refuses a full capacity-2 pool naming both holders and the capacity",
+           not allow and "gamma" in msg and "delta" in msg and "all 2 slots held" in msg, msg)
+        ok("...and does not call it single-consumer",
+           "single-consumer" not in msg and "2 consumers at a time" in msg, msg)
+
+        # CAPACITY 1: the wording is unchanged.
+        one = make_repo({"lanes": [], "resources": [
+            {"name": "device", "capacity": 1, "match": [r"\bdeploy\b"]}]})
+        held = locks.LockSet(one).pool("device").acquire(sleepers[2].pid, "solo", session="s1")
+        taken.append(held)
+        r1 = subprocess.run([sys.executable, exe, "lock", "run", "device", "--wait", "0", "--",
+                             "echo", "no"], cwd=one.root, env=env, capture_output=True,
+                            text=True, timeout=60)
+        eq("capacity 1: the `lock run` refusal keeps today's exact wording", r1.stderr.strip(),
+           "BLOCKED: 'device' held by pid %d (solo). One consumer at a time." % sleepers[2].pid)
+        a1 = subprocess.run([sys.executable, exe, "lock", "acquire", "device", "--holder", "p",
+                             "--wait", "0"], cwd=one.root, env=env, capture_output=True,
+                            text=True, timeout=60)
+        eq("...and so does `lock acquire`", a1.stderr.strip(),
+           "BLOCKED: 'device' held by pid %d (solo)" % sleepers[2].pid)
+        allow, msg = locks.LockSet(one).guard("deploy now", session="s9")
+        ok("...and the guard", not allow and msg.startswith(
+            "BLOCKED: 'device' is held by pid %d (solo). Matched pattern" % sleepers[2].pid)
+           and "one Crawler in the boss room at a time" in msg, msg)
+    finally:
+        for lock in taken:
+            if lock is not None and os.path.isdir(lock.dir):
+                lock.release(force=True)
+        for p in sleepers:
+            p.kill()
+            p.wait()
+        if prev_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = prev_xdg
+
+
 def test_suite_lock_cli():
     group("`lock run suite` from the CLI: --wait with no deadline, from a bare repo and a worktree")
     if not have("git"):
@@ -27402,7 +27506,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
