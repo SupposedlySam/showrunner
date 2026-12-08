@@ -19,7 +19,16 @@ WHAT RINGS, decided by `waiting`'s own classification so the two never disagree:
   after the same window, or AT ONCE if its process has exited, since nothing is left to carry on.
 * a Crawler `waiting` lists as STALLED (a live session whose transcript froze).
 
-WHAT DOES NOT: a block or stall that was already outstanding when the turn ended — the lead's
+* a Crawler that CLOSED its leaf (any outcome) whose branch is not yet integrated: that is when
+  the lead has work — review it, integrate it. Judged from the journal's `leaf.closed` line, read
+  only when the journal grew, so a working Crawler adds nothing per poll. Held back while the
+  close is still settling (the Crawler entry not yet `finished`, for up to CLOSE_SETTLE_SEC), and
+  skipped when the close was ANNOUNCED in the Crawler's room: with chat on, that message is the
+  wake, and a second ring for it would be noise.
+
+WHAT DOES NOT: a close journalled before this waker started (the lead's turn was running, and the
+waker it replaced was watching); a close of a leaf no Crawler entry names (the lead's own); one
+already integrated; a block or stall that was already outstanding when the turn ended — the lead's
 turn-end saw it (the inert-Crawler gate refuses that turn-end over it); a released block; the
 same block twice, however many wakers are alive. A Crawler released and then refused again is a
 NEW refusal (the harness rewrites `at` and counts it), so it rings.
@@ -39,6 +48,20 @@ ITS HOST is checked as the GitHub waker checks its own (`waker`, A WAKER SERVES 
 start, at every poll, and under the lock before it rings or covers. Gone, it exits 0, records
 nothing as rung, and logs `host-gone`.
 
+CAMPAIGNS THIS SESSION DISPATCHED INTO. The hook judges the campaign its own checkout resolves,
+and a session that changes directory into another repo and runs `spawn --launch` there
+dispatches into a campaign no hook of its own reads. So `spawn --launch` records the dispatching session on the Crawler entry
+(`dispatcher`) and in a per-user index keyed by that session id (`record_dispatch`), and this
+waker watches every campaign the index names for its session beside its own. Read once at
+start: a spawn happens in a turn, and that turn's end starts a fresh waker. A foreign campaign's
+blocks and stalls are not `seen` at start, because no turn-end gate of this session judged them;
+`rung` still keeps each to one ring.
+
+ONE RING PER EVENT ACROSS REPOS. What has been rung is recorded in the WATCHED campaign's state
+(`rung`), under its lock, so two sessions — or this session's waker and one native to that
+checkout — never ring the same block or close twice. The ring itself (`rings`, `last_fired`, the
+owner) stays in this session's own state, because that is where `lostring` and `doctor` look.
+
 CROSS-COVER keeps this waker alive with nothing to judge. With no Crawler alive and none pending
 it used to exit, so a dropped GitHub ring had nobody to cover it. While a GitHub waker is
 configured it now IDLES instead: per poll it reads its owner file and stats the GitHub waker's
@@ -54,6 +77,10 @@ BUDGET_SEC = 604740
 RINGS_KEEP = 50
 STATE = "crawler-waker-state.json"
 OWNER = "crawler-waker-owner"
+CLOSE_SETTLE_SEC = 60           # a close whose `finish` has not run yet is judged after this
+INDEX_DIR = "dispatched"        # under util.user_config_dir(): session -> campaigns it spawned in
+INDEX_TTL = 30 * 24 * 3600      # an entry outlives a session, not a month (as session bindings)
+INDEX_KEEP = 50
 
 
 def spec(cfg):
@@ -111,6 +138,126 @@ def _owner(cfg, token=None):
         return None
 
 
+# ------------------------------------------------------------------ the dispatch index
+def index_path(session):
+    from .util import slug, user_config_dir
+    return os.path.join(user_config_dir(), INDEX_DIR, slug(session, 80) + ".json")
+
+
+def dispatched_into(session, now_ts=None):
+    """[{"root", "campaign", "ts"}] — the campaigns `session` dispatched a Crawler into. [] when
+    there is no session, no index, or it cannot be read (a waker that cannot read it watches its
+    own campaign, as it did before the index existed)."""
+    if not session:
+        return []
+    try:
+        with open(index_path(session)) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    t = time.time() if now_ts is None else now_ts
+    return [e for e in (data.get("campaigns") if isinstance(data, dict) else None) or []
+            if isinstance(e, dict) and e.get("root") and t - float(e.get("ts") or 0) <= INDEX_TTL]
+
+
+def record_dispatch(session, root, campaign):
+    """Note that `session` dispatched into (root, campaign). Locked read-modify-write, pruned on
+    write. Returns the path written, or raises OSError for the caller to report."""
+    from .util import atomic_write_json, file_lock
+    p = index_path(session)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    root = os.path.realpath(root)
+    with file_lock(p):
+        t = time.time()
+        keep = [e for e in dispatched_into(session, t)
+                if (os.path.realpath(e["root"]), e.get("campaign") or "") != (root, campaign or "")]
+        keep.append({"root": root, "campaign": campaign or "", "ts": int(t)})
+        atomic_write_json(p, {"session": session, "campaigns": keep[-INDEX_KEEP:]})
+    return p
+
+
+def targets(cfg, session):
+    """The configs this waker watches: its own, then each campaign its session dispatched into
+    that is not the same campaign of the same checkout. A target whose config cannot be loaded is
+    skipped, and named in the second value."""
+    from . import config as _config
+    out, skipped = [cfg], []
+    own = (os.path.realpath(cfg.root), cfg.campaign or "")
+    seen_keys = {own}
+    for e in dispatched_into(session):
+        key = (os.path.realpath(e["root"]), e.get("campaign") or "")
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        try:
+            t = _config.load(start=key[0], campaign=key[1])
+        except (Exception, SystemExit) as exc:                  # noqa: BLE001
+            skipped.append("%s (%s): %s" % (key[0], key[1] or "repo-wide", exc))
+            continue
+        t.tree = os.path.realpath(t.root)       # watched as its main checkout, never a Crawler
+        out.append(t)
+    return out, skipped
+
+
+def dispatcher(project_dir=None, session=None):
+    """{"session", "root", "tree"} for the session running `spawn`: its id and the checkout its
+    hooks run in (CLAUDE_PROJECT_DIR, which Claude Code exports to the session's Bash). None in
+    a field means nothing named it."""
+    from .util import caller_session, caller_tree, main_checkout
+    project_dir = project_dir if project_dir is not None else os.environ.get("CLAUDE_PROJECT_DIR")
+    root = tree = None
+    if project_dir and os.path.isdir(project_dir):
+        root = main_checkout(project_dir)
+        tree = caller_tree(project_dir)
+    return {"session": session if session is not None else (caller_session() or None),
+            "root": os.path.realpath(root) if root else None,
+            "tree": os.path.realpath(tree) if tree else None}
+
+
+def wake_path(cfg, channel, who):
+    """(True, what wakes the lead) or (False, why nothing will) — for a Crawler about to start in
+    `cfg`'s campaign, dispatched by `who` (see `dispatcher`).
+
+    READ, NOT PROVED. A room that opened carries the close message; a waker counts when its
+    registration is in the dispatcher's project settings, it is enabled there, the dispatcher is
+    not standing in a linked worktree (where it exits at once), and it can find this campaign —
+    its own checkout's, or one the index names for a known session. Whether the harness fires
+    the hook, and whether anybody is attached to that session, is not checked here."""
+    from . import config as _config
+    from .lease import _registration
+    if channel:
+        return True, "the Crawler's room %s: its close is announced there" % channel
+    root = who.get("root")
+    if not root:
+        return False, ("no CLAUDE_PROJECT_DIR names the checkout your session's hooks run in, so "
+                       "no Crawler waker can be said to watch this campaign")
+    if who.get("tree") and who["tree"] != root:
+        return False, ("your session's hooks run in a linked worktree (%s), where the Crawler "
+                       "waker exits at once: a Crawler leading its own children hears them only "
+                       "through a room or a waiter" % who["tree"])
+    reg, _ = _registration([os.path.join(root, ".claude", n)
+                            for n in ("settings.json", "settings.local.json")],
+                           "Stop", "crawler-waker")
+    if reg is None:
+        return False, ("no settings file in %s/.claude could be read, so no Crawler waker "
+                       "registration was found" % root)
+    if not reg:
+        return False, "no Crawler waker is registered in %s/.claude" % root
+    try:
+        rcfg = _config.load(start=root)
+    except (Exception, SystemExit):                             # noqa: BLE001
+        rcfg = None
+    if rcfg is not None and not spec(rcfg)["enabled"]:
+        return False, "the Crawler waker is disabled in %s (`crawler_waker.enabled`)" % root
+    same = (os.path.realpath(cfg.root) == root and rcfg is not None
+            and (rcfg.campaign or "") == (cfg.campaign or ""))
+    if not same and not who.get("session"):
+        return False, ("the Crawler waker in %s watches its own campaign, and with no session id "
+                       "it cannot be told about this one" % root)
+    return True, ("the Crawler waker registered in %s (the registration was read; that the "
+                  "harness fires it was not checked)" % root)
+
+
 def block_key(crawler, refused_at, stood_down):
     """One refusal of one Crawler. The journal's `crawler.blocked` and `waiting` carry both."""
     return "%s|%s|%s" % (crawler, refused_at, stood_down or "")
@@ -152,8 +299,36 @@ def _crawlers(cfg):
         return []
 
 
-def wake_text(item, quiet_sec):
+def _where(cfg, foreign):
+    """The prefix a printed command needs to run against `cfg` from the lead's own checkout."""
+    if not foreign:
+        return ""
+    import shlex
+    return "cd %s && SHOWRUNNER_CAMPAIGN=%s " % (shlex.quote(cfg.root),
+                                                 shlex.quote(cfg.campaign or ""))
+
+
+def wake_text(item, quiet_sec, cfg=None, foreign=False):
     leaf = item.get("leaf") or "?"
+    where = _where(cfg, foreign) if cfg is not None else ""
+    sr = "showrunner"
+    if cfg is not None and foreign:
+        try:
+            from .brief import sr_bin
+            sr = sr_bin(cfg)
+        except Exception:                                       # noqa: BLE001
+            pass
+    camp = (" in %s (campaign %s)" % (cfg.root, cfg.campaign or "repo-wide")) if foreign else ""
+    if item["kind"] == "closed":
+        reason = item.get("reason") or ""
+        what = "integrate it: `%s%s integrate --only %s`" % (where, sr, leaf) \
+            if item.get("outcome") == "closed" else \
+            "read why: `%s%s show %s` — a %s close has nothing to merge" % (
+                where, sr, leaf, item.get("outcome"))
+        return ("A Crawler finished (the Crawler waker rang).\n\n  Crawler %s CLOSED leaf %s%s "
+                "(%s)%s\n\nReview it, then %s." % (
+                    item.get("crawler"), leaf, camp, item.get("outcome"),
+                    (": " + reason) if reason else "", what))
     if item["kind"] == "stalled":
         head = "Crawler %s (leaf %s) is STALLED: %s." % (item["crawler"], leaf, item["why"])
     elif item.get("stood_down"):
@@ -164,8 +339,61 @@ def wake_text(item, quiet_sec):
         head = ("Crawler %s (leaf %s) is BLOCKED: %s. It has done no work since the refusal "
                 "and stayed that way past the %ds quiet window (`crawler_waker.quiet_sec`), so it "
                 "is not carrying on by itself." % (item["crawler"], leaf, item["why"], quiet_sec))
-    return ("A Crawler needs you (the Crawler waker rang).\n\n  %s\n\nLook: `showrunner status`, "
-            "`showrunner show %s`. It needs a message, not time." % (head, leaf))
+    return ("A Crawler needs you (the Crawler waker rang).\n\n  %s%s\n\nLook: `%s%s status`, "
+            "`%s%s show %s`. It needs a message, not time." % (head, camp, where, sr, where, sr,
+                                                              leaf))
+
+
+def close_key(leaf, seq):
+    return "closed|%s|%s" % (leaf, seq)
+
+
+def _integrated(data, entry):
+    if entry.get("state") == "integrated":
+        return True
+    return any(i.get("crawler") == entry.get("crawler") for i in data.get("integrated") or []
+               if isinstance(i, dict))
+
+
+def _close_reason(cfg, leaf):
+    """The first line of the leaf's close reason, or "" when the graph cannot say."""
+    try:
+        from .graph import open_graph
+        r = (open_graph(cfg, readonly=True).show(leaf) or {}).get("close_reason") or ""
+    except (Exception, SystemExit):                             # noqa: BLE001
+        return ""
+    return (r.strip().splitlines() or [""])[0][:300]
+
+
+def judge_closes(cfg, closes, data, rung, now_ts):
+    """(closes to ring, the soonest time a settling close becomes due or None).
+
+    `closes` are journal `leaf.closed` lines newer than the waker's start. A close rings when a
+    Crawler entry names its leaf, that Crawler's branch is not integrated, its room did not
+    announce it, and it has not been rung. A close whose entry is not `finished` yet is still
+    settling (`finish` runs right after the journal line, and is what records the announcement);
+    it is judged once finished, or after CLOSE_SETTLE_SEC whatever the entry says."""
+    ring, due = [], None
+    for ev in closes:
+        leaf = ev.get("leaf")
+        key = close_key(leaf, ev.get("seq"))
+        if not leaf or key in rung:
+            continue
+        entries = [e for e in data.get("crawlers") or [] if e.get("leaf") == leaf]
+        if not entries:
+            continue                    # the lead's own leaf: it closed it, it knows
+        entry = entries[-1]
+        if _integrated(data, entry):
+            continue
+        settled_at = float(ev.get("ts") or now_ts) + CLOSE_SETTLE_SEC
+        if entry.get("state") not in ("finished", "retired") and now_ts < settled_at:
+            due = settled_at if due is None else min(due, settled_at)
+            continue
+        if entry.get("announced") is True:
+            continue                    # the room carried it: that message is the wake
+        ring.append({"kind": "closed", "key": key, "crawler": entry.get("crawler"),
+                     "leaf": leaf, "outcome": ev.get("outcome") or "closed"})
+    return ring, due
 
 
 def judge(cfg, sp, detail, seen, rung, now_ts, mtimes):
@@ -226,12 +454,71 @@ def _ring_cover(cfg, now_ts, text, host=None, started=None):
     return text
 
 
+def _journal_size(cfg):
+    try:
+        return os.path.getsize(os.path.join(cfg.state_dir, "events.jsonl"))
+    except OSError:
+        return None
+
+
+def _record(cfg):
+    from . import campaign
+    try:
+        return campaign.load(cfg)
+    except Exception:                                           # noqa: BLE001
+        return {"crawlers": [], "integrated": []}
+
+
+class _Watch(object):
+    """One campaign this waker judges, and what it has learned about it since it started."""
+
+    def __init__(self, cfg, foreign, start):
+        from .graph import STALL_IDLE_SECONDS
+        self.cfg, self.foreign = cfg, foreign
+        self.base_seq = _journal_seq(cfg)
+        # TAKEN AT START, not at the first poll: a close or block journalled between the two is
+        # a change this waker must see, and a baseline taken after it would hide it.
+        self.journal_size = _journal_size(cfg)
+        self.seen = set()
+        if not foreign:
+            # SEEN AT THE TURN-END: every block the journal holds outstanding now, and every
+            # stall that was already a stall. The lead's own turn-end ran the inert-Crawler gate
+            # over them. A FOREIGN campaign's were judged by no gate of this session.
+            self.seen = outstanding(cfg, self.base_seq)
+            for e in _crawlers(cfg):
+                m = _transcript_mtime(cfg, e)
+                if m is not None and m <= start - STALL_IDLE_SECONDS:
+                    self.seen.add("stalled|%s|%s" % (e.get("crawler"), m))
+        self.asked = {}             # crawler -> (transcript mtime, alive) when last judged
+        self.due = None
+        self.closes = []            # `leaf.closed` lines journalled since start
+        self.close_due = None
+
+    def text(self, items, quiet_sec):
+        for i in items:
+            if i["kind"] == "closed" and "reason" not in i:
+                i["reason"] = _close_reason(self.cfg, i["leaf"])
+        return "\n\n".join(wake_text(i, quiet_sec, self.cfg, self.foreign) for i in items)
+
+
+def _locked(paths):
+    """Hold every lock in `paths`, in a fixed order, so two wakers locking the same pair from
+    opposite ends never deadlock."""
+    import contextlib
+    from .util import file_lock
+    stack = contextlib.ExitStack()
+    for p in sorted(set(paths)):
+        stack.enter_context(file_lock(p))
+    return stack
+
+
 def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=None,
-        host=None):
+        host=None, session=None):
     """(exit code, text). 2 with a wake; 0 quiet; `once` reports what it would ring now.
     `transcript` is the session's, from the hook's stdin: cover reads it (see `cover`). `host`
-    is the claude process this waker serves, checked as the GitHub waker checks it (`waker`)."""
-    from .util import file_lock, host_record
+    is the claude process this waker serves, checked as the GitHub waker checks it (`waker`).
+    `session` is that session's id: with one, the campaigns it dispatched into are watched too
+    (`dispatched_into`); without one, only this checkout's."""
     from .util import host_gone as gone
     from .waker import host_gone, ring_host
     ask = ask or _ask
@@ -240,20 +527,14 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
         return 0, "crawler-waker: a linked worktree — the orchestrator's checkout watches"
     if not sp["enabled"]:
         return 0, "crawler-waker: disabled (`crawler_waker.enabled` is false)"
+    from .util import host_record
     start = now()
     if not once:
         host = host or host_record()
         if gone(host):
             return host_gone(cfg, host, "crawler-waker", "at start", now())
-    base_seq = _journal_seq(cfg)
-    # SEEN AT THE TURN-END: every block the journal holds outstanding now, and every stall that
-    # was already a stall. The lead's own turn-end ran the inert-Crawler gate over them.
-    seen = outstanding(cfg, base_seq)
-    from .graph import STALL_IDLE_SECONDS
-    for e in _crawlers(cfg):
-        m = _transcript_mtime(cfg, e)
-        if m is not None and m <= start - STALL_IDLE_SECONDS:
-            seen.add("stalled|%s|%s" % (e.get("crawler"), m))
+    cfgs, _skipped = targets(cfg, session) if session else ([cfg], [])
+    watches = [_Watch(c, i > 0, start) for i, c in enumerate(cfgs)]
     token = None if once else "%d:%r" % (os.getpid(), start)
     if token:
         _owner(cfg, token)
@@ -261,10 +542,8 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
     deadline = start + sp["budget_sec"]
     watch = None if once else _cover(cfg, start, transcript, alive=lambda: not gone(host))
     idle = False
-    asked = {}                      # crawler -> (transcript mtime, alive) when last judged
-    journal_size = None
-    due = None
     first = True
+    would, counts = [], [0, 0]
     while True:
         if not once and not first:
             sleep(sp["poll_sec"])
@@ -283,72 +562,106 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
             if t >= deadline:
                 return 0, ""
             continue
-        from . import campaign
-        entries = [e for e in _crawlers(cfg) if e.get("crawler")]
-        mtimes, need = {}, once or (due is not None and t >= due)
-        for e in entries:
-            c = e["crawler"]
-            m = _transcript_mtime(cfg, e)
-            mtimes[c] = m
-            alive = campaign.live(e)
-            state = (m, alive)
-            prev = asked.get(c)
-            if alive and m is not None and t - m >= sp["quiet_sec"] and prev != state:
-                need = True
-            elif prev is not None and prev[1] and not alive:
-                need = True                     # its process ended since the last look
-            asked.setdefault(c, state)
-        try:
-            size = os.path.getsize(os.path.join(cfg.state_dir, "events.jsonl"))
-        except OSError:
-            size = None
-        if journal_size is not None and size != journal_size:
-            from . import events
-            if any(ev.get("kind") == "crawler.blocked" and (ev.get("seq") or 0) > base_seq
-                   for ev in events.read(cfg, since_seq=base_seq)[0]):
-                need = True
-        journal_size = size
-        if need:
-            detail = ask(cfg)
-            for e in entries:
-                asked[e["crawler"]] = (mtimes.get(e["crawler"]), campaign.live(e))
-            with file_lock(_path(cfg, STATE)):
-                state = load_state(cfg)
-                rung = set(state.get("rung") or [])
-                ring, due = judge(cfg, sp, detail, seen, rung, t, mtimes)
-                if ring and not once and gone(host):
-                    ring = None             # nobody to hear it: record nothing as rung
-                elif ring and not once:
-                    text = "\n\n".join(wake_text(i, sp["quiet_sec"]) for i in ring)
-                    state["rung"] = sorted(rung | {i["key"] for i in ring})[-2000:]
-                    state["last_fired"] = int(t)
-                    state["last_crawlers"] = [i["crawler"] for i in ring]
-                    state["rings"] = ((state.get("rings") or []) + [dict({
-                        "at": int(t), "at_f": round(t, 3), "text": text,
-                        "events": [i["key"] for i in ring]}, **ring_host(host, start))])[
-                        -RINGS_KEEP:]
-                    _save_state(cfg, state)     # recorded FIRST: a wake re-sent is noise
-                    return 2, text
-            if ring is None:
-                return host_gone(cfg, host, "crawler-waker", "before ringing", now(), owner)
-            if once:
-                if ring:
-                    return 0, "would ring now:\n\n" + "\n\n".join(
-                        wake_text(i, sp["quiet_sec"]) for i in ring)
-                return 0, ("nothing to ring: %d blocked, %d stalled, all already seen or "
-                           "inside the %ds quiet window" % (
-                               len(detail.get("blocked_crawlers") or []),
-                               len(detail.get("stalled_crawlers") or []), sp["quiet_sec"]))
-        elif once:
-            return 0, "nothing to ring"
+        for w in watches:
+            out = _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts)
+            if out is not None:
+                return out
+        if once:
+            if would:
+                return 0, "would ring now:\n\n" + "\n\n".join(would)
+            return 0, ("nothing to ring: %d blocked, %d stalled, all already seen or inside the "
+                       "%ds quiet window" % (counts[0], counts[1], sp["quiet_sec"]))
         if t >= deadline:
             return 0, ""
-        if due is None and not any(st[1] for st in asked.values()):
-            # NOTHING LEFT TO BLOCK: no Crawler is alive and none is pending. A spawn happens in
-            # one of the lead's turns, and that turn's end starts a fresh waker. So there is
-            # nothing to judge, but while a GitHub waker runs this one stays to COVER its rings:
-            # it IDLES, a stat per poll and no campaign read, until replaced or out of budget.
-            # With no GitHub waker there is nothing to cover, and it exits as it always has.
+        if all(w.due is None and w.close_due is None for w in watches) and not any(
+                st[1] for w in watches for st in w.asked.values()):
+            # NOTHING LEFT TO BLOCK OR CLOSE: no Crawler is alive and none is pending. A spawn
+            # happens in one of the lead's turns, and that turn's end starts a fresh waker. So
+            # there is nothing to judge, but while a GitHub waker runs this one stays to COVER
+            # its rings: it IDLES, a stat per poll and no campaign read, until replaced or out of
+            # budget. With no GitHub waker there is nothing to cover, and it exits as it always
+            # has.
             if watch is None:
                 return 0, ""
             idle = True
+
+
+def _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts):
+    """Judge one watched campaign. A (code, text) to return from `run`, or None to go on."""
+    from . import campaign
+    from .util import host_gone as gone
+    from .waker import host_gone, ring_host
+    data = _record(w.cfg)
+    entries = [e for e in data.get("crawlers") or [] if e.get("crawler")]
+    mtimes, need = {}, once or (w.due is not None and t >= w.due)
+    for e in entries:
+        c = e["crawler"]
+        m = _transcript_mtime(w.cfg, e)
+        mtimes[c] = m
+        alive = campaign.live(e)
+        state = (m, alive)
+        prev = w.asked.get(c)
+        if alive and m is not None and t - m >= sp["quiet_sec"] and prev != state:
+            need = True
+        elif prev is not None and prev[1] and not alive:
+            need = True                     # its process ended since the last look
+        w.asked.setdefault(c, state)
+    size = _journal_size(w.cfg)
+    judge_close = w.close_due is not None and t >= w.close_due
+    if not once and size != w.journal_size:
+        # ONE READ for both kinds, and only when the journal grew: a Crawler at work does not
+        # write the journal, so this costs nothing per poll while one is working.
+        from . import events
+        new = [ev for ev in events.read(w.cfg, since_seq=w.base_seq)[0]
+               if (ev.get("seq") or 0) > w.base_seq]
+        if any(ev.get("kind") == "crawler.blocked" for ev in new):
+            need = True
+        known = {ev.get("seq") for ev in w.closes}
+        fresh = [ev for ev in new if ev.get("kind") == "leaf.closed" and ev.get("seq") not in known]
+        if fresh:
+            w.closes += fresh
+            judge_close = True
+    w.journal_size = size
+    if not (need or judge_close):
+        return None
+    detail = ask(w.cfg) if need else None
+    if need:
+        for e in entries:
+            w.asked[e["crawler"]] = (mtimes.get(e["crawler"]), campaign.live(e))
+    tpath, hpath = _path(w.cfg, STATE), _path(cfg, STATE)
+    with _locked([tpath, hpath]):
+        tstate = load_state(w.cfg)
+        rung = set(tstate.get("rung") or [])
+        ring = []
+        if need:
+            ring, w.due = judge(w.cfg, sp, detail, w.seen, rung, t, mtimes)
+        if judge_close:
+            cring, w.close_due = judge_closes(w.cfg, w.closes, data, rung, t)
+            ring += cring
+        if once:
+            if ring:
+                would.append(w.text(ring, sp["quiet_sec"]))
+            if detail is not None:
+                counts[0] += len(detail.get("blocked_crawlers") or [])
+                counts[1] += len(detail.get("stalled_crawlers") or [])
+            return None
+        if not ring:
+            return None
+        if gone(host):
+            ring = None                 # nobody to hear it: record nothing as rung
+        else:
+            text = w.text(ring, sp["quiet_sec"])
+            # OLDEST DROPPED FIRST: insertion order, so the cap forgets the longest-rung keys.
+            tstate["rung"] = list(dict.fromkeys(list(tstate.get("rung") or [])
+                                                + [i["key"] for i in ring]))[-2000:]
+            hstate = tstate if tpath == hpath else load_state(cfg)
+            hstate["last_fired"] = int(t)
+            hstate["last_crawlers"] = [i["crawler"] for i in ring]
+            hstate["rings"] = ((hstate.get("rings") or []) + [dict({
+                "at": int(t), "at_f": round(t, 3), "text": text,
+                "events": [i["key"] for i in ring]}, **ring_host(host, start))])[-RINGS_KEEP:]
+            _save_state(w.cfg, tstate)      # recorded FIRST: a wake re-sent is noise
+            if hpath != tpath:
+                _save_state(cfg, hstate)
+            return 2, text
+    return host_gone(cfg, host, "crawler-waker", "before ringing", t, owner)

@@ -1402,7 +1402,10 @@ waker (`.showrunner/hooks/crawler-waker.sh`) is a Stop hook with `asyncRewake`, 
 restart cannot kill it the way it kills a background poll, and it needs no mandate. Using
 `waiting`'s own classification, it wakes you when a Crawler stays BLOCKED past the quiet window
 (`crawler_waker.quiet_sec`, default 180 s), when game_loop stands down after repeated refusals
-with the leaf still open, or when a Crawler STALLS. It does not wake on the refusal itself, which
+with the leaf still open, when a Crawler STALLS, or when a Crawler CLOSES a leaf that is not yet
+integrated, naming the close reason and `showrunner integrate --only <leaf>`. A close your
+turn-end already saw, one the Crawler's room announced, or one already integrated does not ring,
+and each event rings once however many wakers are alive. It does not wake on the refusal itself, which
 is the gate working: a refused Crawler usually acts again within a second and closes its leaf by
 itself. The wake names the Crawler, its leaf, why, and the commands to look:
 `showrunner status`, `showrunner show <leaf>`. A block already outstanding when your turn ended
@@ -1410,6 +1413,17 @@ does not wake you, and a Crawler released and refused again does. It is silent i
 worktree, costs a stat per Crawler per poll while idle, and `doctor` says whether it is
 registered and when it last rang. With no Crawler alive it stays only to cover a GitHub waker's
 dropped ring (see the cross-cover paragraph above), and with none configured it exits.
+
+**Orchestrating a campaign in another repo.** `spawn --launch` records the dispatching session on
+the Crawler's entry and in a per-user index (`~/.config/showrunner/dispatched/<session>.json`).
+That session's Crawler waker, running in its own checkout, watches those campaigns too, and its
+wake commands start with `cd <repo> && SHOWRUNNER_CAMPAIGN=<campaign>`. After a launch, spawn
+names what will wake you: the Crawler's room, or a registered Crawler waker. When nothing will,
+because the session's checkout has no waker registered, or the session stands in a linked
+worktree (a Crawler leading its own children), it prints `NOTHING WILL WAKE YOU` and the exact
+`waiting --follow` command to run in the background. It reads the registration and does not
+prove the harness fires it. `spawn --launch` and `resume` also re-seat a seat whose session id
+matches and whose pid has died, so a host restart under the same session does not cost the seat.
 
 It cannot arm it for you: a probe an agent can set is a watchdog an agent can switch off, and one
 that always exits 0 reads as "always waiting". Until it is armed, an orchestrator that has

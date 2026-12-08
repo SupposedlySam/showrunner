@@ -25123,6 +25123,301 @@ def test_the_crawler_waker():
        os.path.isfile(hb) and open(hb).read().count("crawler-waker") == 3)
 
 
+
+def _close_ev(leaf, outcome="closed"):
+    return {"leaf": leaf, "outcome": outcome, "proof": "proof.txt", "premise": "holds",
+            "actor": "w"}
+
+
+def test_a_clean_close_rings_the_lead():
+    group("the Crawler waker rings ONCE when a Crawler closes a leaf that is not integrated — "
+          "and not for a close it already saw, an integrated one, or one its room announced")
+    if not have("git"):
+        skip("the close-ring group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    from showrunner import events as EV
+    cfg, g, rec, tp = _crawler_fixture("WC1")
+    c = rec["crawler"]
+    _append_tx(tp, [_tx("tool_use", time.time())])     # at work: nothing to judge per poll
+    cfg.data["crawler_waker"] = {"quiet_sec": 180, "poll_sec": 20, "budget_sec": 200}
+    clock = [float(time.time())]
+    asked = []
+
+    def quiet(_cfg):
+        asked.append(_cfg.root)
+        return {"blocked_crawlers": [], "stalled_crawlers": []}
+
+    def drive(during=None):
+        fired = []
+
+        def sleep(s):
+            clock[0] += s
+            if during and not fired:
+                fired.append(1)
+                during()
+        return CW.run(cfg, sleep=sleep, now=lambda: clock[0], ask=quiet)
+
+    def close_finished(leaf="WC1", **state):
+        EV.emit(cfg, "leaf.closed", _close_ev(leaf))
+        campaign.set_state(cfg, c, state.pop("state", "finished"), **state)
+
+    g.db.execute("UPDATE leaves SET close_reason=? WHERE id=?",
+                 ("wired the thing\nsecond line stays out", "WC1"))
+    g.db.commit()
+    code, text = drive(close_finished)
+    ok("a clean close of an unintegrated leaf, journalled while the lead is idle, RINGS",
+       code == 2, (code, text))
+    ok("...naming the Crawler, the leaf, and the exact integrate command",
+       c in text and "CLOSED leaf WC1" in text and "showrunner integrate --only WC1" in text,
+       text)
+    ok("...and the FIRST line of the close reason, not the rest",
+       "wired the thing" in text and "second line" not in " ".join(text.split()), text)
+    key = CW.close_key("WC1", ([e for e in EV.read(cfg)[0]
+                                if e.get("kind") == "leaf.closed"] or [{}])[-1].get("seq"))
+    ok("...and records the close as rung, in the state, under its key",
+       key in (CW.load_state(cfg).get("rung") or []), CW.load_state(cfg).get("rung"))
+    eq("...without asking `waiting` once: a close is read from the journal alone", asked, [])
+
+    code, text = drive()
+    eq("the same close does NOT ring the next waker — it was journalled before that waker "
+       "started, which is the turn-end that already saw it", (code, text), (0, ""))
+
+    # TWO LIVE WAKERS, both started before the close. Each sees the journal grow; one rings.
+    t = clock[0]
+    w1, w2 = CW._Watch(cfg, False, t), CW._Watch(cfg, False, t)
+    EV.emit(cfg, "leaf.closed", _close_ev("WC1"))
+    sp = CW.spec(cfg)
+    got = [CW._poll(cfg, w, sp, t, False, quiet, None, t, (None, None), [], [0, 0])
+           for w in (w1, w2)]
+    ok("two wakers that both see a new close ring it ONCE between them",
+       got[0] is not None and got[0][0] == 2 and got[1] is None, got)
+
+    code, text = drive(lambda: close_finished(announced=True))
+    eq("a close the Crawler's ROOM announced does not ring — that message is the wake",
+       code, 0)
+
+    clock[0] = float(time.time())
+    start = clock[0]
+    code, text = drive(lambda: close_finished(state="running", announced=False))
+    ok("a close whose entry has not reached `finished` waits to settle, then rings",
+       code == 2 and clock[0] - start >= CW.CLOSE_SETTLE_SEC and "WC1" in text,
+       (code, clock[0] - start, text))
+
+    code, text = drive(lambda: (close_finished(), campaign.set_state(cfg, c, "integrated")))
+    eq("a close already INTEGRATED does not ring", code, 0)
+    eq("...and a close of a leaf no Crawler entry names (the lead's own) does not either",
+       CW.judge_closes(cfg, [{"leaf": "NOPE", "seq": 999}], campaign.load(cfg), set(),
+                       time.time()), ([], None))
+
+    # EACH RESTRAINT DIRECTLY, beside the same close ringing without it.
+    ev = {"leaf": "J1", "seq": 7, "ts": 1000, "outcome": "closed"}
+
+    def rec_(**e):
+        return {"crawlers": [dict({"crawler": "cj", "leaf": "J1", "state": "finished"}, **e)],
+                "integrated": []}
+    k = CW.close_key("J1", 7)
+    eq("judge_closes: a finished, unannounced, unrung close rings",
+       [i["key"] for i in CW.judge_closes(cfg, [ev], rec_(), set(), 2000)[0]], [k])
+    eq("...the same close already RUNG does not", CW.judge_closes(cfg, [ev], rec_(), {k},
+                                                                  2000), ([], None))
+    eq("...nor one whose room ANNOUNCED it",
+       CW.judge_closes(cfg, [ev], rec_(announced=True), set(), 2000), ([], None))
+    eq("...one still running inside the settle window waits, due when the window ends",
+       CW.judge_closes(cfg, [ev], rec_(state="running"), set(), 1010),
+       ([], 1000 + CW.CLOSE_SETTLE_SEC))
+    eq("...and rings once the window has passed, whatever the entry says",
+       len(CW.judge_closes(cfg, [ev], rec_(state="running"), set(),
+                           1000 + CW.CLOSE_SETTLE_SEC)[0]), 1)
+
+    eq("...nor one whose entry says INTEGRATED",
+       CW.judge_closes(cfg, [ev], rec_(state="integrated"), set(), 2000), ([], None))
+    eq("...nor one whose Crawler is in the integrated list",
+       CW.judge_closes(cfg, [ev], dict(rec_(), integrated=[{"crawler": "cj"}]), set(), 2000),
+       ([], None))
+    eq("...while ANOTHER Crawler's integration leaves this close ringing",
+       len(CW.judge_closes(cfg, [ev], dict(rec_(), integrated=[{"crawler": "other"}]), set(),
+                           2000)[0]), 1)
+    eq("_close_reason reads the FIRST line of the graph's close reason",
+       CW._close_reason(cfg, "WC1"), "wired the thing")
+    eq("...and an unknown leaf has none", CW._close_reason(cfg, "NO-SUCH-LEAF"), "")
+    import types as _ty
+    far = _ty.SimpleNamespace(root="/x/my repo", campaign="beta")
+    eq("_where: a foreign campaign's command cds into its root, quoted, naming the campaign",
+       CW._where(far, True), "cd '/x/my repo' && SHOWRUNNER_CAMPAIGN=beta ")
+    eq("...a repo-wide foreign campaign names the empty campaign",
+       CW._where(_ty.SimpleNamespace(root="/x/r", campaign=None), True),
+       "cd /x/r && SHOWRUNNER_CAMPAIGN='' ")
+    eq("...and a native one needs no prefix", CW._where(far, False), "")
+
+    # THE OUTCOME DECIDES THE ADVICE: a refuted leaf has nothing to merge.
+    txt = CW.wake_text({"kind": "closed", "crawler": "c", "leaf": "L", "outcome": "refuted",
+                        "reason": "the premise was wrong"}, 180)
+    ok("a non-`closed` outcome says to read why, not to integrate",
+       "refuted" in txt and "integrate" not in txt and "show L" in txt, txt)
+
+
+def test_a_waker_watches_the_campaigns_its_session_dispatched_into():
+    group("cross-root: a session whose hooks run in repo A, dispatching into repo B, is rung by "
+          "A's Crawler waker on B's close and block — once, recorded in B")
+    if not have("git"):
+        skip("the cross-root group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    from showrunner import events as EV
+    a = make_repo()
+    b, g, rec, tp = _crawler_fixture("XB1")
+    c = rec["crawler"]
+    _append_tx(tp, [_tx("tool_use", time.time() - 1000)])     # quiet: its block is judged
+    for x in (a, b):
+        x.data["crawler_waker"] = {"quiet_sec": 180, "poll_sec": 20, "budget_sec": 200}
+    clock = [float(time.time())]
+    block = {"on": False}
+
+    def ask(cfg_):
+        if block["on"] and os.path.realpath(cfg_.root) == os.path.realpath(b.root):
+            return {"blocked_crawlers": [{"crawler": c, "leaf": "XB1", "alive": True,
+                                          "stood_down": None, "refused_at": clock[0] - 600,
+                                          "why": "refused at turn-end"}],
+                    "stalled_crawlers": []}
+        return {"blocked_crawlers": [], "stalled_crawlers": []}
+
+    def drive(session, during=None):
+        fired = []
+
+        def sleep(s):
+            clock[0] += s
+            if during and not fired:
+                fired.append(1)
+                during()
+        return CW.run(a, sleep=sleep, now=lambda: clock[0], ask=ask, session=session)
+
+    def close():
+        EV.emit(b, "leaf.closed", _close_ev("XB1"))
+        campaign.set_state(b, c, "finished")
+
+    eq("with no index, A's waker watches only A", [t.root for t in CW.targets(a, "S-X")[0]],
+       [a.root])
+    CW.record_dispatch("S-X", b.root, b.campaign)
+    CW.record_dispatch("S-X", b.root, b.campaign)
+    eq("the index names B once, however many dispatches went into it",
+       len(CW.dispatched_into("S-X")), 1)
+    tg = CW.targets(a, "S-X")[0]
+    eq("...and A's waker for that session watches A, then B",
+       [os.path.realpath(t.root) for t in tg], [os.path.realpath(a.root),
+                                                os.path.realpath(b.root)])
+
+    g.db.execute("UPDATE leaves SET close_reason=? WHERE id=?", ("B's own reason", "XB1"))
+    g.db.commit()
+    code, text = drive("S-X", close)
+    ok("B's close RINGS A's waker", code == 2 and "XB1" in text, (code, text))
+    ok("...carrying the close reason read from B's graph, not A's",
+       "B's own reason" in " ".join(text.split()), text)
+    ok("...with the command run from A's checkout: cd into B and name its campaign",
+       ("cd %s" % b.root) in text and "integrate --only XB1" in text, text)
+    key = CW.close_key("XB1", ([e for e in EV.read(b)[0]
+                                if e.get("kind") == "leaf.closed"] or [{}])[-1].get("seq"))
+    ok("...recorded as rung in B's state, where a waker native to B looks",
+       key in (CW.load_state(b).get("rung") or []), CW.load_state(b))
+    ok("...and the ring itself in A's state, where `lostring` and doctor look",
+       (CW.load_state(a).get("rings") or [{}])[-1].get("events") == [key], CW.load_state(a))
+
+    code, text = drive("S-OTHER", close)
+    eq("a session that did not dispatch into B is not rung by B's close", code, 0)
+
+    block["on"] = True
+    code, text = drive("S-X")
+    ok("B's BLOCK rings A's waker, with the look command pointed at B",
+       code == 2 and "XB1" in text and ("cd %s" % b.root) in text, (code, text))
+    code, text = drive("S-X")
+    eq("...once: the next waker finds it rung in B", code, 0)
+
+
+def test_spawn_says_when_nothing_will_wake_you():
+    group("`spawn --launch` records who dispatched it, and says LOUDLY when nothing will wake "
+          "that session on the Crawler's close")
+    if not have("git"):
+        skip("the wake-path group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    cfg, home, sr, _w = _tier_world()
+    root = os.path.realpath(cfg.root)
+    sr("role", "claim", "owner", "--who", "lead-a", session="S-A", campaign="alpha")
+    sr("add", "w1", "--id", "N1", session="S-A", campaign="alpha")
+    sr("add", "w2", "--id", "N2", session="S-A", campaign="alpha")
+
+    rc, out, err = sr("spawn", "N1", "--actor", "c", "--role", "worker", "--launch",
+                      session="S-A", campaign="alpha")
+    eq("the spawn succeeds", rc, 0)
+    ok("with no room and no waker the session's hooks run, it says NOTHING WILL WAKE YOU",
+       "NOTHING WILL WAKE YOU" in err, err[-1200:])
+    ok("...with the exact waiter command, campaign named",
+       ("cd %s && SHOWRUNNER_CAMPAIGN=alpha " % root) in err and "waiting --follow" in err,
+       err[-1200:])
+    d = _entry(cfg, "alpha", "N1").get("dispatcher") or {}
+    eq("the entry records the dispatching session", d.get("session"), "S-A")
+    idx = os.path.join(home, "showrunner", CW.INDEX_DIR, "S-A.json")
+    ok("...and the per-user index names this campaign for that session's waker",
+       os.path.exists(idx) and any(e.get("campaign") == "alpha" for e in
+                                   json.load(open(idx)).get("campaigns") or []),
+       open(idx).read() if os.path.exists(idx) else "no index")
+
+    os.makedirs(os.path.join(root, ".claude"), exist_ok=True)
+    with open(os.path.join(root, ".claude", "settings.local.json"), "w") as fh:
+        json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command":
+                  '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/crawler-waker.sh'}]}]}}, fh)
+    rc, out, err = sr("spawn", "N2", "--actor", "c", "--role", "worker", "--launch",
+                      session="S-A", campaign="alpha", env={"CLAUDE_PROJECT_DIR": root})
+    ok("with a Crawler waker registered where the session's hooks run, it does NOT say it",
+       rc == 0 and "NOTHING WILL WAKE YOU" not in err, (rc, err[-800:]))
+    ok("...and names what will, and that the harness firing it was not checked",
+       "wakes" in out and "not checked" in out, out[-800:])
+    eq("...and the entry records the checkout too",
+       (_entry(cfg, "alpha", "N2").get("dispatcher") or {}).get("root"), root)
+
+    who = {"session": "S", "root": None, "tree": None}
+    eq("a room that opened is a wake path on its own", CW.wake_path(cfg, "room-1", who)[0], True)
+    ok("...and with none, no project dir is no path",
+       CW.wake_path(cfg, None, who)[0] is False)
+    wt = os.path.join(root, ".worktrees", "probe")
+    ok("a session standing in a LINKED worktree has no waker path — a Crawler-as-lead hears its "
+       "children through a room or a waiter",
+       CW.wake_path(cfg, None, {"session": "S", "root": root, "tree": wt})[0] is False
+       and "linked worktree" in CW.wake_path(cfg, None, {"session": "S", "root": root,
+                                                         "tree": wt})[1])
+    other = make_repo()
+    ok("a waker in ANOTHER repo counts only when a session id lets it find this campaign",
+       CW.wake_path(cfg, None, {"session": None, "root": os.path.realpath(other.root),
+                                "tree": None})[0] is False)
+
+
+def test_a_dispatch_seat_survives_a_pid_change():
+    group("the role-claim lapse: a seat whose session matches but whose pid died is re-seated by "
+          "`spawn --launch` itself, not only by a SessionStart hook in the seat's own checkout")
+    if not have("git"):
+        skip("the dispatch-reseat group", "git is not installed")
+        return
+    cfg, home, sr, _w = _tier_world()
+    # A dead pid is what a host restart (`claude -p` relaunched under the SAME session id) or a
+    # window reload leaves. The re-seat used to run only from `whoami`, which only the hook of the
+    # session's OWN checkout calls — so a seat claimed in another repo stayed STALE.
+    sr("role", "claim", "owner", "--who", "lead-a", "--pid", "999998", session="S-L",
+       campaign="alpha")
+    sr("add", "w", "--id", "L1", session="S-L", campaign="alpha")
+    rc, out, err = sr("spawn", "L1", "--actor", "c", "--role", "worker", "--launch",
+                      session="S-L", campaign="alpha")
+    ok("spawn --launch from the same session re-seats and dispatches, rather than refusing as "
+       "the fallback", rc == 0, (rc, err[-900:]))
+    ok("...and says the seat came back", "RE-SEATED" in err, err[-900:])
+    ok("...and the Crawler was actually dispatched: its entry is in the campaign record",
+       _entry(cfg, "alpha", "L1").get("leaf") == "L1", _entry(cfg, "alpha", "L1"))
+    sr("add", "w2", "--id", "L2", session="S-L", campaign="alpha")
+    rc, out, err = sr("spawn", "L2", "--actor", "c", "--role", "worker", "--launch",
+                      session="S-OTHER", campaign="alpha")
+    ok("...while a DIFFERENT session is still refused: the session id is the key, not the role",
+       rc == 3 and "RE-SEATED" not in err, (rc, err[-600:]))
+
+
 def test_gc_idle_reclaims_any_idle_tree_and_archives_first():
     group("`gc --idle` covers EVERY registered worktree, keeps any in use, and archives before it "
           "removes — so idle can be aggressive and still lossless (#105)")
@@ -25414,6 +25709,7 @@ def _lead_world(roles_doc=None, extra_config=None):
             env["SHOWRUNNER_SESSION"] = kw["session"]
         if kw.get("campaign") is not None:
             env["SHOWRUNNER_CAMPAIGN"] = kw["campaign"]
+        env.update(kw.get("env") or {})
         p = subprocess.run([sys.executable, exe] + list(argv), cwd=kw.get("cwd") or cfg.root,
                            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout, p.stderr
@@ -26285,7 +26581,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
