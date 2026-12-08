@@ -25573,9 +25573,9 @@ def test_campaign_show_json_is_the_text_as_data():
     if not have("git"):
         skip("the campaign show --json group", "git is not installed")
         return
-    KEYS = {"campaign", "default", "started", "named_by", "you_lead", "session", "bound",
+    KEYS = {"campaign", "default", "started", "named_by", "you_lead", "role", "session", "bound",
             "bound_known", "orchestrator_identity"}
-    cfg, home, sr, _w = _lead_world()
+    cfg, home, sr, write_roles = _lead_world()
     root = os.path.realpath(cfg.root)
 
     def doc(**kw):
@@ -25596,7 +25596,7 @@ def test_campaign_show_json_is_the_text_as_data():
     eq("repo-wide, not started, no session: every field",
        {k: d.get(k) for k in KEYS - {"orchestrator_identity"}},
        {"campaign": None, "default": True, "started": False, "named_by": None,
-        "you_lead": None, "session": None, "bound": None, "bound_known": False})
+        "you_lead": None, "role": None, "session": None, "bound": None, "bound_known": False})
     eq("...orchestrator_identity is the identity dispatch joins rooms under",
        d.get("orchestrator_identity"), "test-orchestrator")
     t = text()
@@ -25699,6 +25699,44 @@ def test_campaign_show_json_is_the_text_as_data():
         d3b = {}
     eq("...for the repo-wide campaign too", d3b.get("orchestrator_identity"), "pfx-orchestrator")
 
+    # THE ROLE THIS SESSION HOLDS. `you_lead` is the next-tier sub-campaign, so without this the
+    # one lead-shaped field was read as the session's lead role, and null beside "LEAD ... held
+    # by you" on the roster looked like a contradiction.
+    write_roles({"roles": {"owner": {"acquire": "claim", "lead_for": [root + "#eps"]},
+                           "reviewer": {"acquire": "claim", "capacity": 2}}})
+    rc, d = doc(session="S-E1", campaign="eps")
+    eq("no claim: role null, while the session id is known", (d.get("role"),
+                                                               d.get("bound_known")),
+       (None, True))
+    eq("claiming the lead role", sr("role", "claim", "owner", "--who", "ana", session="S-E1",
+                                    campaign="eps")[0], 0)
+    rc, d = doc(session="S-E1", campaign="eps")
+    eq("...role names it, its slot and who, and lead true",
+       d.get("role"), {"name": "owner", "source": "claim", "slot": 0, "who": "ana", "lead": True})
+    rost = sr("role", "roster", session="S-E1", campaign="eps")[1]
+    ok("...the roster says the same: LEAD, held by you",
+       "LEAD" in rost and "held by you" in rost, rost)
+    rc, d = doc(campaign="eps")
+    eq("...with no session id, role null — nothing to match, and bound_known says so",
+       (d.get("role"), d.get("bound_known")), (None, False))
+    rc, d = doc(session="S-E2", campaign="eps")
+    eq("...another session does not hold it", d.get("role"), None)
+    eq("relabel with `role claim owner --who bea`", sr("role", "claim", "owner", "--who", "bea",
+                                                     session="S-E1", campaign="eps")[0], 0)
+    eq("...who updates", (doc(session="S-E1", campaign="eps")[1].get("role") or {}).get("who"),
+       "bea")
+    sr("role", "claim", "reviewer", "--who", "x", session="S-E2", campaign="eps")
+    sr("role", "claim", "reviewer", "--who", "cy", "--seat", "1", session="S-E3",
+       campaign="eps")
+    rc, d = doc(session="S-E3", campaign="eps")
+    eq("a non-lead claim role in its second slot: lead false, slot 1",
+       d.get("role"), {"name": "reviewer", "source": "claim", "slot": 1, "who": "cy",
+                       "lead": False})
+    rc, d = doc(session="S-E3", campaign="zeta")
+    eq("...and in another campaign the same session holds nothing", d.get("role"), None)
+    eq("text output does not carry the role (unchanged)",
+       [l for l in text(session="S-E3", campaign="eps") if "reviewer" in l], [])
+
 
 def test_two_campaigns_each_with_its_own_lead():
     group("Two campaigns in one checkout, each with its own lead")
@@ -25777,6 +25815,14 @@ def test_a_crawler_leads_its_own_sub_campaign():
         top = {"you_lead": "<unparsed>"}
     eq("...while the orchestrator, which is no recorded Crawler, leads nothing below it",
        top.get("you_lead"), None)
+    eq("...yet it HOLDS alpha's lead role, which is `role`, not `you_lead`",
+       top.get("role"), {"name": "owner", "source": "claim", "slot": 0, "who": "lead-a",
+                        "lead": True})
+    eq("the Crawler leads alpha/P1 and holds no claim: role is the one the record ASSIGNED, "
+       "never null beside you_lead",
+       (shown.get("you_lead"), shown.get("role")),
+       ("alpha/P1", {"name": "sub-lead", "source": "assigned", "slot": None, "who": None,
+                     "lead": False}))
     ok("...and its role is the one the record assigned", "role: sub-lead" in w, w)
     rost = crawler("role", "roster")[1]
     ok("the Crawler's roster is of the campaign it LEADS, alpha/P1",

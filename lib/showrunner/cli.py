@@ -1291,6 +1291,10 @@ def _campaign_show_doc(cfg, session, started):
     `bound` KEEPS "" APART FROM None: "" is a deliberate binding to the repo-wide campaign, None
     is no binding. `bound_known` is false when there is no session id to look a binding up by,
     so None there means "could not look", never "not bound".
+
+    `you_lead` is the sub-campaign a recorded Crawler leads at the next tier -- NOT this session's
+    lead role, which is `role` (`lead: true`). Read as the same thing, `you_lead: null` beside a
+    roster saying "LEAD ... held by you" looked like a contradiction.
     """
     bound = None
     if session:
@@ -1305,6 +1309,7 @@ def _campaign_show_doc(cfg, session, started):
         "started": bool(started),
         "named_by": cfg.campaign_source or None,
         "you_lead": sub.campaign if sub is not None else None,
+        "role": roles.held_role(cfg, session),
         "session": session or None,
         "bound": bound,
         "bound_known": bool(session),

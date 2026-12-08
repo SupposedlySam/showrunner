@@ -1071,7 +1071,10 @@ else on stdout; the text's wording is for people and may change.
 | `default` | `true` exactly when `campaign` is `null` |
 | `started` | the campaign has a leaf or a recorded Crawler — the same test as the text's `none started` |
 | `named_by` | the layer that named it: `explicit`, `environment`, `session`, `config`, or `null` when nothing did |
-| `you_lead` | the sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` |
+| `you_lead` | the next-tier sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` — NOT the session's role; always `null` in a main checkout, even for the session holding the lead role |
+| `role` | the role this session holds here: `{"name", "source", "slot", "who", "lead"}`, or `null` when it holds no claim and has no assigned role, or has no session id (then `bound_known` is `false`) |
+| `role.source` | `"claim"` — a `role claim` it holds in this campaign, decided as `role roster`'s "held by you", with its `slot` and `--who`; `"assigned"` — a recorded Crawler's role from its campaign record, reported in the sub-campaign it leads, with `slot` and `who` `null` |
+| `role.lead` | `true` when that role is the lead role here — the roster's `LEAD` marker, from `lead_for` |
 | `session` | the session id looked up, or `null` when there is none |
 | `bound` | this session's binding: a name, `""` for a deliberate repo-wide binding, `null` for none |
 | `bound_known` | `false` when there was no session id to look up, so `bound: null` means "could not look" |
