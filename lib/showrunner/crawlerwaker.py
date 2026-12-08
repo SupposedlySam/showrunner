@@ -493,6 +493,48 @@ class _Watch(object):
         self.due = None
         self.closes = []            # `leaf.closed` lines journalled since start
         self.close_due = None
+        # GALLEY: the `changed` mtime last read. Seeded from state, so a waker started after one
+        # that already read this mtime makes no galley call until it moves again.
+        self.galley_mtime = (load_state(cfg).get("galley") or {}).get("mtime")
+
+        self._galley_live = None
+
+    def galley_live(self):
+        """Is there a dispatched, not-yet-integrated leaf whose galley events this waker owes?
+        Answered ONCE per waker: leaves are dispatched in the lead's turns, and each turn-end
+        starts a fresh waker, so re-reading the record every poll would buy nothing."""
+        from . import galley
+        if self._galley_live is None:
+            if not galley.enabled(self.cfg) or galley.linked(self.cfg):
+                self._galley_live = False
+                return False
+            data = _record(self.cfg)
+            self._galley_live = bool(
+                any(not _integrated(data, e) for e in data.get("crawlers") or []
+                        if e.get("leaf")))
+        return self._galley_live
+
+    def galley_seed(self):
+        """Take a token at the START when none is held, so the first batch after a Crawler's
+        first round is read from here rather than lost to a token taken after it."""
+        from . import galley
+        if not self.galley_live():
+            return
+        path = _path(self.cfg, STATE)
+        held = load_state(self.cfg).get("galley") or {}
+        if held.get("token"):
+            return
+        new, err = galley.seed(self.cfg, held)
+        if err:
+            return                      # wake() seeds again on the first change, and says so
+        new["mtime"] = galley.changed_mtime(self.cfg)
+        with _locked([path]):
+            state = load_state(self.cfg)
+            if (state.get("galley") or {}).get("token"):
+                return
+            state["galley"] = new
+            _save_state(self.cfg, state)
+        self.galley_mtime = new["mtime"]
 
     def text(self, items, quiet_sec):
         for i in items:
@@ -535,6 +577,9 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
             return host_gone(cfg, host, "crawler-waker", "at start", now())
     cfgs, _skipped = targets(cfg, session) if session else ([cfg], [])
     watches = [_Watch(c, i > 0, start) for i, c in enumerate(cfgs)]
+    if not once:
+        for w in watches:
+            w.galley_seed()
     token = None if once else "%d:%r" % (os.getpid(), start)
     if token:
         _owner(cfg, token)
@@ -566,6 +611,9 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
             out = _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts)
             if out is not None:
                 return out
+            out = _poll_galley(cfg, w, t, once, host, start, owner, would)
+            if out is not None:
+                return out
         if once:
             if would:
                 return 0, "would ring now:\n\n" + "\n\n".join(would)
@@ -574,7 +622,8 @@ def run(cfg, once=False, sleep=time.sleep, now=time.time, ask=None, transcript=N
         if t >= deadline:
             return 0, ""
         if all(w.due is None and w.close_due is None for w in watches) and not any(
-                st[1] for w in watches for st in w.asked.values()):
+                st[1] for w in watches for st in w.asked.values()) and not any(
+                w.galley_live() for w in watches):
             # NOTHING LEFT TO BLOCK OR CLOSE: no Crawler is alive and none is pending. A spawn
             # happens in one of the lead's turns, and that turn's end starts a fresh waker. So
             # there is nothing to judge, but while a GitHub waker runs this one stays to COVER
@@ -665,3 +714,50 @@ def _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts):
                 _save_state(cfg, hstate)
             return 2, text
     return host_gone(cfg, host, "crawler-waker", "before ringing", t, owner)
+
+
+def _poll_galley(cfg, w, t, once, host, start, owner, would):
+    """Ring once per batch of galley events on this campaign's dispatched leaves.
+
+    A STAT PER POLL while nothing changed: galley rewrites `<galley>/changed` on every change,
+    and only when its mtime moves is `changes --since <token>` called. Galley runs OUTSIDE the
+    state lock; the token is then swapped only if no other waker advanced it meanwhile.
+    """
+    from . import galley
+    from .util import host_gone as gone
+    from .waker import host_gone, ring_host
+    if not w.galley_live():
+        return None
+    m = galley.changed_mtime(w.cfg)
+    if m is None or m == w.galley_mtime:
+        return None
+    data = _record(w.cfg)
+    leaves = sorted({e["leaf"] for e in data.get("crawlers") or [] if e.get("leaf")})
+    before = load_state(w.cfg).get("galley") or {}
+    lines, after = galley.wake(w.cfg, before, leaves)
+    w.galley_mtime = m
+    if once:
+        if lines:
+            would.append(galley.wake_text(lines))
+        return None
+    after = dict(after, mtime=m)
+    tpath, hpath = _path(w.cfg, STATE), _path(cfg, STATE)
+    with _locked([tpath, hpath]):
+        tstate = load_state(w.cfg)
+        if (tstate.get("galley") or {}).get("token") != before.get("token"):
+            return None                 # another waker read this batch first
+        if lines and gone(host):
+            return host_gone(cfg, host, "crawler-waker", "before ringing", t, owner)
+        tstate["galley"] = after
+        if not lines:
+            _save_state(w.cfg, tstate)
+            return None
+        text = galley.wake_text(lines)
+        hstate = tstate if tpath == hpath else load_state(cfg)
+        hstate["rings"] = ((hstate.get("rings") or []) + [dict({
+            "at": int(t), "at_f": round(t, 3), "text": text,
+            "events": ["galley"]}, **ring_host(host, start))])[-RINGS_KEEP:]
+        _save_state(w.cfg, tstate)
+        if hpath != tpath:
+            _save_state(cfg, hstate)
+        return 2, text

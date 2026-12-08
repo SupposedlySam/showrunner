@@ -20,7 +20,7 @@ paragraph is a wish.
 
 import os
 
-from . import dispatch, lanes, worktree
+from . import dispatch, galley, lanes, worktree
 from .util import rel
 
 TEMPLATE = """\
@@ -514,7 +514,8 @@ def build(cfg, leaf, spawn_record, decision=None, orchestrator_findings=None,
         leaf_id=leaf["id"],
         title=leaf.get("title", ""),
         body=(leaf.get("body") or "_(no description on the leaf)_").strip(),
-        sr=sr_bin(cfg), chat_block=chat_block, lane_line=lane_line,
+        sr=sr_bin(cfg), chat_block=chat_block + galley.brief_block(cfg, leaf, spawn_record),
+        lane_line=lane_line,
         lock_block=lock_block,
         orchestrator_block=orchestrator_block,
         shared_block=shared_block,

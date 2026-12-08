@@ -35,7 +35,7 @@ import subprocess
 import time
 import uuid
 
-from . import campaign
+from . import campaign, galley
 from .util import (Refused, boot_token, die, eprint, now, pid_alive, pid_is_ours,
                    process_started, rel, same_boot, short_session)
 
@@ -775,7 +775,8 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=crawler_env(wt, session_id, srcode_token))
+                                    env=dict(crawler_env(wt, session_id, srcode_token),
+                                             **galley.crawler_env(cfg, record)))
     except OSError as exc:
         campaign.set_state(cfg, record["crawler"], "dispatch-failed", error=str(exc))
         raise Refused("could not start a session for %s: %s" % (record["crawler"], exc))
@@ -838,7 +839,8 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=crawler_env(wt, session_id, srcode_token))
+                                    env=dict(crawler_env(wt, session_id, srcode_token),
+                                             **galley.crawler_env(cfg, entry)))
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, dispatched_at=now(),

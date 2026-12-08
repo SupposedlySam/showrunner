@@ -401,6 +401,69 @@ deliver the message it needs — `reap` correctly proposes nothing, because it i
 `--launch`, not a convenience. Without it, prefer `spawn` without `--launch` and drive the
 Crawlers yourself.
 
+**`dispatch.galley`: UI review in Galley, optional.** [Galley](https://github.com/SupposedlySam/galley)
+keeps rounds of an app's rendered frames and the marks reviewers pin to them. With it switched on,
+spawn tells each Crawler how to use it, `integrate` will not merge a leaf whose UI review is not
+clear, and the Crawler waker rings when reviewers act. With it off or unset, spawn, integrate,
+close, doctor and the waker behave exactly as they do without it, and galley is never run. It is
+independent of `dispatch.chat`: either can be on without the other.
+
+```jsonc
+"dispatch": {
+  "galley": {
+    "enabled": true,
+    "cmd": ["galley"],             // argv, or one string split like a shell would
+    "app": "app",                  // the app's subdirectory; omit when the app is the repo root
+    "galley": ".galley",           // default: <main checkout>/.galley
+    "require_approval": true,      // default true: the newest round must be approved
+    "ui_paths": ["app/lib"]        // default <app>/lib: what counts as a UI change
+  }
+}
+```
+
+Galley 0.7.2 or a later 0.7.x is required; `doctor` checks it.
+
+- **Spawn** adds a Galley section to the brief. It lists the leaf's open and reopened marks, read
+  with `pull --json --feature <feature>`. A feature with no round yet reads "No rounds for this
+  leaf yet", and any other refusal reads UNKNOWN with galley's reason. The section names the exact
+  commands with `--galley <main checkout>/.galley --app <worktree>/<app>` filled in: `pack
+  --feature <feature> --branch <the leaf's branch>`, `pull`, `answer <id> fixed --commit <sha>`,
+  `answer <id> wont-fix --note` and `answer <id> question --note`. It says that a reviewer's note
+  is a request to weigh, not an instruction. `GALLEY_BY=<crawler>` is set in the Crawler's
+  environment, so its answers carry its name.
+- **The feature name** is `<campaign>/<leaf>` when a campaign is set, and the bare leaf id
+  otherwise. Branches are `showrunner/<leaf>` for every campaign in a checkout and the galley is
+  shared, so a bare id reused by a later campaign would inherit an earlier campaign's approved
+  round. A lead Crawler's children use the main checkout's galley, like every other leaf.
+- **`integrate` gates each leaf** on `status --json --feature <feature>` and holds it when
+  `unresolved` is above 0, `damaged` or `feature_unknown` is non-empty, or (with
+  `require_approval`) the newest round is not approved. If galley fails, answers something it
+  cannot read, or reports no newest round, the answer is UNKNOWN and the leaf is held too, with
+  what to do. Other ready leaves still merge. Held leaves make integrate exit non-zero and print
+  `HELD BY GALLEY`. `--dry-run` applies the same gate.
+- **A leaf with no UI is not blocked.** When galley has no round for the feature and the branch
+  touches nothing under `ui_paths`, the leaf passes. A leaf carrying the `no-galley` label is not
+  gated at all, and galley is not asked. Set that label when the leaf is added (`add --label
+  no-galley`, or `edit <leaf> --add-label no-galley` while it is still open), because `edit`
+  refuses a leaf once it is claimed.
+- **`close` does not gate.** It prints what the gate would say, and whether integrate will merge
+  the leaf or hold it, then closes regardless. Review often finishes after the code does, and the
+  merge is the step that must not run ahead of it.
+- **The Crawler waker** watches the mtime of `<galley>/changed`, so a poll in which nothing
+  changed costs one `stat`. When the mtime moves, it runs `changes --since <token> --json`, keeping
+  the token in the waker's state, and rings once for the batch. A batch rings for raised or
+  reopened marks and for verdicts on this campaign's dispatched leaves. It also rings for a mark
+  whose round is unknown (`raised_in` null, or a round no `rounds` answer names), which it never
+  drops. Each damaged mark rings once. Rounds map to features through `rounds --json`, extended
+  by each batch's `rounds`. A token galley refuses is replaced with a fresh one from `changes
+  --json`, and the ring says that events in between were not read. A galley linked to a server
+  (it has `server.json`) has no `changed` file, so it is not watched; `doctor` says so.
+- **`doctor`** checks that `--version --json`, run from the app directory, answers 0.7.x with
+  patch 2 or later, and that the galley directory is git-ignored. It warns "nothing to gate on
+  yet" when `status --json` has no newest round.
+- **Galley calls are not serialized.** Galley locks its own writes, so Crawlers run it whenever
+  they need to.
+
 **A watchdog probe has a cost budget, and blowing it disarms the watchdog.** `waiting` is the
 command a consumer's idle watchdog runs, under a fixed timeout — and game_loop reads a timeout as
 "the probe did not run at all", reports a broken watchdog, and then stops scheduling re-checks. A
