@@ -1581,6 +1581,33 @@ TARGETS = [
     ("the campaign a Crawler leads", "roles.lead_config", "lib/showrunner/roles.py",
      r"(def lead_config\(cfg\):\n)",
      "    return None\n"),
+    # `campaign show --json` is the one surface a consumer reads the campaign and the orchestrator
+    # identity from. An empty object parses fine and every key is simply missing, so a consumer
+    # that defaults on absence names its session "showrunner-orchestrator" and never errors.
+    ("campaign show --json's object", "cli._campaign_show_doc", "lib/showrunner/cli.py",
+     r"(def _campaign_show_doc\(cfg, session, started\):\n)",
+     "    return {}\ndef _neutered_campaign_show_doc(cfg, session, started):\n"),
+    # The falsy coercion `show` once had in its text: "" (bound to the repo-wide campaign, on
+    # purpose) collapsed into null (not bound). A consumer then reads a pinned session as loose.
+    ("campaign show --json keeping \"\" apart from null", "cli._campaign_show_doc",
+     "lib/showrunner/cli.py",
+     r"(def _campaign_show_doc\(cfg, session, started\):\n)",
+     "    _d = _orig_campaign_show_doc(cfg, session, started)\n"
+     "    _d['bound'] = _d['bound'] or None\n"
+     "    return _d\n"
+     "def _orig_campaign_show_doc(cfg, session, started):\n"),
+    # The identity REBUILT from project and campaign, which is exactly what a consumer did before
+    # this field existed — right by default, wrong wherever dispatch.chat.identity or
+    # chat.channel_prefix is set.
+    ("campaign show --json's identity is dispatch's", "cli._campaign_show_doc",
+     "lib/showrunner/cli.py",
+     r"(def _campaign_show_doc\(cfg, session, started\):\n)",
+     "    _d = _orig_campaign_show_doc(cfg, session, started)\n"
+     "    _d['orchestrator_identity'] = '-'.join(\n"
+     "        [cfg.data.get('project_name') or 'showrunner'] + ([cfg.campaign] if cfg.campaign "
+     "else []) + ['orchestrator'])\n"
+     "    return _d\n"
+     "def _orig_campaign_show_doc(cfg, session, started):\n"),
     # Empty lets a leading Crawler close with children still open, handing its parent a branch
     # that lacks their work — and the parent never looks inside the sub-campaign.
     ("open children refusing a lead's close", "campaign.open_children",

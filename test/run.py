@@ -25567,6 +25567,139 @@ def _commit_in(tree, rel, text, msg):
     sh(["git", "commit", "-q", "-m", msg], tree)
 
 
+def test_campaign_show_json_is_the_text_as_data():
+    group("`campaign show --json` carries every fact the text prints, as one object a consumer "
+          "never has to parse words out of — and the text stays exactly as it was")
+    if not have("git"):
+        skip("the campaign show --json group", "git is not installed")
+        return
+    KEYS = {"campaign", "default", "started", "named_by", "you_lead", "session", "bound",
+            "bound_known", "orchestrator_identity"}
+    cfg, home, sr, _w = _lead_world()
+    root = os.path.realpath(cfg.root)
+
+    def doc(**kw):
+        rc, out, err = sr("campaign", "show", "--json", **kw)
+        try:
+            d = json.loads(out)
+        except ValueError:
+            d = {"<unparsed>": out, "<err>": err}
+        return rc, d
+
+    def text(**kw):
+        return sr("campaign", "show", **kw)[1].splitlines()
+
+    # REPO-WIDE, NOT STARTED, NO SESSION ID.
+    rc, d = doc()
+    eq("--json exits 0", rc, 0)
+    eq("stdout is ONE JSON object with exactly the documented keys", set(d), KEYS)
+    eq("repo-wide, not started, no session: every field",
+       {k: d.get(k) for k in KEYS - {"orchestrator_identity"}},
+       {"campaign": None, "default": True, "started": False, "named_by": None,
+        "you_lead": None, "session": None, "bound": None, "bound_known": False})
+    eq("...orchestrator_identity is the identity dispatch joins rooms under",
+       d.get("orchestrator_identity"), "test-orchestrator")
+    t = text()
+    eq("TEXT UNCHANGED (repo-wide, not started, no session): first line",
+       t[0], "campaign: none started — no leaves and no Crawlers in this checkout; the first "
+             "`%s add <title>` starts one" % brief.sr_bin(config.load(root)))
+    eq("...and the rest", t[1:],
+       ["named by: nothing — this is the default",
+        "this session: CANNOT TELL — no session id in the environment, so which binding "
+        "applies cannot be determined"])
+
+    # A SESSION ID WITH NO BINDING: bound None but KNOWN.
+    rc, d = doc(session="S-NONE")
+    eq("a session with no binding: bound null, bound_known true, session named",
+       (d.get("bound"), d.get("bound_known"), d.get("session")), (None, True, "S-NONE"))
+    eq("...text: not bound", text(session="S-NONE")[-1], "this session: not bound")
+
+    # BOUND TO THE REPO-WIDE ONE: "" is a binding, never collapsed into null.
+    eq("binding the repo-wide campaign", sr("campaign", "use", "--repo-wide",
+                                            session="S-RW")[0], 0)
+    rc, d = doc(session="S-RW")
+    ok("bound to the repo-wide campaign reads \"\", not null — the distinction survives",
+       d.get("bound") == "" and d.get("bound") is not None and d.get("bound_known") is True, d)
+    eq("...named by the session, and still the default campaign",
+       (d.get("named_by"), d.get("campaign"), d.get("default")), ("session", None, True))
+    eq("...text: bound to the repo-wide campaign", text(session="S-RW")[1:],
+       ["named by: session", "this session: bound to the repo-wide campaign"])
+
+    # REPO-WIDE, STARTED.
+    sr("add", "some work", "--id", "W1")
+    rc, d = doc()
+    eq("repo-wide with a leaf: started, still campaign null", (d.get("started"),
+                                                               d.get("campaign")), (True, None))
+    eq("...text: the repo-wide one", text()[0], "campaign: the repo-wide one")
+
+    # NAMED BY A SESSION, NOT STARTED, THEN STARTED.
+    sr("campaign", "use", "gamma", session="S-G")
+    rc, d = doc(session="S-G")
+    eq("session-named campaign, not started",
+       {k: d.get(k) for k in ("campaign", "default", "started", "named_by", "bound")},
+       {"campaign": "gamma", "default": False, "started": False, "named_by": "session",
+        "bound": "gamma"})
+    eq("...its identity is namespaced by the campaign", d.get("orchestrator_identity"),
+       "test-gamma-orchestrator")
+    eq("...text: '<name> — none started'", text(session="S-G"),
+       ["campaign: gamma — none started (no leaves, no Crawlers yet)", "named by: session",
+        "this session: gamma"])
+    sr("add", "gamma work", "--id", "G1", session="S-G")
+    rc, d = doc(session="S-G")
+    eq("...and once it has a leaf, started", (d.get("campaign"), d.get("started")),
+       ("gamma", True))
+    eq("...text: the bare name", text(session="S-G")[0], "campaign: gamma")
+
+    # NAMED BY THE CHECKOUT CONFIG (no session binding), not started.
+    with open(os.path.join(root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"campaign": "delta"}, fh)
+    rc, d = doc(session="S-NONE")
+    named_line = text(session="S-NONE")[1]
+    eq("config-named campaign: name, not started, not bound",
+       (d.get("campaign"), d.get("started"), d.get("bound"), d.get("bound_known")),
+       ("delta", False, None, True))
+    ok("...named_by is the layer the text names, and is not the session",
+       d.get("named_by") and d.get("named_by") != "session"
+       and named_line == "named by: %s" % d.get("named_by"), (d, named_line))
+    # A REPO-WIDE PIN UNDER A CHECKOUT DEFAULT: the case "" exists for. Collapsing it to null
+    # would describe this session as loose exactly while its binding is what holds it in place.
+    rc, d = doc(session="S-RW")
+    eq("pinned repo-wide under a checkout default: bound \"\", campaign null, named by session",
+       (d.get("bound"), d.get("campaign"), d.get("named_by")), ("", None, "session"))
+    ok("...and bound agrees with the store, where \"\" is the recorded binding",
+       d.get("bound") == config.read_session_bindings(root).get("S-RW", {}).get("campaign")
+       and isinstance(d.get("bound"), str), (d, config.read_session_bindings(root)))
+    os.remove(os.path.join(root, ".showrunner", "config.local.json"))
+
+    # AN EXPLICIT IDENTITY: the consumer gets showrunner's answer, not a rebuild of it.
+    cfg2, _h2, sr2, _w2 = _lead_world(extra_config={
+        "dispatch": {"chat": {"identity": "my-agent"}}})
+    try:
+        d2 = json.loads(sr2("campaign", "show", "--json", campaign="gamma")[1])
+    except ValueError:
+        d2 = {}
+    eq("dispatch.chat.identity set: orchestrator_identity IS it, campaign or not",
+       d2.get("orchestrator_identity"), "my-agent")
+    try:
+        d2b = json.loads(sr2("campaign", "show", "--json")[1])
+    except ValueError:
+        d2b = {}
+    eq("...for the repo-wide campaign too", d2b.get("orchestrator_identity"), "my-agent")
+    cfg3, _h3, sr3, _w3 = _lead_world(extra_config={
+        "dispatch": {"chat": {"channel_prefix": "pfx"}}})
+    try:
+        d3 = json.loads(sr3("campaign", "show", "--json", campaign="gamma")[1])
+    except ValueError:
+        d3 = {}
+    eq("chat.channel_prefix set: the prefix replaces the project name",
+       d3.get("orchestrator_identity"), "pfx-gamma-orchestrator")
+    try:
+        d3b = json.loads(sr3("campaign", "show", "--json")[1])
+    except ValueError:
+        d3b = {}
+    eq("...for the repo-wide campaign too", d3b.get("orchestrator_identity"), "pfx-orchestrator")
+
+
 def test_two_campaigns_each_with_its_own_lead():
     group("Two campaigns in one checkout, each with its own lead")
     if not have("git"):
@@ -25631,6 +25764,19 @@ def test_a_crawler_leads_its_own_sub_campaign():
     w = crawler("whoami")[1]
     ok("whoami in the Crawler: 'your leaf: P1 in alpha'", "your leaf: P1 in alpha" in w, w)
     ok("...and 'you lead: alpha/P1'", "you lead: alpha/P1" in w, w)
+    try:
+        shown = json.loads(crawler("campaign", "show", "--json")[1])
+    except ValueError:
+        shown = {}
+    eq("`campaign show --json` in the Crawler: its leaf's campaign, and you_lead the sub-campaign",
+       (shown.get("campaign"), shown.get("you_lead"), shown.get("named_by")),
+       ("alpha", "alpha/P1", "session"))
+    try:
+        top = json.loads(sr("campaign", "show", "--json", session="S-A", campaign="alpha")[1])
+    except ValueError:
+        top = {"you_lead": "<unparsed>"}
+    eq("...while the orchestrator, which is no recorded Crawler, leads nothing below it",
+       top.get("you_lead"), None)
     ok("...and its role is the one the record assigned", "role: sub-lead" in w, w)
     rost = crawler("role", "roster")[1]
     ok("the Crawler's roster is of the campaign it LEADS, alpha/P1",
@@ -25913,6 +26059,7 @@ def main():
                test_lead_for_scopes_a_role_to_a_repo,
                test_the_roster_lists_every_role_that_applies,
                test_the_fallback_banner_says_what_to_do_from_each_seat,
+               test_campaign_show_json_is_the_text_as_data,
                test_two_campaigns_each_with_its_own_lead,
                test_a_crawler_leads_its_own_sub_campaign,
                test_a_crawler_close_with_children_can_be_forced_to_warn,

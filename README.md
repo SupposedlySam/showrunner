@@ -1056,10 +1056,26 @@ their own campaign without colliding.
 ```bash
 showrunner campaign use my-campaign   # bind this session
 showrunner campaign show              # what this session resolves, and what named it
+showrunner campaign show --json       # the same facts as one JSON object, for a program
 showrunner campaign use --repo-wide   # bind the unnamed repo-wide campaign
 showrunner campaign clear             # unbind (falls back to the checkout default, which is
                                       # NOT the same as --repo-wide)
 ```
+
+**A program reads `campaign show --json`, never the text.** It prints one object and nothing
+else on stdout; the text's wording is for people and may change.
+
+| field | value |
+|---|---|
+| `campaign` | the resolved name, or `null` for the repo-wide one |
+| `default` | `true` exactly when `campaign` is `null` |
+| `started` | the campaign has a leaf or a recorded Crawler — the same test as the text's `none started` |
+| `named_by` | the layer that named it: `explicit`, `environment`, `session`, `config`, or `null` when nothing did |
+| `you_lead` | the sub-campaign this session leads as a recorded Crawler (`<parent>/<leaf>`), else `null` |
+| `session` | the session id looked up, or `null` when there is none |
+| `bound` | this session's binding: a name, `""` for a deliberate repo-wide binding, `null` for none |
+| `bound_known` | `false` when there was no session id to look up, so `bound: null` means "could not look" |
+| `orchestrator_identity` | the chat identity `spawn` joins Crawler rooms under, honouring `dispatch.chat.identity` and `chat.channel_prefix` — use it rather than rebuilding it |
 
 Resolution is **explicit argument > environment > this session's binding > checkout config**. A
 Crawler dispatched with `SHOWRUNNER_CAMPAIGN` set therefore keeps the campaign it was dispatched
