@@ -873,10 +873,19 @@ TARGETS = [
     ("the UNREADABLE refusal", "locks.Lock.refuse_unreadable", "lib/showrunner/locks.py",
      r"(    def refuse_unreadable\(self, h\):\n)",
      "        return None\n    def _neutered_refuse_unreadable(self, h):\n"),
-    # {} makes every BLOCKED line say "held by pid None", which is a refusal naming nobody.
-    ("who a BLOCKED line names", "cli._first_holder", "lib/showrunner/cli.py",
-     r"(def _first_holder\(pool\):\n)",
-     "    return {}\ndef _neutered_first_holder(pool):\n"),
+    # {} drops every holder from the `lock.refused` event, so a queue view draws nobody waited on.
+    ("who a lock.refused event names", "cli._refused_fields", "lib/showrunner/cli.py",
+     r"(def _refused_fields\(pool\):\n)",
+     "    return {}\ndef _neutered_refused_fields(pool):\n"),
+    # [] makes every BLOCKED line say "held by pid None", which is a refusal naming nobody.
+    ("every holder a BLOCKED line names", "locks.Pool.holders", "lib/showrunner/locks.py",
+     r"(    def holders\(self\):\n)",
+     "        return []\n    def _neutered_holders(self):\n"),
+    # One holder and no capacity is the observed defect: a full capacity-2 pool read as
+    # "one consumer at a time".
+    ("what a BLOCKED line says", "locks.Pool.blocked", "lib/showrunner/locks.py",
+     r"(    def blocked\(self, holders=None\):\n)",
+     "        return '%r held by pid ?' % self.name\n    def _neutered_blocked(self, holders=None):\n"),
     # False makes `--wait 5 cmd` read "5" as the command, in the bare form only.
     ("is this word --wait's seconds", "cli._is_number", "lib/showrunner/cli.py",
      r"(def _is_number\(tok\):\n)",

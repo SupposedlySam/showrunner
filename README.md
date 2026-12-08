@@ -1337,8 +1337,11 @@ Three properties, each with a reason:
 - **Refusals are events too.** `lock.refused` is what lets a view draw a *queue*; with only
   `lock.acquired` a contended resource and an idle one are the same picture — and the
   serialization point is the thing no single Crawler can observe, which is why showrunner owns it
-  at all. `lock.reclaimed` stays distinct from `lock.released`: a reaper taking a resource off a
-  dead holder is not the holder handing it back, and only one of them says something went wrong.
+  at all. It lists every holder of the pool in `holders` with the pool's `capacity`, beside
+  `held_by`/`held_pid` (the first holder); the BLOCKED line names each holder too, because at
+  capacity above 1 the first holder is not necessarily the one that frees first.
+  `lock.reclaimed` stays distinct from `lock.released`: a reaper taking a resource off a dead
+  holder is not the holder handing it back, and only one of them says something went wrong.
 
 The cursor names the instance that minted it, and `--since` refuses one from a different
 showrunner: a sequence number counts within one journal, and several showrunners in several repos
