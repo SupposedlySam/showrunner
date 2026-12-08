@@ -142,7 +142,15 @@ Crawler, by `waiting`'s own classification:
   Crawler usually acts again within a second and closes its leaf by itself;
 * was STOOD DOWN by game_loop after repeated refusals and let stop with its leaf open (after the
   window, or at once if its process has exited);
-* is STALLED.
+* is STALLED;
+* CLOSED its leaf, and the branch is not integrated. Read from the journal's `leaf.closed` line,
+  only when the journal grew, so it adds nothing per poll while a Crawler works. The wake names
+  the leaf, the first line of the close reason, and `showrunner integrate --only <leaf>` (a
+  `refuted` or other non-`closed` outcome says to read why with `show` instead). It is not rung
+  for a close journalled before this waker started (your turn-end saw it), a close the Crawler's
+  room announced (that message is the wake), a close already integrated, or a leaf no Crawler
+  entry names. A close whose entry has not reached `finished` waits up to 60 s for it. A Crawler
+  spawned and closed inside one turn of yours, with no waker alive, is not rung.
 
 The wake names the Crawler, the leaf, why, the window, and `showrunner status` / `showrunner
 show <leaf>`. A block already outstanding when your turn ended does not wake you (your own
@@ -152,7 +160,35 @@ pinned binary never wakes you with usage text. While idle it costs a stat per Cr
 (`crawler_waker.poll_sec`, default 20); `waiting` runs only when a transcript has gone quiet for
 the window, a Crawler's process ends, or the journal records a new block. Set
 `crawler_waker.enabled: false` to turn it off. `doctor` says whether it is registered and when
-it last rang. With no Crawler alive it exits, unless a GitHub waker is configured: then it idles
+it last rang. Each event rings once: what was rung is recorded in the watched campaign's state,
+under its lock, so two live wakers never ring the same block or close twice.
+
+**Orchestrating a campaign in another repo.** `spawn --launch` records the dispatching session
+on the Crawler's entry (`dispatcher`: `session`, and `root`/`tree` from `CLAUDE_PROJECT_DIR`),
+and adds the campaign to a per-user index, `~/.config/showrunner/dispatched/<session>.json`
+(kept 30 days, 50 campaigns). The Crawler waker of that session reads the index once at start
+and watches those campaigns too, so a session whose hooks run in repo A hears blocks, stalls and
+closes from a campaign in repo B. Its wake text starts each command with `cd <B> &&
+SHOWRUNNER_CAMPAIGN=<campaign>`. One host process, one owner token, one ring per event across
+repos. A foreign campaign's blocks are not treated as seen at your turn-end, because no gate of
+your session judged them.
+
+**`spawn --launch` says when nothing will wake you.** After launching it names the wake path:
+the Crawler's room, or the Crawler waker registered in your session's checkout. When there is
+none it prints `NOTHING WILL WAKE YOU` and the exact `cd <root> && SHOWRUNNER_CAMPAIGN=<c>
+showrunner waiting --follow` to run in the background. No path means: no room opened and any of
+no `CLAUDE_PROJECT_DIR`, a session standing in a linked worktree (where the waker exits at once),
+no `crawler-waker` registration in that checkout's `.claude/settings{,.local}.json`,
+`crawler_waker.enabled: false` there, or another repo's campaign with no session id. It reads the
+registration; it does not prove the harness fires it. A Crawler leading its own children (tiers)
+stands in a linked worktree, so it hears them through their room or a `waiting --follow` it
+runs, and the line says so.
+
+**A seat survives a restart at dispatch too.** `spawn --launch` and `resume` re-seat the
+caller's seat when its session id matches and its recorded pid is dead, before the seat check
+(the same rule `whoami` applies at SessionStart, so a seat claimed in another repo's campaign is
+not lost to a host restart). A live recorded pid is never displaced; another session id is
+refused. A new session id (`/clear`) is a new session and must claim again. With no Crawler alive it exits, unless a GitHub waker is configured: then it idles
 to cover that waker's dropped rings (below).
 
 **A wake that never became a turn.** Both wakers exit after ringing, and only a turn end starts
@@ -357,6 +393,11 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # git clone https://github.com/SupposedlySam/llm_chat.git ../llm_chat
 # then dispatch.chat = {enabled, cli, installer}. Without it, use spawn WITHOUT --launch and
 # drive the Crawlers yourself. Machine-specific paths go in .showrunner/config.local.json.
+# dispatch.chat.cli must be the llm_chat the main checkout's own llm-chat-* hooks run (read from
+# .claude/settings.json and settings.local.json), and cli and installer must share one checkout:
+# doctor ERRORs and `spawn --launch` refuses before creating anything, printing both paths and
+# the config edit. No hooks, an unreadable settings file, or hooks in two directories: doctor
+# warns, spawn proceeds and says why in its report.
 showrunner reap                      # dry run; --apply to reclaim dead Crawlers' claims and locks,
                                      # close rooms they left open, and SIGTERM processes that
                                      # outlived their leaf — ONLY a process proved to be the
@@ -1232,7 +1273,8 @@ showrunner wake-gate                 # PreToolUse on BASH            (wake-gate.
 showrunner crawler-waker             # Stop, asyncRewake (crawler-waker.sh): WAKES the idle
                                      # orchestrator when a Crawler stays BLOCKED past
                                      # crawler_waker.quiet_sec (180), stands down with its leaf
-                                     # open, or stalls.
+                                     # open, stalls, or closes a leaf not yet integrated;
+                                     # also the campaigns its session dispatched into.
                                      # `showrunner crawler-waker --once` judges now and says
                                      # what it would ring; `showrunner crawler-waker --probe`
                                      # exits 0 — how the shim tells a binary that knows the verb

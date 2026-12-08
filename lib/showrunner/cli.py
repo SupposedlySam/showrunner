@@ -8,6 +8,7 @@ import argparse
 import ast
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -967,6 +968,19 @@ def cmd_doctor(args):
                 bad += 1
             else:
                 print("  %s chat %s resolves: %s" % (GRN + "ok   " + OFF, key, path))
+        # RESOLVING IS NOT BEING THE RIGHT ONE. A path into another project's old vendored
+        # copy exists and passed the check above, while the project's own hooks ran a
+        # different llm_chat. Compared with what the project itself runs, not with a layout.
+        _cm_err, _cm_warn = dispatch.chat_mismatch(cfg)
+        for msg in _cm_err:
+            print("  %s %s" % (RED + "ERROR" + OFF, msg))
+            bad += 1
+        for msg in _cm_warn:
+            print("  %s %s" % (YEL + "warn " + OFF, msg))
+        if not _cm_err and not _cm_warn and dispatch.chat_path(cfg, "cli") \
+                and os.path.exists(dispatch.chat_path(cfg, "cli")):
+            print("  %s dispatch.chat.cli is the llm_chat this project's own hooks run"
+                  % (GRN + "ok   " + OFF))
 
     # THE LAUNCH BINARY, resolved rather than assumed. `doctor` refuses configurations that
     # degrade silently, and an unresolvable `claude` is one: EVERY `spawn --launch` fails, the
@@ -2452,12 +2466,16 @@ def _waker_show(args):
     return 0
 
 
+_HOOK_PAYLOAD = {}
+
+
 def _hook_transcript(wait=0.5):
     """The session's transcript path, which the host hands a hook as JSON on stdin, or None.
 
     Cover reads it to tell a ring a turn followed from a dropped one before that turn ends (see
     `cover`). Bounded by `wait`, and None on any failure: a terminal, an empty or open pipe, or
-    stdin that is not JSON all mean the heartbeat is the only guard, never a waker that hangs."""
+    stdin that is not JSON all mean the heartbeat is the only guard, never a waker that hangs.
+    The payload's `session_id` is kept in `_HOOK_PAYLOAD` for the Crawler waker."""
     import select
     try:
         if sys.stdin is None or sys.stdin.isatty():
@@ -2471,7 +2489,10 @@ def _hook_transcript(wait=0.5):
             if not chunk:
                 break
             buf += chunk
-        path = json.loads(buf.decode("utf-8", "replace") or "{}").get("transcript_path")
+        payload = json.loads(buf.decode("utf-8", "replace") or "{}")
+        if isinstance(payload.get("session_id"), str):
+            _HOOK_PAYLOAD["session_id"] = payload["session_id"]
+        path = payload.get("transcript_path")
         return path if isinstance(path, str) and path else None
     except Exception:                                           # noqa: BLE001
         return None
@@ -2508,8 +2529,11 @@ def cmd_crawler_waker(args):
     from . import crawlerwaker
     try:
         cfg = _cfg(args, required=False)
-        code, text = crawlerwaker.run(cfg, once=args.once,
-                                      transcript=None if args.once else _hook_transcript())
+        transcript = None if args.once else _hook_transcript()
+        # WHOSE campaigns: the payload's session id, else the session's environment. It selects
+        # the campaigns this session dispatched into beyond its own checkout.
+        code, text = crawlerwaker.run(cfg, once=args.once, transcript=transcript,
+                                      session=_HOOK_PAYLOAD.get("session_id") or caller_session())
     except Exception as exc:                                    # noqa: BLE001
         if args.once:
             eprint("crawler-waker: %s" % exc)
@@ -3675,6 +3699,7 @@ def cmd_spawn(args):
         # check that cannot name the session it is refusing is harder to act on, and the
         # inconsistency is the kind that survives because four call sites looked right.
         _me = args.session or caller_session()
+        _reseat_before_dispatch(cfg, _me)
         _ok, _role, _seat, _ = dispatch.may_dispatch(cfg, _me)
         if not _ok:
             msg = ("%s would START a session, and this seat may not.\n"
@@ -3708,7 +3733,22 @@ def cmd_spawn(args):
     drift = worktree.drift_report(cfg, leaf, base_seen.get("sha"))
     _base_drift_check(leaf, drift, getattr(args, "despite_deleted", None) or [],
                       rehearsing=bool(getattr(args, "dry_run", False)))
+    # THE CHAT TOOL THE CRAWLER WILL BE TOLD TO USE must be the one the project runs. Only a
+    # launch provisions chat, so only a launch can be wrong here; refused before the tree, the
+    # branch and the claim exist, and rehearsed by --dry-run.
+    _chat_unknown = []
+    if getattr(args, "launch", False):
+        _cm_err, _chat_unknown = dispatch.chat_mismatch(cfg)
+        if _cm_err:
+            msg = "\n".join(_cm_err) + ("\nNothing was created: no worktree, branch, scratch "
+                                        "or claim.")
+            if getattr(args, "dry_run", False):
+                eprint("%sWOULD REFUSE: %s%s" % (RED, msg, OFF))
+            else:
+                die(msg, code=3)
     if getattr(args, "dry_run", False):
+        for msg in _chat_unknown:
+            print("  %snote%s     %s" % (YEL, OFF, msg))
         session = getattr(args, "child_session", None) or dispatch.new_session_id()
         model = dispatch.resolve_model(cfg, decision)
         cmd = dispatch.build_command(cfg, {"crawler": worktree.crawler_name(leaf["id"], args.actor)},
@@ -3799,6 +3839,22 @@ def cmd_spawn(args):
                        orchestrator_findings=args.finding or None,
                        chat=chat)
     brief_path = brief.write(cfg, record, text)
+
+    # WHO DISPATCHED IT, recorded on the entry and in the per-user index the dispatching
+    # session's Crawler waker reads (crawlerwaker.record_dispatch): a session whose hooks run in
+    # another checkout otherwise never hears this Crawler block or close.
+    _who = None
+    if getattr(args, "launch", False):
+        from . import crawlerwaker as _cw
+        _who = _cw.dispatcher(session=args.session or caller_session() or None)
+        record["dispatcher"] = _who
+        if _who["session"] and not getattr(args, "dry_run", False):
+            try:
+                _cw.record_dispatch(_who["session"], cfg.root, cfg.campaign)
+            except OSError as exc:
+                eprint("%sWARNING: could not record this dispatch for your Crawler waker (%s); "
+                       "it will not watch this campaign unless it is its own.%s"
+                       % (YEL, exc, OFF))
 
     entry = campaign.record_spawn(cfg, record, pid=args.pid, session=session)
 
@@ -3892,6 +3948,8 @@ def cmd_spawn(args):
             print("  chat     %s" % out["channel"])
         elif out.get("chat"):
             eprint("  %schat     not wired: %s%s" % (YEL, out["chat"], OFF))
+        for msg in _chat_unknown:
+            print("  %snote%s     %s" % (YEL, OFF, msg))
         # NAMED EITHER WAY (#123): a restriction that failed degrades the dispatch rather than
         # refusing it, so this line is the only place the difference is visible.
         _r = out.get("restricted")
@@ -3901,6 +3959,19 @@ def cmd_spawn(args):
         elif _r:
             eprint("  %srooms    NOT restricted to %s: %s%s"
                    % (YEL, ", ".join(_r["rooms"]), _r.get("detail"), OFF))
+        if _who is not None:
+            _wakes, _why = _cw.wake_path(cfg, out.get("channel"), _who)
+            if _wakes:
+                print("  wakes    %s" % _why)
+            else:
+                # LOUD AND ONCE: a Crawler that closes cleanly with no room and no waker is
+                # found idle only when the lead happens to look, because nothing tells it.
+                eprint("%sNOTHING WILL WAKE YOU when %s closes or blocks: %s.\n  Run this, in "
+                       "the background of your session:  cd %s && %s%s waiting --follow%s"
+                       % (RED, record["crawler"], _why, shlex.quote(cfg.root),
+                          "SHOWRUNNER_CAMPAIGN=%s " % shlex.quote(cfg.campaign)
+                          if cfg.campaign else "",
+                          brief.sr_bin(cfg), OFF))
         if out["launched"]:
             print("  pid      %s" % out["pid"])
             print("  log      %s" % out["log"])
@@ -3909,6 +3980,21 @@ def cmd_spawn(args):
             print("  command  %s" % " ".join(out["cmd"][:2] + ["<brief>"] + out["cmd"][3:]))
             print("  (dry run — nothing started)")
     return 0
+
+
+def _reseat_before_dispatch(cfg, session):
+    """Re-seat this session's seat if its recorded pid died, BEFORE the seat check reads it.
+
+    THE LAPSE, reproduced in the suite: a lead claims its seat, its process is restarted under
+    the SAME session id (a window reload, or a host relaunching `claude -p --resume`), and the
+    next `spawn --launch` is refused as `unassigned (fallback)`. `roles.reseat_after_reload`
+    already rebinds exactly that case, but only `whoami` called it, and only the SessionStart
+    hook of the session's OWN checkout runs `whoami`. A seat claimed in another repo's campaign
+    was never re-seated by anything. The check that reads the seat now repairs it first, under
+    the same rules: a live recorded pid is never displaced, an empty session matches nothing."""
+    note = roles.reseat_after_reload(cfg, session)
+    if note:
+        eprint(note)
 
 
 def _first_turn_verdict(g, leaf, out, park=True):
@@ -3967,6 +4053,7 @@ def cmd_resume(args):
     # THE SAME SEAT CHECK AS `spawn --launch`: resuming starts a session, and a restriction
     # enforced on one sanctioned path and not the other restricts nothing.
     _me = args.session or caller_session()
+    _reseat_before_dispatch(cfg, _me)
     _ok, _role, _seat, _ = dispatch.may_dispatch(cfg, _me)
     if not _ok and not args.dry_run:
         die("resuming %s would START a session, and this seat may not (role %s)."
