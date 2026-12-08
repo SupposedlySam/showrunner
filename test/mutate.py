@@ -1752,6 +1752,22 @@ TARGETS = [
     ("chat tool path from CONFIG", "dispatch.chat_path", "lib/showrunner/dispatch.py",
      r"(def chat_path\(cfg, key\):\n)",
      "    return None\ndef _neutered_chat_path(cfg, key):\n"),
+    # Answering "could not tell" always: doctor warns where it should say ok or ERROR, and spawn
+    # launches with a config that names another project's llm_chat -- the reported state.
+    ("which llm_chat the project's hooks run", "dispatch.project_chat_bin",
+     "lib/showrunner/dispatch.py",
+     r"(def project_chat_bin\(root\):\n)",
+     "    return None, 'neutered'\ndef _neutered_project_chat_bin(root):\n"),
+    # Answering ([], []) always is the world before the check: doctor says nothing beyond "the
+    # path resolves" and spawn puts a mismatched copy in every brief and worktree.
+    ("chat cli vs the project's own hooks", "dispatch.chat_mismatch",
+     "lib/showrunner/dispatch.py",
+     r"(def chat_mismatch\(cfg\):\n)",
+     "    return [], []\ndef _neutered_chat_mismatch(cfg):\n"),
+    # Answering None always: a cli and installer from two checkouts pass as "could not tell".
+    ("which checkout a chat path is in", "dispatch._checkout_of", "lib/showrunner/dispatch.py",
+     r"(def _checkout_of\(path\):\n)",
+     "    return None\ndef _neutered_checkout_of(path):\n"),
     ("spin-down on close", "campaign.finish", "lib/showrunner/campaign.py",
      r"(def finish\(cfg, leaf_id, why=\"leaf closed\", outcome=None, reason=None\):\n)",
      "    return []\ndef _neutered_finish(cfg, leaf_id, why=\"x\", outcome=None, reason=None):\n"),

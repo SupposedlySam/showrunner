@@ -30,6 +30,7 @@ failure you get, not for which is tidier.
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -124,6 +125,134 @@ def chat_path(cfg, key):
     if not raw:
         return None
     return raw if os.path.isabs(raw) else os.path.join(cfg.root, raw)
+
+
+CHAT_HOOK_PREFIX = "llm-chat-"
+
+
+def project_chat_bin(root):
+    """`(bin_dir, why)`: the directory the project's OWN llm_chat hooks run from, or None.
+
+    Read from the hook commands in `<root>/.claude/settings.json` and `settings.local.json`:
+    every `llm-chat-*` executable they name, resolved to its real directory. `root` is the MAIN
+    checkout -- `cfg.root` -- even for a Crawler-as-lead, whose worktree carries hooks spawn
+    installed from config, which is the very thing this is checked against.
+
+    `dispatch.chat.cli` can name any copy on the machine, and one consumer's named an old copy
+    vendored in a DIFFERENT project: every brief told Crawlers to talk through it, spawn
+    installed its hooks into each worktree, and the old copy ran a second listener beside the
+    current one -- while the project's own hooks ran `~/dev/llm_chat`. This is the answer the
+    config is compared against: what the project itself runs, with no vendoring layout assumed.
+
+    None is "could not tell", never "matches": no settings file, an unreadable one, no llm_chat
+    hooks, or hooks in two different directories. `why` says which.
+    """
+    dirs, read = {}, []
+    for name in ("settings.json", "settings.local.json"):
+        path = os.path.join(root, ".claude", name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return None, "could not read %s: %s" % (path, exc)
+        read.append(path)
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        for groups in (hooks.values() if isinstance(hooks, dict) else []):
+            for group in (groups if isinstance(groups, list) else []):
+                entries = group.get("hooks") if isinstance(group, dict) else None
+                for entry in (entries if isinstance(entries, list) else []):
+                    cmd = entry.get("command") if isinstance(entry, dict) else None
+                    if not isinstance(cmd, str):
+                        continue
+                    try:
+                        words = shlex.split(cmd)
+                    except ValueError:
+                        words = cmd.split()
+                    for word in words:
+                        if not os.path.basename(word).startswith(CHAT_HOOK_PREFIX):
+                            continue
+                        word = os.path.expanduser(word.replace("${CLAUDE_PROJECT_DIR}", root)
+                                                  .replace("$CLAUDE_PROJECT_DIR", root))
+                        if not os.path.isabs(word):
+                            word = os.path.join(root, word)
+                        dirs.setdefault(os.path.realpath(os.path.dirname(word)), path)
+    if not read:
+        return None, "no .claude/settings.json or settings.local.json in %s" % root
+    if not dirs:
+        return None, "no %s* hook is registered in %s" % (CHAT_HOOK_PREFIX, " or ".join(read))
+    if len(dirs) > 1:
+        return None, ("the project's %s* hooks run from %d different directories: %s"
+                      % (CHAT_HOOK_PREFIX, len(dirs), ", ".join(sorted(dirs))))
+    return next(iter(dirs)), None
+
+
+def _checkout_of(path):
+    """The git checkout `path` lives in, real-pathed, or None when it is in none."""
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    if not os.path.isdir(d):
+        return None
+    try:
+        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=d,
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    top = p.stdout.strip()
+    return os.path.realpath(top) if p.returncode == 0 and top else None
+
+
+def chat_mismatch(cfg):
+    """`(errors, warnings)` comparing `dispatch.chat` with what the project itself runs.
+
+    Empty when chat is off. Each entry is a complete message with both paths and, for an
+    error, the config edit that fixes it. `doctor` prints these; `spawn --launch` refuses on an
+    error before it creates anything and prints the warnings in its report.
+    """
+    chat_cfg = dispatch_config(cfg).get("chat") or {}
+    if not chat_cfg.get("enabled"):
+        return [], []
+    errors, warnings = [], []
+    cli, installer = chat_path(cfg, "cli"), chat_path(cfg, "installer")
+    if not cli or not os.path.exists(cli):
+        return errors, warnings        # unset or missing: doctor's existence check says so
+    cli_bin = os.path.realpath(os.path.dirname(cli))
+    hook_bin, why = project_chat_bin(cfg.root)
+    if hook_bin is None:
+        warnings.append("could not tell which llm_chat this project's own hooks run, so "
+                        "dispatch.chat.cli (%s) was not compared with it: %s" % (cli, why))
+    elif hook_bin != cli_bin:
+        fix_cli = os.path.join(hook_bin, os.path.basename(cli))
+        fix = 'dispatch.chat.cli to "%s"' % fix_cli
+        # The installer keeps its position RELATIVE TO THE CLI, not to a git checkout: a copy
+        # vendored inside another project shares that project's checkout, so replanting from
+        # the checkout root names a path that does not exist. Offered only if it exists.
+        if installer:
+            moved = os.path.normpath(os.path.join(
+                hook_bin, os.path.relpath(os.path.realpath(installer), cli_bin)))
+            if os.path.exists(moved):
+                fix += ' and dispatch.chat.installer to "%s"' % moved
+            else:
+                fix += (' and dispatch.chat.installer to the installer of that same copy '
+                        '(%s does not exist)' % moved)
+        errors.append(
+            "dispatch.chat.cli runs a different llm_chat from the one this project's hooks run.\n"
+            "      config cli  %s  (bin %s)\n"
+            "      hooks run   %s\n"
+            "    Crawler briefs would name the config's copy and spawn would install ITS hooks "
+            "into every worktree, beside the project's own.\n"
+            "    Fix: in .showrunner/config.local.json set %s"
+            % (cli, cli_bin, hook_bin, fix))
+    if installer and os.path.exists(installer):
+        cli_top, inst_top = _checkout_of(cli), _checkout_of(installer)
+        if cli_top and inst_top and cli_top != inst_top:
+            errors.append(
+                "dispatch.chat.cli and dispatch.chat.installer come from different checkouts.\n"
+                "      cli        %s  (checkout %s)\n"
+                "      installer  %s  (checkout %s)\n"
+                "    Fix: in .showrunner/config.local.json point dispatch.chat.installer at the "
+                "installer inside %s" % (cli, cli_top, installer, inst_top, cli_top))
+    return errors, warnings
 
 
 def provision_chat(cfg, record, channel, session=None):

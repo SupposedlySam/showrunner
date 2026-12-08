@@ -357,6 +357,11 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # git clone https://github.com/SupposedlySam/llm_chat.git ../llm_chat
 # then dispatch.chat = {enabled, cli, installer}. Without it, use spawn WITHOUT --launch and
 # drive the Crawlers yourself. Machine-specific paths go in .showrunner/config.local.json.
+# dispatch.chat.cli must be the llm_chat the main checkout's own llm-chat-* hooks run (read from
+# .claude/settings.json and settings.local.json), and cli and installer must share one checkout:
+# doctor ERRORs and `spawn --launch` refuses before creating anything, printing both paths and
+# the config edit. No hooks, an unreadable settings file, or hooks in two directories: doctor
+# warns, spawn proceeds and says why in its report.
 showrunner reap                      # dry run; --apply to reclaim dead Crawlers' claims and locks,
                                      # close rooms they left open, and SIGTERM processes that
                                      # outlived their leaf — ONLY a process proved to be the

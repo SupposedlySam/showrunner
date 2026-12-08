@@ -12783,6 +12783,191 @@ def _fake_chat_tools(open_rc, stderr="", join_rc=0, join_records=True):
     return installer, cli_path
 
 
+def _chat_checkout(name):
+    """A git checkout shaped like a chat tool: bin/llm_chat, bin/llm-chat-deliver, install.sh.
+
+    Built from `_fake_chat_tools` so open and join work, and IN GIT so "which checkout is this
+    in" has an answer -- the cli/installer comparison needs one.
+    """
+    installer, cli = _fake_chat_tools(open_rc=0, stderr="opened")
+    d = tmpdir(name)
+    sh(["git", "init", "-q", "-b", "main"], d)
+    os.makedirs(os.path.join(d, "bin"))
+    shutil.copy(cli, os.path.join(d, "bin", "llm_chat"))
+    shutil.copy(installer, os.path.join(d, "install.sh"))
+    with open(os.path.join(d, "bin", "llm-chat-deliver"), "w") as fh:
+        fh.write("#!/bin/sh\nexit 0\n")
+    for f in ("bin/llm_chat", "install.sh", "bin/llm-chat-deliver"):
+        os.chmod(os.path.join(d, f), 0o755)
+    return os.path.realpath(d)
+
+
+def _chat_hooks(*bins):
+    """A .claude settings body registering one llm-chat-deliver hook per bin dir given."""
+    return json.dumps({"hooks": {"UserPromptSubmit": [
+        {"hooks": [{"type": "command", "command": os.path.join(b, "llm-chat-deliver")}]}
+        for b in bins]}})
+
+
+def test_the_chat_cli_must_be_the_one_the_project_runs():
+    group("dispatch.chat.cli must be the llm_chat the project's own hooks run")
+    if not have("git"):
+        skip("the chat-path-mismatch group", "git is not installed")
+        return
+
+    # OBSERVED: a consumer's config.local.json named an old llm_chat vendored inside ANOTHER
+    # project while its own hooks ran ~/dev/llm_chat. doctor said "ok chat cli resolves" -- the
+    # path existed -- and spawn put that copy in every brief and its hooks in every worktree.
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    good, other = _chat_checkout("chat-good"), _chat_checkout("chat-other")
+
+    def repo(cli_home, inst_home=None, hooks=None, local_hooks=None):
+        c = make_repo({"dispatch": {"claude_bin": "/bin/echo", "chat": {
+            "enabled": True, "channel_prefix": "sr",
+            "cli": os.path.join(cli_home, "bin", "llm_chat"),
+            "installer": os.path.join(inst_home or cli_home, "install.sh")}}})
+        if hooks is not None:
+            # MERGED into the settings.json make_repo already wrote, and committed, so the
+            # fixture's own hooks stay and the checkout stays clean for spawn.
+            sp = os.path.join(c.root, ".claude", "settings.json")
+            with open(sp) as fh:
+                data = json.load(fh)
+            for event, groups in json.loads(hooks)["hooks"].items():
+                data.setdefault("hooks", {}).setdefault(event, []).extend(groups)
+            with open(sp, "w") as fh:
+                json.dump(data, fh)
+            sh(["git", "add", "-A"], c.root)
+            sh(["git", "commit", "-q", "-m", "chat hooks"], c.root)
+        if local_hooks is not None:
+            with open(os.path.join(c.root, ".claude", "settings.local.json"), "w") as fh:
+                fh.write(local_hooks)
+        return c
+
+    def doctor(c):
+        p = subprocess.run([sys.executable, sr, "doctor"], cwd=c.root, capture_output=True,
+                           text=True, env=dict(os.environ, NO_COLOR="1"))
+        return p.stdout + p.stderr
+
+    def spawn(c, leaf_id):
+        subprocess.run([sys.executable, sr, "add", "a leaf", "--id", leaf_id],
+                       cwd=c.root, capture_output=True)
+        p = subprocess.run([sys.executable, sr, "spawn", leaf_id, "--actor", "me", "--launch"],
+                           cwd=c.root, capture_output=True, text=True,
+                           env=dict(os.environ, NO_COLOR="1"))
+        return p.returncode, p.stdout + p.stderr
+
+    def trees(c):
+        rc, out, _ = util.run(["git", "worktree", "list", "--porcelain"], cwd=c.root)
+        return [l for l in out.splitlines() if l.startswith("worktree ")][1:]
+
+    # AGREE: the happy path says so, and spawn goes ahead.
+    agree = repo(good, hooks=_chat_hooks(os.path.join(good, "bin")))
+    eq("project_chat_bin reads the bin dir of the project's llm-chat-* hook",
+       dispatch.project_chat_bin(agree.root), (os.path.join(good, "bin"), None))
+    out = doctor(agree)
+    ok("hooks and config agree: doctor says so, with no chat ERROR",
+       "is the llm_chat this project's own hooks run" in out
+       and "runs a different llm_chat" not in out, out[-1500:])
+    rc, out = spawn(agree, "CP1")
+    ok("...and spawn --launch proceeds", rc == 0 and len(trees(agree)) == 1, out[-800:])
+
+    # MISMATCH: hooks run `good`, config names `other`.
+    wrong = repo(other, hooks=_chat_hooks(os.path.join(good, "bin")))
+    errs, warns = dispatch.chat_mismatch(wrong)
+    ok("a config naming another copy is an error, not a warning", len(errs) == 1 and not warns,
+       (errs, warns))
+    out = doctor(wrong)
+    ok("doctor ERRORs naming BOTH paths",
+       "ERROR dispatch.chat.cli runs a different llm_chat" in out
+       and os.path.join(other, "bin", "llm_chat") in out and os.path.join(good, "bin") in out,
+       out[-1500:])
+    ok("...and prints the config edit that fixes it, installer included",
+       'dispatch.chat.cli to "%s"' % os.path.join(good, "bin", "llm_chat") in out
+       and 'dispatch.chat.installer to "%s"' % os.path.join(good, "install.sh") in out,
+       out[-1500:])
+    rc, out = spawn(wrong, "CP2")
+    ok("spawn --launch refuses on it", rc == 3 and "runs a different llm_chat" in out,
+       (rc, out[-800:]))
+    ok("...BEFORE any worktree, branch or claim exists",
+       trees(wrong) == [] and "CP2" not in util.run(["git", "branch"], cwd=wrong.root)[1]
+       and new_graph(wrong).show("CP2").get("status") != "in_progress",
+       (trees(wrong), out[-400:]))
+
+    # TIERED: a Crawler-as-lead loads config from its worktree; the comparison must still read
+    # the MAIN checkout's hooks, not the hooks spawn installed into that worktree.
+    wt = os.path.join(tmpdir("chat-lead"), "lead")
+    sh(["git", "worktree", "add", "-q", "-b", "lead", wt], wrong.root)
+    os.makedirs(os.path.join(wt, ".claude"), exist_ok=True)
+    with open(os.path.join(wt, ".claude", "settings.local.json"), "w") as fh:
+        fh.write(_chat_hooks(os.path.join(other, "bin")))
+    from_lead = config.load(start=wt)
+    ok("from inside a worktree whose hooks AGREE with config, the main checkout's still decide",
+       len(dispatch.chat_mismatch(from_lead)[0]) == 1, dispatch.chat_mismatch(from_lead))
+    sh(["git", "worktree", "remove", "--force", wt], wrong.root)
+
+    # UNKNOWN: no hooks at all, and hooks in two directories. Warn; never "matches".
+    bare = tmpdir("chat-bare")
+    bin_dir, why = dispatch.project_chat_bin(bare)
+    ok("no settings file at all is unknown, with the reason",
+       bin_dir is None and "no .claude" in why, why)
+    none = repo(good)
+    bin_dir, why = dispatch.project_chat_bin(none.root)
+    ok("settings with no llm-chat-* hook is unknown, naming the file read",
+       bin_dir is None and "no llm-chat-" in why and "settings.json" in why, why)
+    out = doctor(none)
+    ok("doctor warns when it cannot tell, and does not claim a match",
+       "warn  could not tell which llm_chat" in out
+       and "is the llm_chat this project's own hooks run" not in out, out[-1500:])
+    rc, out = spawn(none, "CP3")
+    ok("...spawn proceeds, and says so in its report",
+       rc == 0 and "could not tell which llm_chat" in out, (rc, out[-800:]))
+
+    split = repo(good, hooks=_chat_hooks(os.path.join(good, "bin")),
+                 local_hooks=_chat_hooks(os.path.join(other, "bin")))
+    bin_dir, why = dispatch.project_chat_bin(split.root)
+    ok("hooks in two directories (settings.json vs settings.local.json) are unknown, naming both",
+       bin_dir is None and "2 different directories" in why
+       and os.path.join(good, "bin") in why and os.path.join(other, "bin") in why, why)
+    out = doctor(split)
+    ok("...doctor warns rather than errors", "warn  could not tell which llm_chat" in out
+       and "runs a different llm_chat" not in out, out[-1500:])
+    rc, out = spawn(split, "CP4")
+    ok("...and spawn proceeds and says so", rc == 0 and "2 different directories" in out,
+       (rc, out[-800:]))
+
+    garbled = repo(good, hooks=_chat_hooks(os.path.join(good, "bin")), local_hooks="{not json")
+    bin_dir, why = dispatch.project_chat_bin(garbled.root)
+    ok("an unreadable settings file is unknown and named -- never folded into the readable one",
+       bin_dir is None and "could not read" in why and "settings.local.json" in why, why)
+
+    # $CLAUDE_PROJECT_DIR in a hook command resolves against the project, as Claude Code does.
+    vendored = repo(good)
+    vb = os.path.join(vendored.root, "vendor", "chat", "bin")
+    os.makedirs(vb)
+    with open(os.path.join(vendored.root, ".claude", "settings.local.json"), "w") as fh:
+        fh.write(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command":
+                 '"$CLAUDE_PROJECT_DIR"/vendor/chat/bin/llm-chat-wake --quiet'}]}]}}))
+    eq("a $CLAUDE_PROJECT_DIR hook resolves inside the project",
+       dispatch.project_chat_bin(vendored.root), (os.path.realpath(vb), None))
+
+    # CLI AND INSTALLER FROM DIFFERENT CHECKOUTS.
+    mixed = repo(good, inst_home=other, hooks=_chat_hooks(os.path.join(good, "bin")))
+    errs, _ = dispatch.chat_mismatch(mixed)
+    ok("cli and installer in different checkouts is an error naming both checkouts",
+       len(errs) == 1 and "different checkouts" in errs[0] and good in errs[0]
+       and other in errs[0], errs)
+    out = doctor(mixed)
+    ok("...and doctor prints it as ERROR", "ERROR dispatch.chat.cli and dispatch.chat.installer"
+       in out, out[-1500:])
+    rc, out = spawn(mixed, "CP5")
+    ok("...and spawn --launch refuses on it before any worktree exists",
+       rc == 3 and trees(mixed) == [], (rc, out[-800:]))
+
+    off = make_repo({"dispatch": {"chat": {"enabled": False,
+                                           "cli": os.path.join(other, "bin", "llm_chat")}}})
+    eq("chat switched off checks nothing", dispatch.chat_mismatch(off), ([], []))
+
+
 def test_brief_never_asserts_an_unopened_room():
     group("The brief told a Crawler a room was opened when it was not")
     if not have("git"):
@@ -26100,7 +26285,7 @@ def test_the_slim_orchestrator_can_verify_and_integrate():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_the_chat_cli_must_be_the_one_the_project_runs, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
