@@ -309,6 +309,16 @@ git clone https://github.com/SupposedlySam/llm_chat.git ../llm_chat
 `spawn --launch` then opens a room per Crawler, installs the tool into its worktree, **joins the
 Crawler to that room on its behalf**, and tells it in its brief to ask rather than guess.
 
+**`cli` must be the llm_chat the project's own hooks run.** `doctor` reads the `llm-chat-*` hook
+commands in the main checkout's `.claude/settings.json` and `settings.local.json` and ERRORs when
+`dispatch.chat.cli` lives in a different directory, printing both paths and the config edit; it
+also ERRORs when `cli` and `installer` sit in different git checkouts. `spawn --launch` refuses on
+either before creating a worktree, branch or claim, because otherwise every brief names the
+config's copy and spawn installs that copy's hooks beside the project's own. When the hooks cannot
+say (none registered, a settings file unreadable, or hooks in two directories) `doctor` warns and
+`spawn` proceeds, printing why in its report. The comparison is against what the project runs, so
+any layout works, vendored or not.
+
 **The join is not left to the Crawler**, because a Crawler goes straight to the work — which is
 what the brief's own task section optimises for — and an unjoined Crawler receives nothing: every
 correction reads `nobody else is in this room yet` and sits unread until after it closes. And
