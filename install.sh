@@ -237,6 +237,9 @@ fail-open.jsonl
 *.lock
 baseline.json
 integration-commit.json
+archive/
+body-files.json
+merged-proof-*.txt
 # Machine-specific overrides. The docs point people here for absolute paths, and without this
 # line the file lands NEITHER TRACKED NOR IGNORED -- the exact state doctor flags elsewhere.
 # Reported by a consumer who had to use .git/info/exclude instead, and who was right that an
@@ -285,7 +288,8 @@ sr_added=0
 for entry in "bin/" "lib/" "graph.db" "graph.db-*" "locks/" "scratch/" "campaigns/" \
              "sessions.json" "campaign.json" \
              "routing.jsonl" "waiting.jsonl" "events.jsonl" "*.lock" "baseline.json" \
-             "integration-commit.json" "archive/" "config.local.json" "INSTALLED" "seen-issues.json" \
+             "integration-commit.json" "archive/" "body-files.json" "merged-proof-*.txt" \
+             "config.local.json" "INSTALLED" "seen-issues.json" \
              "wake-gate-seen.json" "waker-state.json" "waker-owner" "waker-decisions.jsonl" \
              "crawler-waker-state.json" "crawler-waker-owner" \
              "hook-heartbeat.jsonl" "fail-open.jsonl"; do
