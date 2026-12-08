@@ -17224,6 +17224,238 @@ def test_install_local_reaches_nobody():
        and ".showrunner/" not in excl.splitlines(), (hook_refs("settings.json"), excl))
 
 
+def test_every_state_file_is_ignored_in_a_shared_install():
+    group("every runtime file showrunner writes into .showrunner/ is IGNORED in a shared install — "
+          "an unignored one lands untracked and blocks the consumer's release")
+    if not have("git"):
+        skip("the shared-install ignore group", "git is not installed")
+        return
+    inst = os.path.join(ROOT, "install.sh")
+    if not os.path.isfile(inst):
+        skip("the shared-install ignore group", "install.sh is not in this checkout")
+        return
+
+    # REPORTED by llm_chat, a SHARED install with no campaign: `add --body-file` wrote
+    # .showrunner/body-files.json, no ignore list named it, and its release step refused on
+    # "1 uncommitted change". `integrate` does the same with merged-proof-<branch>.txt.
+    #
+    # WHY NOTHING SAW IT. A --local install excludes .showrunner/ wholesale, and this repo's own
+    # campaign keeps its state under the ignored campaigns/, so both of the trees anybody ever
+    # looked at hid the leak. Only a shared install running with NO campaign shows it — so that
+    # is the configuration this group builds, and then it asks GIT, through the installer and
+    # the real verbs, rather than comparing one hand list with another.
+    def consumer_with_shared_install(label):
+        repo = tmpdir("shared-ignore-" + label)
+        sh(["git", "init", "-q", "-b", "main"], repo)
+        sh(["git", "config", "user.email", "t@t"], repo)
+        sh(["git", "config", "user.name", "t"], repo)
+        with open(os.path.join(repo, "README.md"), "w") as fh:
+            fh.write("seed\n")
+        sh(["git", "add", "-A"], repo)
+        sh(["git", "commit", "-qm", "seed"], repo)
+        p_ = subprocess.run(["bash", inst, "--shared", "--copy", "--no-skills", repo],
+                            capture_output=True, text=True, timeout=300)
+        # The shared payload is SOURCE in this mode: commit it, so whatever is left untracked
+        # afterwards is what the verbs wrote, and nothing the installer did.
+        sh(["git", "add", "-A"], repo)
+        sh(["git", "commit", "-qm", "install showrunner"], repo)
+        return repo, p_
+
+    def untracked_under_state(repo):
+        out = sh(["git", "status", "--porcelain", "--untracked-files=all"], repo).stdout
+        return [l for l in out.splitlines() if l[3:].startswith(".showrunner/")]
+
+    def drive_every_state_writing_verb(repo, campaign_name):
+        env = dict(os.environ, NO_COLOR="1")
+        # A Crawler running the suite exports its own seat; the consumer is nobody's Crawler.
+        for k in [k for k in env if k.startswith("SHOWRUNNER_")]:
+            env.pop(k)
+        if campaign_name:
+            env["SHOWRUNNER_CAMPAIGN"] = campaign_name
+        # A role to claim: the suite's user layer defines none, and `role claim` writes the
+        # roles/ directory only when there is a seat to take.
+        home = tmpdir("shared-ignore-home")
+        os.makedirs(os.path.join(home, "showrunner"))
+        with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+            json.dump({"roles": {"campaign-lead": {"acquire": "claim", "capacity": 1}}}, fh)
+        env["XDG_CONFIG_HOME"] = home
+        exe = os.path.join(repo, ".showrunner", "bin", "showrunner")
+        rcs, errs = {}, {}
+
+        def sr(name, *a):
+            p = subprocess.run([sys.executable, exe] + list(a), cwd=repo, env=env,
+                               capture_output=True, text=True, timeout=300,
+                               stdin=subprocess.DEVNULL)
+            rcs[name] = p.returncode
+            errs[name] = (p.stderr or p.stdout).strip()[-300:]
+            return p
+
+        body = os.path.join(tmpdir("shared-ignore-body"), "brief.md")
+        with open(body, "w") as fh:
+            fh.write("do the thing\n")
+        sr("add --body-file", "add", "x", "--id", "x", "--body-file", body)
+        sr("add", "add", "y", "--id", "y")
+        sr("spawn", "spawn", "x", "--pid", str(os.getpid()))
+        for verb in (["status"], ["ready"], ["list"], ["doctor"], ["whoami"], ["snapshot"],
+                     ["waiting"], ["route"], ["plan"], ["reconcile"], ["overlap"], ["reap"],
+                     ["lock", "run", "device", "--", "true"],
+                     ["role", "claim", "campaign-lead", "--who", "the suite",
+                      "--pid", str(os.getpid())], ["baseline"], ["check"]):
+            sr(" ".join(verb[:2]), *verb)
+        trees = [l.split(" ", 1)[1] for l in sh(["git", "worktree", "list", "--porcelain"],
+                                                repo).stdout.splitlines()
+                 if l.startswith("worktree ")][1:]
+        if trees:
+            with open(os.path.join(trees[0], "work.txt"), "w") as fh:
+                fh.write("work\n")
+            sh(["git", "add", "work.txt"], trees[0])
+            sh(["git", "commit", "-qm", "work"], trees[0])
+            sr("close", "close", "x", "--proof", os.path.join(trees[0], "work.txt"),
+               "--premise", "holds", "--premise-read", "README.md", "--reason", "did it")
+            sr("integrate", "integrate")
+        sr("gc", "gc")
+        return rcs, errs, trees
+
+    repo, p_ = consumer_with_shared_install("none")
+    eq("the --shared --copy install succeeds", p_.returncode, 0)
+    eq("...and leaves nothing under .showrunner/ untracked before any verb runs, so whatever "
+       "appears below was written by a verb", untracked_under_state(repo), [])
+    rcs, errs, trees = drive_every_state_writing_verb(repo, None)
+    # THE VERBS MUST HAVE RUN, or "nothing untracked" is what a refused verb also leaves. Each
+    # of these is a writer the report or the source names.
+    for name in ("add --body-file", "spawn", "close", "integrate", "lock run", "role claim",
+                 "waiting"):
+        ok("`%s` ran (exit %s) in the shared consumer, so its state is on disk to be judged"
+           % (name, rcs.get(name)), rcs.get(name) in (0, 1), errs.get(name))
+    _sd = os.path.join(repo, ".showrunner")
+    ok("...and the two files the report names really were written — a check that ran with "
+       "neither on disk would pass for nothing",
+       os.path.isfile(os.path.join(_sd, "body-files.json"))
+       and any(n.startswith("merged-proof-") for n in os.listdir(_sd)), sorted(os.listdir(_sd)))
+    eq("after add --body-file, spawn, close, integrate, lock run, role claim, waiting, doctor "
+       "and the read verbs, git lists NOTHING untracked under .showrunner/ in a shared install "
+       "with no campaign", untracked_under_state(repo), [])
+
+    # COMPANION: the same with a campaign selected. Campaign state nests under campaigns/,
+    # which is ignored as a whole, but the lock root and the repo-wide files do not follow the
+    # campaign, so this is not the same population as the run above.
+    repo_c, p_c = consumer_with_shared_install("campaign")
+    eq("a second --shared install succeeds for the campaign companion", p_c.returncode, 0)
+    rcs_c, _, _ = drive_every_state_writing_verb(repo_c, "feature-a")
+    ok("...where `add --body-file` and `spawn` ran under the campaign",
+       rcs_c.get("add --body-file") == 0 and rcs_c.get("spawn") == 0, rcs_c)
+    ok("...and wrote its state under campaigns/feature-a/, so the empty answer below covers "
+       "real files", os.path.isfile(os.path.join(repo_c, ".showrunner", "campaigns", "feature-a",
+                                                 "body-files.json")),
+       sorted(os.listdir(os.path.join(repo_c, ".showrunner"))))
+    eq("...and git lists nothing untracked under .showrunner/ with a campaign selected either",
+       untracked_under_state(repo_c), [])
+
+    # THE CLASS, NOT THE TWO FILES. The verbs above only find a writer some verb here happens
+    # to reach. The next file somebody adds under .showrunner/ arrives through code, so read the
+    # code: every `os.path.join(...)` in the library whose path runs through `<x>.state_dir`,
+    # STATE_DIR or a literal ".showrunner", taking the NEXT component -- a literal, a `%` format
+    # (its hole becomes `*`), or a module-level string constant. Each is then probed with
+    # `git check-ignore` in the shared consumer above, so the rule that decides is git's.
+    #
+    # WHAT THIS MISSES, stated: a component the scan cannot resolve (a parameter, a dict
+    # lookup) and a helper that appends a suffix. Those are listed by hand below WITH the paths
+    # they really write, and those paths are probed too -- an exemption nothing checks is a hole.
+    import ast as _ast
+    really_writes = {
+        "integrate": ("integrate.lock",),          # try_file_lock appends ".lock"
+        "roles": ("roles/campaign-lead#0.lock/owner",),   # one locks.Lock dir per seat
+        "bin": ("bin/showrunner",), "lib": ("lib/showrunner/x.py",),   # the tool, from `init`
+        "WAKERS": ("waker-state.json", "crawler-waker-state.json"),    # cover.WAKERS[...]["state"]
+        "state_file": ("waker-state.json", "crawler-waker-state.json"),  # lostring.surface
+        "other_state": ("waker-state.json", "crawler-waker-state.json"),
+        "f": ("waker-state.json", "crawler-waker-state.json"),
+        "name": ("crawler-waker-state.json", "crawler-waker-owner"),   # crawlerwaker._path
+        # Config.abspath re-roots a configured `.showrunner/...` value: the shipped defaults.
+        "p": ("graph.db", "graph.db-wal", "baseline.json", "scratch/x/BRIEF.md"),
+        "campaigns": ("campaigns/x/campaign.json",),    # roles.py lists the campaigns dir
+    }
+    source = {".gitignore", "config.json", "hooks"}   # the consumer's own files under STATE_DIR
+
+    def _is_state_root(a, consts):
+        return ((isinstance(a, _ast.Attribute) and a.attr == "state_dir")
+                or (isinstance(a, _ast.Constant) and a.value == ".showrunner")
+                or (isinstance(a, _ast.Name) and consts.get(a.id) == ".showrunner")
+                or (isinstance(a, _ast.Attribute) and a.attr == "STATE_DIR"))
+
+    found, unresolved = {}, []
+    lib = os.path.join(ROOT, "lib", "showrunner")
+    for fname in sorted(os.listdir(lib)):
+        if not fname.endswith(".py"):
+            continue
+        tree = _ast.parse(open(os.path.join(lib, fname)).read())
+        consts = {t.id: n.value.value for n in tree.body if isinstance(n, _ast.Assign)
+                  for t in n.targets if isinstance(t, _ast.Name)
+                  and isinstance(n.value, _ast.Constant) and isinstance(n.value.value, str)}
+        consts.setdefault("STATE_DIR", config.STATE_DIR)
+        for n in _ast.walk(tree):
+            if not (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute)
+                    and n.func.attr == "join"):
+                continue
+            at = next((i for i, a in enumerate(n.args) if _is_state_root(a, consts)), None)
+            if at is None or at + 1 >= len(n.args):
+                continue
+            a, more = n.args[at + 1], len(n.args) > at + 2
+            if isinstance(a, _ast.Constant) and isinstance(a.value, str):
+                name = a.value
+            elif isinstance(a, _ast.BinOp) and isinstance(a.left, _ast.Constant):
+                name = re.sub(r"%[sd]", "*", a.left.value)
+            elif isinstance(a, _ast.Name) and a.id in consts:
+                name = consts[a.id]
+            elif isinstance(a, _ast.Attribute) and isinstance(getattr(config, a.attr, None), str):
+                name = getattr(config, a.attr)
+            else:
+                while isinstance(a, _ast.Subscript):       # WAKERS[other]["state"] -> WAKERS
+                    a = a.value
+                key = getattr(a, "id", None)
+                if key not in really_writes:
+                    unresolved.append("%s:%d" % (fname, n.lineno))
+                    continue
+                name = key
+            found.setdefault(name + ("/" if more else ""), "%s:%d" % (fname, n.lineno))
+    ok("the producer scan is not vacuous: it finds both writers the report named",
+       "body-files.json" in found and "merged-proof-*.txt" in found, sorted(found))
+    eq("every .showrunner/ join the scan could not name is listed by hand above, with the "
+       "paths it really writes", unresolved, [])
+    def leaks_in(where_repo):
+        leaks = {}
+        for name, where in sorted(found.items()):
+            bare = name.rstrip("/")
+            if bare in source:
+                continue
+            probes = really_writes.get(bare) or (
+                bare.replace("*", "x") + ("/x" if name.endswith("/") else ""),)
+            for probe in probes:
+                if sh(["git", "check-ignore", "-q", ".showrunner/" + probe], where_repo,
+                      check=False).returncode != 0:
+                    leaks[probe] = where
+        return leaks
+
+    _l = leaks_in(repo)
+    ok("...and git, in the shared consumer, ignores EVERY path a .showrunner/ join in the "
+       "library names (%d found) -- so the next state file fails here, not in a consumer's "
+       "release" % len(found), not _l, _l)
+
+    # THE UPGRADE POPULATION. install.sh writes the list twice: a heredoc when the file is
+    # absent and an ensure-present loop on every run. A fresh install reads the heredoc, so an
+    # entry missing from the LOOP passes everything above while every consumer who installed
+    # before the entry existed -- llm_chat, the reporter -- never receives it. So: a consumer
+    # whose ignore file predates every entry, upgraded by the real installer, probed the same way.
+    with open(os.path.join(repo_c, ".showrunner", ".gitignore"), "w") as fh:
+        fh.write("# an ignore file from before any of the tool's entries\n")
+    p_up = subprocess.run(["bash", inst, "--shared", "--copy", "--no-skills", repo_c],
+                          capture_output=True, text=True, timeout=300)
+    eq("re-running the installer over an old ignore file succeeds", p_up.returncode, 0)
+    _lu = leaks_in(repo_c)
+    ok("...and the UPGRADED consumer ignores every one of those paths too -- the loop, not "
+       "only the heredoc, carries each entry", not _lu, _lu)
+
+
 def test_reconcile_quotes_the_questions_a_crawler_could_not_ask():
     group("`reconcile` quotes QUESTIONS.md — the brief sends a Crawler with no room to write its "
           "questions there, and nothing read them")
@@ -19989,6 +20221,110 @@ def test_suite_lock():
             os.environ["XDG_CONFIG_HOME"] = prev_xdg
 
 
+def test_a_refusal_names_every_holder():
+    group("A lock refusal names EVERY holder of a full pool, and the capacity")
+    from showrunner import events as EV
+    if not have("git"):
+        skip("the refusal-names-every-holder group", "git is not installed")
+        return
+    # OBSERVED: `suite` at capacity 2, both slots held, and `lock run suite --wait 0` printed
+    # "held by pid 34352 (run). One consumer at a time." — one holder, and a rule that is false.
+    env = dict(os.environ, XDG_CONFIG_HOME=tmpdir("refusal-xdg"))
+    os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "showrunner"))
+    with open(os.path.join(env["XDG_CONFIG_HOME"], "showrunner", "config.json"), "w") as fh:
+        json.dump({"resources": [{"name": "suite", "capacity": 2}]}, fh)
+    prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+    cfg = _without_resources(make_repo({"lanes": []}))
+    other = _without_resources(make_repo({"lanes": []}))
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    sleepers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                for _ in range(3)]
+    taken = []
+
+    def run(*argv):
+        return subprocess.run([sys.executable, exe] + list(argv), cwd=cfg.root, env=env,
+                              capture_output=True, text=True, timeout=60)
+    try:
+        pool = locks.LockSet(config.load(other.root)).pool("suite")
+        eq("the fixture pool has two slots", pool.capacity, 2)
+        taken = [pool.acquire(sleepers[0].pid, "alpha"), pool.acquire(sleepers[1].pid, "beta")]
+        ok("...and both are taken", all(taken), taken)
+
+        refused = run("lock", "run", "suite", "--wait", "0", "--", "echo", "no")
+        err = refused.stderr
+        ok("`lock run --wait 0` on a full capacity-2 pool refuses", refused.returncode == 2
+           and "BLOCKED" in err and "no" not in refused.stdout, refused.stdout + err)
+        ok("...naming BOTH holders by pid and name",
+           ("pid %d (alpha" % sleepers[0].pid) in err and ("pid %d (beta" % sleepers[1].pid) in err,
+           err)
+        ok("...and the repo each holds it from, since `suite` is machine-wide",
+           err.count(other.root) == 2, err)
+        ok("...stating the capacity", "all 2 slots held" in err, err)
+        ok("...and NOT the false single-consumer rule", "One consumer" not in err, err)
+
+        took = run("lock", "acquire", "suite", "--holder", "probe", "--wait", "0")
+        ok("`lock acquire` refuses naming both holders and the capacity",
+           took.returncode == 2 and "all 2 slots held" in took.stderr
+           and ("pid %d" % sleepers[0].pid) in took.stderr
+           and ("pid %d" % sleepers[1].pid) in took.stderr, took.stdout + took.stderr)
+
+        refusals = [e for e in EV.read(cfg)[0] if e["kind"] == "lock.refused"]
+        eq("each refusal is journalled", len(refusals), 2)
+        if refusals:
+            ev = refusals[0]
+            eq("...listing every holder in `holders`",
+               sorted((h.get("who"), h.get("pid")) for h in ev.get("holders") or []),
+               sorted([("alpha", str(sleepers[0].pid)), ("beta", str(sleepers[1].pid))]))
+            eq("...with the capacity", ev.get("capacity"), 2)
+            ok("...and still the single-holder fields older readers use",
+               ev.get("held_by") in ("alpha", "beta") and ev.get("held_pid"), ev)
+
+        # THE GUARD, on a repo-scoped pool with a match pattern.
+        g = make_repo({"lanes": [], "resources": [
+            {"name": "device", "capacity": 2, "match": [r"\bdeploy\b"]}]})
+        ls = locks.LockSet(g)
+        gtaken = [ls.pool("device").acquire(sleepers[0].pid, "gamma", session="s1"),
+                  ls.pool("device").acquire(sleepers[1].pid, "delta", session="s2")]
+        taken += gtaken
+        allow, msg = ls.guard("deploy now", session="s3")
+        ok("the guard refuses a full capacity-2 pool naming both holders and the capacity",
+           not allow and "gamma" in msg and "delta" in msg and "all 2 slots held" in msg, msg)
+        ok("...and does not call it single-consumer",
+           "single-consumer" not in msg and "2 consumers at a time" in msg, msg)
+
+        # CAPACITY 1: the wording is unchanged.
+        one = make_repo({"lanes": [], "resources": [
+            {"name": "device", "capacity": 1, "match": [r"\bdeploy\b"]}]})
+        held = locks.LockSet(one).pool("device").acquire(sleepers[2].pid, "solo", session="s1")
+        taken.append(held)
+        r1 = subprocess.run([sys.executable, exe, "lock", "run", "device", "--wait", "0", "--",
+                             "echo", "no"], cwd=one.root, env=env, capture_output=True,
+                            text=True, timeout=60)
+        eq("capacity 1: the `lock run` refusal keeps today's exact wording", r1.stderr.strip(),
+           "BLOCKED: 'device' held by pid %d (solo). One consumer at a time." % sleepers[2].pid)
+        a1 = subprocess.run([sys.executable, exe, "lock", "acquire", "device", "--holder", "p",
+                             "--wait", "0"], cwd=one.root, env=env, capture_output=True,
+                            text=True, timeout=60)
+        eq("...and so does `lock acquire`", a1.stderr.strip(),
+           "BLOCKED: 'device' held by pid %d (solo)" % sleepers[2].pid)
+        allow, msg = locks.LockSet(one).guard("deploy now", session="s9")
+        ok("...and the guard", not allow and msg.startswith(
+            "BLOCKED: 'device' is held by pid %d (solo). Matched pattern" % sleepers[2].pid)
+           and "one Crawler in the boss room at a time" in msg, msg)
+    finally:
+        for lock in taken:
+            if lock is not None and os.path.isdir(lock.dir):
+                lock.release(force=True)
+        for p in sleepers:
+            p.kill()
+            p.wait()
+        if prev_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = prev_xdg
+
+
 def test_suite_lock_cli():
     group("`lock run suite` from the CLI: --wait with no deadline, from a bare repo and a worktree")
     if not have("git"):
@@ -20094,6 +20430,221 @@ def test_lock_run_keeps_the_callers_directory():
     os.makedirs(sub)
     eq("...and from a subdirectory, in that subdirectory, as any wrapper would",
        child_cwd(sub), os.path.realpath(sub))
+
+
+def test_a_crawler_tree_runs_the_projects_own_binary():
+    group("a Crawler tree runs `.showrunner/bin/showrunner` like the main checkout: linked at "
+          "spawn, fork and resume, ignored, not work, and doctor names a tree without it")
+    if not have("git"):
+        skip("the worktree-bin group", "git is not installed")
+        return
+    # REPORTED (gravity_brew): verify.yaml runs `.showrunner/bin/showrunner lock run suite --wait
+    # -- <tests>`, `.showrunner/bin` is gitignored, and every Crawler tree said "no such file".
+    # LIKE A REAL INSTALL: `bin/` in the TRACKED .showrunner/.gitignore, which install.sh writes.
+    cfg = make_repo({"lanes": []}, files={"README.md": "x\n", ".showrunner/.gitignore": "bin/\n",
+                                          "pkg/sub/keep.txt": "k\n"})
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    main_exe = os.path.join(cfg.root, ".showrunner", "bin", "showrunner")
+    ok("the fixture's main checkout carries .showrunner/bin/showrunner, as an install does",
+       os.access(main_exe, os.X_OK), main_exe)
+    # ...AND ITS LIBRARY, which make_repo does not place and a local install does: the entrypoint
+    # resolves lib/ beside its realpath, so without it the main checkout's own binary exits 70.
+    shutil.copytree(os.path.join(ROOT, "lib", "showrunner"),
+                    os.path.join(cfg.root, ".showrunner", "lib", "showrunner"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    env = dict(os.environ, XDG_CONFIG_HOME=tmpdir("wtbin-xdg"))
+    ctl = subprocess.run([".showrunner/bin/showrunner", "lock", "run", "suite", "--wait", "--",
+                          "sh", "-c", "echo ran-under-lock"], cwd=cfg.root, env=env,
+                         capture_output=True, text=True, timeout=120)
+    ok("CONTROL: the main checkout's own `.showrunner/bin/showrunner lock run` works",
+       ctl.returncode == 0 and "ran-under-lock" in ctl.stdout, (ctl.returncode, ctl.stderr))
+    g = new_graph(cfg)
+    for leaf_id in ("B1", "B2", "B3", "B4", "B5"):
+        g.add("leaf %s" % leaf_id, leaf_id=leaf_id)
+    rec = worktree.spawn(cfg, g.show("B1"), actor="a")
+    campaign.record_spawn(cfg, rec)
+    tree = rec["worktree"]
+    link = os.path.join(tree, ".showrunner", "bin", "showrunner")
+    ok("the tree's .showrunner/bin is a real directory, not one symlink (`bin/` would not ignore "
+       "that)", os.path.isdir(os.path.join(tree, ".showrunner", "bin"))
+       and not os.path.islink(os.path.join(tree, ".showrunner", "bin")))
+    eq("...and its showrunner resolves to the MAIN checkout's", os.path.realpath(link),
+       os.path.realpath(main_exe))
+    ok("the spawn report says it linked it",
+       any(".showrunner/bin" in l and "main checkout" in l for l in rec["provisioned"]),
+       rec["provisioned"])
+
+    # ASSERT THE OUTPUT, not the path: a binary without its library is executable and dies.
+    for where in (tree, os.path.join(tree, "pkg", "sub")):
+        rel_exe = os.path.relpath(link, where)
+        try:
+            p = subprocess.run([rel_exe, "lock", "run", "suite", "--wait", "--", "sh", "-c",
+                                "echo ran-under-lock"], cwd=where, env=env, capture_output=True,
+                               text=True, timeout=120)
+        except OSError as exc:          # "no such file" is the reported failure: fail, not raise
+            p = subprocess.CompletedProcess([rel_exe], 127, "", str(exc))
+        ok("`%s lock run suite --wait -- ...` runs and exits 0 from %s" % (
+            rel_exe, "the tree root" if where == tree else "a subfolder"),
+           p.returncode == 0 and "ran-under-lock" in p.stdout, (p.returncode, p.stdout, p.stderr))
+
+    eq("git status in the tree does not show it", worktree.dirty(tree), [])
+    ign = subprocess.run(["git", "check-ignore", "-q", ".showrunner/bin/showrunner"], cwd=tree)
+    eq("...because the tracked .showrunner/.gitignore ignores it there", ign.returncode, 0)
+    take, held = campaign.reclaimable(cfg, g)
+    ok("gc counts a tree holding only the link as reclaimable, not as work",
+       rec["crawler"] in {t["crawler"] for t in take},
+       {h["crawler"]: h["why"] for h in held}.get(rec["crawler"]))
+    eq("doctor's check has nothing to say about a correctly linked tree",
+       worktree.bin_gap(cfg, tree), [])
+
+    # A HAND-MADE DIRECTORY LINK — the workaround a Crawler used in gravity_brew. git shows it
+    # untracked (a symlink is not a directory to `bin/`), so without the structural exclusion
+    # gc holds the tree for it; one pointing ANYWHERE ELSE is still work.
+    rec2 = worktree.spawn(cfg, g.show("B2"), actor="a")
+    campaign.record_spawn(cfg, rec2)
+    t2 = rec2["worktree"]
+    # EVERY STEP BELOW FAILS RATHER THAN RAISES when provisioning did nothing, so a mutant is
+    # killed by an assertion instead of crashing the group.
+    def _unlink(p):
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p)
+    _unlink(os.path.join(t2, ".showrunner", "bin"))
+    os.makedirs(os.path.join(t2, ".showrunner"), exist_ok=True)
+    os.symlink(os.path.join(cfg.root, ".showrunner", "bin"), os.path.join(t2, ".showrunner", "bin"))
+    ok("a hand-made directory link shows in git status (so the exclusion below is load-bearing)",
+       any(worktree.status_path(l) == ".showrunner/bin" for l in worktree.dirty(t2) or []),
+       worktree.dirty(t2))
+    take, held = campaign.reclaimable(cfg, g)
+    ok("...and gc still counts it as provisioning, not work",
+       rec2["crawler"] in {t["crawler"] for t in take},
+       {h["crawler"]: h["why"] for h in held}.get(rec2["crawler"]))
+    _w, _p = worktree.split_provisioning(cfg, t2, worktree.dirty(t2) or [])
+    ok("...because split_provisioning files the link under provisioning, not work",
+       [worktree.status_path(l) for l in _p] == [".showrunner/bin"] and _w == [], (_w, _p))
+    ok("doctor names it: it runs, but `git add -A` would commit it",
+       any("one symlink" in l for l in worktree.bin_gap(cfg, t2)), worktree.bin_gap(cfg, t2))
+    notes = worktree.provision_bin(cfg, t2)
+    ok("re-provisioning replaces it with the ignored per-file shape, and says so",
+       os.path.isdir(os.path.join(t2, ".showrunner", "bin"))
+       and not os.path.islink(os.path.join(t2, ".showrunner", "bin"))
+       and worktree.dirty(t2) == [] and any("replaced" in n for n in notes), notes)
+    elsewhere = tmpdir("wtbin-elsewhere")
+    _unlink(os.path.join(t2, ".showrunner", "bin"))
+    os.symlink(elsewhere, os.path.join(t2, ".showrunner", "bin"))
+    take, held = campaign.reclaimable(cfg, g)
+    ok("a directory link to somewhere ELSE is work, and holds the tree",
+       rec2["crawler"] in {h["crawler"] for h in held}, sorted(t["crawler"] for t in take))
+    eq("...and provisioning leaves it alone", os.path.realpath(os.path.join(t2, ".showrunner",
+       "bin")), os.path.realpath(elsewhere))
+
+    # DOCTOR: a missing link, and one resolving elsewhere, in registered trees.
+    rec3 = worktree.spawn(cfg, g.show("B3"), actor="a")
+    campaign.record_spawn(cfg, rec3)
+    t3 = rec3["worktree"]
+    _unlink(os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    gap = worktree.bin_gap(cfg, t3)
+    ok("bin_gap names a tree whose link is MISSING", any("MISSING" in l for l in gap), gap)
+    stale = os.path.join(elsewhere, "showrunner")
+    with open(stale, "w") as fh:
+        fh.write("#!/bin/sh\n")
+    os.makedirs(os.path.join(t3, ".showrunner", "bin"), exist_ok=True)
+    os.symlink(stale, os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    gap = worktree.bin_gap(cfg, t3)
+    ok("...and one resolving somewhere other than the main checkout's",
+       any("not the main checkout's" in l for l in gap), gap)
+    dr = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "doctor"],
+                        cwd=cfg.root, env=env, capture_output=True, text=True, timeout=120)
+    ok("`doctor` reports the tree whose .showrunner/bin is not the main checkout's",
+       "do not run the main checkout's .showrunner/bin" in dr.stdout
+       and os.path.basename(t3) in dr.stdout, dr.stdout[-3000:] + dr.stderr[-1000:])
+    ok("...with what is wrong in it, and without also claiming every tree is fine",
+       "not the main checkout's — this tree runs different" in dr.stdout
+       and "every worktree's .showrunner/bin is the main checkout's" not in dr.stdout,
+       dr.stdout[-3000:])
+
+    # RESUME re-provisions a tree that predates this: a dry run touches nothing, a real one links.
+    _unlink(os.path.join(t3, ".showrunner", "bin", "showrunner"))
+    stub_dir = tmpdir("wtbin-stub")
+    stub = os.path.join(stub_dir, "claude")
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\nexec sleep 30\n")
+    os.chmod(stub, 0o755)
+    with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"dispatch": {"claude_bin": stub}}, fh)
+    campaign.record_spawn(cfg, rec3, session="S-WTBIN")
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    dry = subprocess.run([sys.executable, exe, "resume", "B3", "--dry-run"], cwd=cfg.root,
+                         env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    ok("a dry-run resume links nothing", dry.returncode == 0 and not os.path.lexists(
+        os.path.join(t3, ".showrunner", "bin", "showrunner")), dry.stdout[-400:] + dry.stderr[-400:])
+    real = subprocess.run([sys.executable, exe, "resume", "B3"], cwd=cfg.root, env=env,
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        eq("a real resume links the main checkout's binary back into the tree",
+           os.path.realpath(os.path.join(t3, ".showrunner", "bin", "showrunner")),
+           os.path.realpath(main_exe))
+        ok("...and says so", "provision" in real.stdout and ".showrunner/bin" in real.stdout,
+           real.stdout[-600:] + real.stderr[-400:])
+    finally:
+        _e = [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == rec3["crawler"]]
+        if _e and _e[-1].get("pid") and _e[-1].get("resumed_at"):
+            try:
+                os.kill(_e[-1]["pid"], 9)
+            except OSError:
+                pass
+
+    # FORK links it too.
+    path_f, d_f = lease.fork(cfg, os.path.basename(tree), "sess-wtbin-fork", base=rec["base_sha"],
+                             name="wtbin-fork")
+    eq("a forked tree's link resolves to the main checkout's", os.path.realpath(
+        os.path.join(path_f, ".showrunner", "bin", "showrunner")), os.path.realpath(main_exe))
+    ok("...and fork's report says it linked it (the CLI prints these as `provision` lines)",
+       any(".showrunner/bin" in str(n) for n in (d_f or {}).get("provisioned") or []), d_f)
+    eq("...and the forked tree's git status stays clean", worktree.dirty(path_f), [])
+
+    # TIERED: a lead's config, loaded from ITS tree, still links its child to the MAIN checkout.
+    lead_cfg = config.load(start=tree)
+    lead_cfg.data["harness"] = dict(lead_cfg.data.get("harness") or {}, require=False)
+    eq("a config loaded inside the lead's tree resolves root to the main checkout",
+       os.path.realpath(lead_cfg.root), os.path.realpath(cfg.root))
+    grec = worktree.spawn(lead_cfg, g.show("B4"), actor="a", base=rec["branch"])
+    glink = os.path.join(grec["worktree"], ".showrunner", "bin", "showrunner")
+    eq("the grandchild's link points at the MAIN checkout's binary, not the lead tree's link",
+       os.readlink(glink) if os.path.islink(glink) else None, os.path.join(cfg.root, ".showrunner", "bin", "showrunner"))
+
+    # NO BIN IN THE MAIN CHECKOUT (this repo's own layout): nothing created, and the report says so.
+    bare = make_repo({"lanes": []}, files={"README.md": "x\n", ".showrunner/.gitignore": "bin/\n"})
+    bare.data["harness"] = dict(bare.data.get("harness") or {}, require=False)
+    shutil.rmtree(os.path.join(bare.root, ".showrunner", "bin"))
+    bg = new_graph(bare)
+    bg.add("leaf N1", leaf_id="N1")
+    nrec = worktree.spawn(bare, bg.show("N1"), actor="a")
+    ok("with no .showrunner/bin in the main checkout, none is created in the tree",
+       not os.path.lexists(os.path.join(nrec["worktree"], ".showrunner", "bin")))
+    ok("...and the spawn report says nothing was linked",
+       any("no .showrunner/bin in the main checkout" in l for l in nrec["provisioned"]),
+       nrec["provisioned"])
+    eq("...and doctor has nothing to say about it", worktree.bin_gap(bare, nrec["worktree"]), [])
+
+    # NOT IGNORED: the links are made, found stageable, removed, and the report says why.
+    loose = make_repo({"lanes": []})
+    loose.data["harness"] = dict(loose.data.get("harness") or {}, require=False)
+    lg = new_graph(loose)
+    lg.add("leaf L1", leaf_id="L1")
+    lrec = worktree.spawn(loose, lg.show("L1"), actor="a")
+    ok("a repo that does not ignore .showrunner/bin gets NO link (it would be committed)",
+       not os.path.lexists(os.path.join(lrec["worktree"], ".showrunner", "bin", "showrunner")),
+       worktree.dirty(lrec["worktree"]))
+    ok("...and the report says NOT PROVISIONED and how to fix it",
+       any("NOT PROVISIONED" in l and ".showrunner/bin" in l for l in lrec["provisioned"]),
+       lrec["provisioned"])
+    # `.showrunner/` too: with nothing else untracked under it, git collapses the links to
+    # `?? .showrunner/`, which a filter on ".showrunner/bin" never sees.
+    eq("...and nothing of it is left for `git add -A`", [l for l in worktree.dirty(
+        lrec["worktree"]) or [] if worktree.status_path(l).rstrip("/") in (
+        ".showrunner", ".showrunner/bin") or ".showrunner/bin/" in l], [])
 
 
 def test_gc_does_not_count_spawns_own_provisioning_as_work():
@@ -27541,7 +28092,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

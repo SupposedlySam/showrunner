@@ -619,11 +619,20 @@ def _settings_are_provisioning(cfg, tree):
 
 
 def split_provisioning(cfg, tree, lines, fingerprint=None):
-    """(work, provisioning) — the status lines that are somebody's work, and spawn's own writes."""
+    """(work, provisioning) — the status lines that are somebody's work, and spawn's own writes.
+
+    A `.showrunner/bin` that is a SYMLINK to the main checkout's is provisioning too, whatever
+    the fingerprint says. Spawn never makes that shape (see `provision_bin`), but a Crawler in a
+    tree spawned before `provision_bin` existed made it by hand to get its verify step to run,
+    and git shows it as untracked because `bin/` matches a directory and a symlink is not one.
+    It holds nothing: deleting it deletes a link, never the binary.
+    """
     work, prov = [], []
     for line in lines or []:
         p = status_path(line)
-        if fingerprint and p in fingerprint and fingerprint[p] is not None \
+        if p == SHOWRUNNER_BIN and _links_to_main_bin(cfg, tree):
+            prov.append(line)
+        elif fingerprint and p in fingerprint and fingerprint[p] is not None \
                 and _digest(os.path.join(tree, p)) == fingerprint[p]:
             prov.append(line)
         elif not fingerprint and p == ".claude/settings.json" \
@@ -632,6 +641,140 @@ def split_provisioning(cfg, tree, lines, fingerprint=None):
         else:
             work.append(line)
     return work, prov
+
+
+# ------------------------------------------- the project's own binary, in every tree
+# A repo calls its own showrunner by the relative path `.showrunner/bin/showrunner` — in
+# `.game_loop/verify.yaml` above all (`lock run suite --wait -- <test cmd>`). That directory is
+# gitignored, so `git worktree add` never carries it, and in every Crawler tree the verify step
+# died with "no such file" — or, behind a script that falls back to running unlocked when the
+# path is missing, skipped the machine-wide lock in exactly the trees where suites run in
+# parallel.
+#
+# ONE SYMLINK PER ENTRY, INSIDE A REAL DIRECTORY — not one symlink for the directory. The ignore
+# rule `install.sh` writes is `bin/` in `.showrunner/.gitignore`, and a trailing slash matches
+# DIRECTORIES only; a symlink to a directory is not one to git, so `.showrunner/bin -> <main>`
+# shows as untracked and a Crawler's `git add -A` commits it. Measured, both shapes. Files inside
+# a real `bin/` directory are ignored by the rule as written.
+#
+# A SYMLINK, NOT A COPY. A local install's entrypoint finds its library beside its REALPATH; a
+# copy without `.showrunner/lib/` exits 70 on every verb while `test -x` says it is fine, and a
+# copy WITH it is a second install that drifts on the next upgrade. Through a link the tree runs
+# the main checkout's code, which is what it ran when the verify line was written, and a central
+# install's shim has no path dependence either way. The project it acts on is resolved from the
+# cwd's git common dir, so from inside the tree it is the same project too.
+#
+# THE MAIN CHECKOUT'S, ALWAYS. `cfg.root` is resolved through `--git-common-dir`, so a lead
+# spawning from its own tree still links its children to the main checkout, never to itself.
+SHOWRUNNER_BIN = os.path.join(".showrunner", "bin")
+
+
+def _bin_tracked(tree):
+    rc, out, _ = git(["ls-files", "--", SHOWRUNNER_BIN], cwd=tree)
+    return rc == 0 and bool(out.strip())
+
+
+def _links_to_main_bin(cfg, tree):
+    """Is this tree's `.showrunner/bin` itself a symlink resolving to the main checkout's?"""
+    dst = os.path.join(tree, SHOWRUNNER_BIN)
+    return os.path.islink(dst) and \
+        os.path.realpath(dst) == os.path.realpath(os.path.join(cfg.root, SHOWRUNNER_BIN))
+
+
+def provision_bin(cfg, tree):
+    """Link the main checkout's `.showrunner/bin/*` into a tree. Returns report lines.
+
+    Idempotent, so spawn, fork and resume all call it. Leaves alone what git carried (a tracked
+    bin) and what somebody else put there; doctor's `bin_gap` names the second.
+    """
+    if os.path.realpath(tree) == os.path.realpath(cfg.root):
+        return []
+    src = os.path.join(cfg.root, SHOWRUNNER_BIN)
+    if not os.path.isdir(src):
+        return ["no %s in the main checkout, so nothing was linked into this tree — this repo "
+                "runs showrunner from elsewhere (a clone's own bin/, or .showrunner_self/), and "
+                "a relative `.showrunner/bin/showrunner` fails here exactly as it does there"
+                % SHOWRUNNER_BIN]
+    if _bin_tracked(tree):
+        return []                       # git carried it; tracking is the repo's choice
+    dst = os.path.join(tree, SHOWRUNNER_BIN)
+    notes = []
+    if os.path.islink(dst):
+        if not _links_to_main_bin(cfg, tree):
+            return ["%s in this tree is a symlink to %s, not to the main checkout's — left "
+                    "alone" % (SHOWRUNNER_BIN, os.path.realpath(dst))]
+        # A hand-made directory link to the right place: not ignored by `bin/`, so the next
+        # `git add -A` commits it. Replaced with the shape that is. It is a link; nothing is lost.
+        os.remove(dst)
+        notes.append("%s was a symlink to the main checkout's directory, which `bin/` does not "
+                     "ignore — replaced with per-file links that it does" % SHOWRUNNER_BIN)
+    elif os.path.lexists(dst) and not os.path.isdir(dst):
+        return ["%s in this tree is a file, not a directory — left alone" % SHOWRUNNER_BIN]
+    created_dir = not os.path.isdir(dst)
+    os.makedirs(dst, exist_ok=True)
+    made = []
+    for name in sorted(os.listdir(src)):
+        d = os.path.join(dst, name)
+        if os.path.lexists(d):
+            continue
+        os.symlink(os.path.join(src, name), d)
+        made.append(os.path.join(SHOWRUNNER_BIN, name))
+    if not made:
+        if created_dir:
+            os.rmdir(dst)
+        return notes
+
+    # VERIFY WHAT WE JUST CREATED, as provision_hooks does: neither tracked nor ignored is the
+    # one state with no visible answer, and the Crawler's own `git add -A` would commit it.
+    stageable = unignored(tree, made).stageable
+    if stageable:
+        for p in made:
+            os.remove(os.path.join(tree, p))
+        if created_dir:
+            try:
+                os.rmdir(dst)
+            except OSError:
+                pass
+        return notes + [
+            "NOT PROVISIONED: %s would be neither tracked nor ignored in this tree, so the "
+            "Crawler's `git add -A` would commit links into the main checkout. The links were "
+            "removed, and `.showrunner/bin/showrunner` does not exist here. Ignore it at the "
+            "source — `bin/` in the tracked .showrunner/.gitignore, which install.sh writes — "
+            "and re-spawn or resume" % ", ".join(sorted(stageable))]
+    dead = [p for p in made if not os.path.exists(os.path.join(tree, p))]
+    if dead:
+        notes.append("%s linked but does not resolve — the main checkout's entry is a dangling "
+                     "link" % ", ".join(dead))
+    return notes + ["%s → the main checkout's (%s): `.showrunner/bin/showrunner` runs here as it "
+                    "does there, and is ignored, so it is not the Crawler's work"
+                    % (SHOWRUNNER_BIN, ", ".join(os.path.basename(p) for p in made))]
+
+
+def bin_gap(cfg, tree):
+    """Why `.showrunner/bin/<x>` in this tree is not the main checkout's — [] when it is.
+
+    For doctor. Nothing to say when the main checkout has no bin, or when git tracks it.
+    """
+    src = os.path.join(cfg.root, SHOWRUNNER_BIN)
+    if os.path.realpath(tree) == os.path.realpath(cfg.root) or not os.path.isdir(src) \
+            or _bin_tracked(tree):
+        return []
+    if _links_to_main_bin(cfg, tree):
+        return ["%s is one symlink to the main checkout's directory — it runs, but `bin/` does "
+                "not ignore a symlink, so `git add -A` commits it. `showrunner resume` or a "
+                "re-spawn replaces it with per-file links" % SHOWRUNNER_BIN]
+    out = []
+    for name in sorted(os.listdir(src)):
+        rel_p = os.path.join(SHOWRUNNER_BIN, name)
+        d = os.path.join(tree, rel_p)
+        if not os.path.lexists(d):
+            out.append("%s is MISSING — a relative call to it (verify.yaml, a test script) fails "
+                       "or runs unlocked here. From the tree root: `mkdir -p %s && ln -s %s %s`"
+                       % (rel_p, SHOWRUNNER_BIN, os.path.join(src, name), rel_p))
+        elif os.path.realpath(d) != os.path.realpath(os.path.join(src, name)):
+            out.append("%s resolves to %s, not the main checkout's — this tree runs different "
+                       "showrunner code from the one the project is on" % (rel_p, os.path.realpath(d)))
+    return out
 
 
 # ------------------------------------------------------------------ scratch
@@ -1140,6 +1283,8 @@ def spawn(cfg, leaf, actor="crawler", base="HEAD", branch=None, sparse=None, dri
     _mirrored = _lease.mirror_local_registration(cfg, path)
     if _mirrored:
         provisioned.append(_mirrored)
+    # The project's own binary, so a relative `.showrunner/bin/showrunner` in verify.yaml runs.
+    provisioned += provision_bin(cfg, path)
 
     hp2, harness_problems, harness_warnings = harness.provision(cfg, path, scratch=scratch,
                                                                 standing=standing)

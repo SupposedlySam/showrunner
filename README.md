@@ -215,6 +215,19 @@ and since when, again only when the holders change, and one line when it acquire
 waited. It works from a Crawler's worktree and from a repo whose config declares no resources.
 `lock status` lists `suite` with its slots and holders.
 
+Inside a Crawler's tree, `.showrunner/bin/showrunner` works the same as in the main checkout, so a
+verify line can call it by that relative path. `.showrunner/bin` is gitignored and `git worktree
+add` carries tracked files only, so `spawn`, `worktree fork` and `resume` create a real
+`.showrunner/bin/` directory in the tree holding one symlink per entry of the main checkout's,
+always the main checkout's, even for a lead's children. A symlink rather than a copy because the
+entrypoint finds its library beside its realpath; per entry rather than one link for the
+directory because the `bin/` ignore rule matches directories only, and a linked directory would
+be committed by the Crawler's `git add -A`. The links are ignored, so `gc` and the close checks do
+not count them as work. A repo that does not ignore `.showrunner/bin` gets no links and a
+`NOT PROVISIONED` line in the spawn report saying why; a main checkout with no `.showrunner/bin`
+(a clone of showrunner itself) gets nothing linked, and the report says so. `doctor` warns about a
+tree whose links are missing or resolve anywhere else.
+
 Override it like any resource, in the project or the user-level config:
 `{"name": "suite", "capacity": 3}` keeps the machine scope and changes only the capacity. A project
 `resources` list replaces the user's wholesale, so a project that configures resources and wants a
@@ -1387,8 +1400,11 @@ Three properties, each with a reason:
 - **Refusals are events too.** `lock.refused` is what lets a view draw a *queue*; with only
   `lock.acquired` a contended resource and an idle one are the same picture — and the
   serialization point is the thing no single Crawler can observe, which is why showrunner owns it
-  at all. `lock.reclaimed` stays distinct from `lock.released`: a reaper taking a resource off a
-  dead holder is not the holder handing it back, and only one of them says something went wrong.
+  at all. It lists every holder of the pool in `holders` with the pool's `capacity`, beside
+  `held_by`/`held_pid` (the first holder); the BLOCKED line names each holder too, because at
+  capacity above 1 the first holder is not necessarily the one that frees first.
+  `lock.reclaimed` stays distinct from `lock.released`: a reaper taking a resource off a dead
+  holder is not the holder handing it back, and only one of them says something went wrong.
 
 The cursor names the instance that minted it, and `--since` refuses one from a different
 showrunner: a sequence number counts within one journal, and several showrunners in several repos

@@ -753,6 +753,29 @@ def cmd_doctor(args):
             for _line in _g[:3]:
                 print("        %s: %s" % (rel(_path, cfg.root), _line))
 
+    # THE PROJECT'S OWN BINARY IN EACH TREE. spawn, fork and resume link the main checkout's
+    # `.showrunner/bin/*` in; a tree made before that, or by hand, has none — and a verify line
+    # naming `.showrunner/bin/showrunner` fails there, or a script that falls back runs UNLOCKED.
+    _bin_gapped = []
+    for _t in _reg:
+        if os.path.realpath(_t["path"]) == os.path.realpath(cfg.root) or \
+                not os.path.isdir(_t["path"]):
+            continue
+        _b = worktree.bin_gap(cfg, _t["path"])
+        if _b:
+            _bin_gapped.append((_t["path"], _b))
+    if _bin_gapped:
+        print("  %s %d worktree(s) do not run the main checkout's .showrunner/bin — "
+              "spawn, fork and `showrunner resume <leaf>` link it:"
+              % (YEL + "warn " + OFF, len(_bin_gapped)))
+        for _path, _b in _bin_gapped[:5]:
+            for _line in _b[:3]:
+                print("        %s: %s" % (rel(_path, cfg.root), _line))
+    elif os.path.isdir(os.path.join(cfg.root, worktree.SHOWRUNNER_BIN)) and \
+            any(os.path.realpath(_t["path"]) != os.path.realpath(cfg.root) for _t in _reg):
+        print("  %s every worktree's .showrunner/bin is the main checkout's"
+              % (GRN + "ok   " + OFF))
+
     # HOW MANY CALLS WENT UNCHECKED, because until now nothing downstream ever asked. A guard
     # that fails open says so — correctly — as hook output beside a SUCCESSFUL tool result, and
     # an agent concentrating on something else skims it. The reporter said exactly that about
@@ -1861,6 +1884,8 @@ def cmd_worktree_fork(args):
               "it.\n          Reason: %s (session %r)." % (why, session or ""))
     for line in d.get("injected") or []:
         print("  inject  %s" % line)
+    for line in d.get("provisioned") or []:
+        print("  provision %s" % line)
     for line in d.get("warnings") or []:
         print("  note    %s" % line)
     return 0
@@ -3005,11 +3030,9 @@ def cmd_lock_acquire(args):
     lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
                         announce=eprint)
     if not lock:
-        h = _first_holder(pool)
-        events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
-                                          "held_by": h.get("who"), "held_pid": h.get("pid"),
-                                          "path": "acquire"})
-        eprint("BLOCKED: %r held by pid %s (%s)" % (args.resource, h.get("pid"), h.get("who")))
+        events.emit(cfg, "lock.refused", dict({"resource": args.resource, "who": args.holder,
+                                               "path": "acquire"}, **_refused_fields(pool)))
+        eprint("BLOCKED: %s" % pool.blocked())
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "acquire"})
@@ -3053,12 +3076,18 @@ def cmd_lock_guard(args):
     return 2
 
 
-def _first_holder(pool):
-    """The holder a BLOCKED line names: the first slot somebody holds, else {}."""
-    for _, state, h in pool.states():
-        if state != locks.FREE and h:
-            return h
-    return {}
+def _refused_fields(pool):
+    """The `lock.refused` fields naming who holds the pool: EVERY holder, plus the first.
+
+    `held_by`/`held_pid` stay (the first holder) for readers written against one holder;
+    `holders` lists each one and `capacity` says how many slots there were.
+    """
+    hs = pool.holders()
+    first = hs[0] if hs else {}
+    return {"held_by": first.get("who"), "held_pid": first.get("pid"),
+            "holders": [{"who": h.get("who"), "pid": h.get("pid"), "repo": h.get("repo")}
+                        for h in hs],
+            "capacity": pool.capacity}
 
 
 def _waited_field(wait):
@@ -3080,12 +3109,11 @@ def cmd_lock_run(args):
     lock = pool.acquire(os.getpid(), args.holder, session=_lock_session(args), wait=args.wait,
                         announce=eprint)
     if not lock:
-        h = _first_holder(pool)
-        events.emit(cfg, "lock.refused", {"resource": args.resource, "who": args.holder,
-                                          "held_by": h.get("who"), "held_pid": h.get("pid"),
-                                          "path": "run", "waited": _waited_field(args.wait)})
-        eprint("BLOCKED: %r held by pid %s (%s). One consumer at a time."
-               % (args.resource, h.get("pid"), h.get("who")))
+        events.emit(cfg, "lock.refused", dict({"resource": args.resource, "who": args.holder,
+                                               "path": "run", "waited": _waited_field(args.wait)},
+                                              **_refused_fields(pool)))
+        eprint("BLOCKED: %s.%s" % (pool.blocked(),
+                                   " One consumer at a time." if pool.capacity == 1 else ""))
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "run",
@@ -4089,6 +4117,8 @@ def cmd_resume(args):
                                " (dry run — nothing started)" if args.dry_run else ""))
     print("  leaf     %s — %s (%s)" % (leaf["id"], leaf.get("title", ""), leaf.get("status")))
     print("  worktree %s" % rel(out["worktree"], cfg.root))
+    for _line in out.get("provisioned") or []:
+        print("  provision %s" % _line)
     print("  session  %s" % out["session"])
     print("  model    %s" % (out["model"] or "(inherited)"))
     # ITS OWN DEAD LOCKS, released and named (#108). A Crawler that exited holding a lock left it

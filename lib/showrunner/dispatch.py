@@ -827,6 +827,10 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
     if dry_run:
         return {"session": session_id, "model": model, "cmd": cmd, "launched": False,
                 "worktree": wt}
+    # A tree spawned before `provision_bin` existed has no `.showrunner/bin`; the session
+    # resumes into a verify step that names it, so the link lands first. Idempotent.
+    from . import worktree as _wt
+    provisioned = _wt.provision_bin(cfg, wt)
     srcode_token = crawler_srcode_token(cfg, wt)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
@@ -844,7 +848,8 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
                        resumes=int(entry.get("resumes") or 0) + 1)
     first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)
     return {"session": session_id, "model": model, "cmd": cmd, "pid": proc.pid,
-            "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first}
+            "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first,
+            "provisioned": provisioned}
 
 
 def observed_models(cfg, entry):

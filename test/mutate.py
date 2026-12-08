@@ -873,10 +873,19 @@ TARGETS = [
     ("the UNREADABLE refusal", "locks.Lock.refuse_unreadable", "lib/showrunner/locks.py",
      r"(    def refuse_unreadable\(self, h\):\n)",
      "        return None\n    def _neutered_refuse_unreadable(self, h):\n"),
-    # {} makes every BLOCKED line say "held by pid None", which is a refusal naming nobody.
-    ("who a BLOCKED line names", "cli._first_holder", "lib/showrunner/cli.py",
-     r"(def _first_holder\(pool\):\n)",
-     "    return {}\ndef _neutered_first_holder(pool):\n"),
+    # {} drops every holder from the `lock.refused` event, so a queue view draws nobody waited on.
+    ("who a lock.refused event names", "cli._refused_fields", "lib/showrunner/cli.py",
+     r"(def _refused_fields\(pool\):\n)",
+     "    return {}\ndef _neutered_refused_fields(pool):\n"),
+    # [] makes every BLOCKED line say "held by pid None", which is a refusal naming nobody.
+    ("every holder a BLOCKED line names", "locks.Pool.holders", "lib/showrunner/locks.py",
+     r"(    def holders\(self\):\n)",
+     "        return []\n    def _neutered_holders(self):\n"),
+    # One holder and no capacity is the observed defect: a full capacity-2 pool read as
+    # "one consumer at a time".
+    ("what a BLOCKED line says", "locks.Pool.blocked", "lib/showrunner/locks.py",
+     r"(    def blocked\(self, holders=None\):\n)",
+     "        return '%r held by pid ?' % self.name\n    def _neutered_blocked(self, holders=None):\n"),
     # False makes `--wait 5 cmd` read "5" as the command, in the bare form only.
     ("is this word --wait's seconds", "cli._is_number", "lib/showrunner/cli.py",
      r"(def _is_number\(tok\):\n)",
@@ -1569,6 +1578,49 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(def _undetermined\(readable\):\n)",
      "    return \"\"\ndef _neutered_undetermined(readable):\n"),
+    # THE PROJECT'S OWN BINARY IN A CRAWLER TREE. An always-empty answer is the state that was
+    # reported: spawn succeeds, the record is quiet, and every relative `.showrunner/bin/
+    # showrunner` in verify.yaml fails in the tree — or a fallback runs the suite unlocked.
+    ("the main checkout's .showrunner/bin, linked in", "worktree.provision_bin",
+     "lib/showrunner/worktree.py",
+     r"(def provision_bin\(cfg, tree\):\n)",
+     "    return []\ndef _neutered_provision_bin(cfg, tree):\n"),
+    # NOT VERIFIED: the links land in a repo that does not ignore them, and the Crawler's own
+    # `git add -A` commits links into the main checkout onto its branch.
+    ("linking .showrunner/bin without checking it is ignored", "worktree.provision_bin",
+     "lib/showrunner/worktree.py",
+     r"(    )stageable = unignored\(tree, made\)\.stageable\n",
+     "stageable = []\n"),
+    # "git carried it" for every tree: nothing is linked and doctor says nothing.
+    ("a tracked .showrunner/bin, believed everywhere", "worktree._bin_tracked",
+     "lib/showrunner/worktree.py",
+     r"(def _bin_tracked\(tree\):\n)",
+     "    return True\ndef _neutered_bin_tracked(tree):\n"),
+    ("a hand-made link to the main checkout's bin, recognised", "worktree._links_to_main_bin",
+     "lib/showrunner/worktree.py",
+     r"(def _links_to_main_bin\(cfg, tree\):\n)",
+     "    return False\ndef _neutered_links_to_main_bin(cfg, tree):\n"),
+    ("a hand-made bin link counted as provisioning", "worktree.split_provisioning",
+     "lib/showrunner/worktree.py",
+     r"(        )if p == SHOWRUNNER_BIN and _links_to_main_bin\(cfg, tree\):\n",
+     "if False:\n"),
+    # doctor's half: silence is what a healthy tree and an unchecked tree both look like.
+    ("a tree whose .showrunner/bin is not the main checkout's", "worktree.bin_gap",
+     "lib/showrunner/worktree.py",
+     r"(def bin_gap\(cfg, tree\):\n)",
+     "    return []\ndef _neutered_bin_gap(cfg, tree):\n"),
+    ("doctor reporting a tree's bin gap", "cli.cmd_doctor", "lib/showrunner/cli.py",
+     r"(        )if _b:\n            _bin_gapped\.append\(\(_t\[\"path\"\], _b\)\)\n",
+     "pass\n"),
+    ("spawn linking .showrunner/bin", "worktree.spawn", "lib/showrunner/worktree.py",
+     r"(    )provisioned \+= provision_bin\(cfg, path\)\n",
+     "pass\n"),
+    ("fork linking .showrunner/bin", "lease.fork", "lib/showrunner/lease.py",
+     r"(    )provisioned = list\(provisioned\) \+ W\.provision_bin\(cfg, path\)\n",
+     "provisioned = list(provisioned)\n"),
+    ("resume linking .showrunner/bin", "dispatch.resume", "lib/showrunner/dispatch.py",
+     r"(    )provisioned = _wt\.provision_bin\(cfg, wt\)\n",
+     "provisioned = []\n"),
     ("which status lines are spawn's own provisioning", "worktree.split_provisioning",
      "lib/showrunner/worktree.py",
      r"(def split_provisioning\(cfg, tree, lines, fingerprint=None\):\n)",
