@@ -215,6 +215,19 @@ and since when, again only when the holders change, and one line when it acquire
 waited. It works from a Crawler's worktree and from a repo whose config declares no resources.
 `lock status` lists `suite` with its slots and holders.
 
+Inside a Crawler's tree, `.showrunner/bin/showrunner` works the same as in the main checkout, so a
+verify line can call it by that relative path. `.showrunner/bin` is gitignored and `git worktree
+add` carries tracked files only, so `spawn`, `worktree fork` and `resume` create a real
+`.showrunner/bin/` directory in the tree holding one symlink per entry of the main checkout's,
+always the main checkout's, even for a lead's children. A symlink rather than a copy because the
+entrypoint finds its library beside its realpath; per entry rather than one link for the
+directory because the `bin/` ignore rule matches directories only, and a linked directory would
+be committed by the Crawler's `git add -A`. The links are ignored, so `gc` and the close checks do
+not count them as work. A repo that does not ignore `.showrunner/bin` gets no links and a
+`NOT PROVISIONED` line in the spawn report saying why; a main checkout with no `.showrunner/bin`
+(a clone of showrunner itself) gets nothing linked, and the report says so. `doctor` warns about a
+tree whose links are missing or resolve anywhere else.
+
 Override it like any resource, in the project or the user-level config:
 `{"name": "suite", "capacity": 3}` keeps the machine scope and changes only the capacity. A project
 `resources` list replaces the user's wholesale, so a project that configures resources and wants a

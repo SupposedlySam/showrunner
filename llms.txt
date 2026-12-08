@@ -1821,6 +1821,17 @@ went quiet is waiting, not hung. Any resource can take `"capacity": N` (N slots,
 live-PID lock) and `"scope": "machine"`; `suite` has no match patterns, so it changes no lane,
 guard or collision decision in a repo that does not declare it with patterns.
 
+**`.showrunner/bin/showrunner` works in your tree the same as in the main checkout**, so a
+verify line that names it by that relative path runs here too. It is gitignored and `git worktree
+add` carries tracked files only, so `spawn`, `worktree fork` and `resume` link it in: a real
+`.showrunner/bin/` directory holding one symlink per entry of the MAIN checkout's (a lead's
+children link to the main checkout too, never to the lead's tree). Per entry, because the `bin/`
+ignore rule matches directories only and a symlinked directory would be committed by your
+`git add -A`; a symlink, because the entrypoint finds its library beside its realpath. The links are
+ignored, so they are not your work. A repo that does not ignore `.showrunner/bin` gets no links and a
+`NOT PROVISIONED` line in the spawn report; a main checkout without `.showrunner/bin` gets nothing,
+and the report says so. `doctor` warns about a tree whose links are missing or point elsewhere.
+
 **6. If a shared-state gate refuses you, wait or escalate. Never bypass.** Your worktree isolates
 tracked files and nothing else — the harness's state directory, lock paths and caches are shared, so a
 gate may be reporting on a tree you do not own. `--no-verify` starts looking reasonable exactly when

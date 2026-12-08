@@ -1746,6 +1746,7 @@ def fork(cfg, tree, session, base=None, name=None):
     path = W.create(cfg, name, "showrunner/%s" % name, base)
     injected, problems = W.inject(cfg, path)
     provisioned, hp, hw = harness.provision(cfg, path)
+    provisioned = list(provisioned) + W.provision_bin(cfg, path)
     if hp and harness.spec(cfg)["require"]:
         W.remove(cfg, name, force=True)
         git(["branch", "-D", "showrunner/%s" % name], cwd=cfg.root)

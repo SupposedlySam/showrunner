@@ -753,6 +753,29 @@ def cmd_doctor(args):
             for _line in _g[:3]:
                 print("        %s: %s" % (rel(_path, cfg.root), _line))
 
+    # THE PROJECT'S OWN BINARY IN EACH TREE. spawn, fork and resume link the main checkout's
+    # `.showrunner/bin/*` in; a tree made before that, or by hand, has none — and a verify line
+    # naming `.showrunner/bin/showrunner` fails there, or a script that falls back runs UNLOCKED.
+    _bin_gapped = []
+    for _t in _reg:
+        if os.path.realpath(_t["path"]) == os.path.realpath(cfg.root) or \
+                not os.path.isdir(_t["path"]):
+            continue
+        _b = worktree.bin_gap(cfg, _t["path"])
+        if _b:
+            _bin_gapped.append((_t["path"], _b))
+    if _bin_gapped:
+        print("  %s %d worktree(s) do not run the main checkout's .showrunner/bin — "
+              "spawn, fork and `showrunner resume <leaf>` link it:"
+              % (YEL + "warn " + OFF, len(_bin_gapped)))
+        for _path, _b in _bin_gapped[:5]:
+            for _line in _b[:3]:
+                print("        %s: %s" % (rel(_path, cfg.root), _line))
+    elif os.path.isdir(os.path.join(cfg.root, worktree.SHOWRUNNER_BIN)) and \
+            any(os.path.realpath(_t["path"]) != os.path.realpath(cfg.root) for _t in _reg):
+        print("  %s every worktree's .showrunner/bin is the main checkout's"
+              % (GRN + "ok   " + OFF))
+
     # HOW MANY CALLS WENT UNCHECKED, because until now nothing downstream ever asked. A guard
     # that fails open says so — correctly — as hook output beside a SUCCESSFUL tool result, and
     # an agent concentrating on something else skims it. The reporter said exactly that about
@@ -1840,6 +1863,8 @@ def cmd_worktree_fork(args):
               "it.\n          Reason: %s (session %r)." % (why, session or ""))
     for line in d.get("injected") or []:
         print("  inject  %s" % line)
+    for line in d.get("provisioned") or []:
+        print("  provision %s" % line)
     for line in d.get("warnings") or []:
         print("  note    %s" % line)
     return 0
@@ -4068,6 +4093,8 @@ def cmd_resume(args):
                                " (dry run — nothing started)" if args.dry_run else ""))
     print("  leaf     %s — %s (%s)" % (leaf["id"], leaf.get("title", ""), leaf.get("status")))
     print("  worktree %s" % rel(out["worktree"], cfg.root))
+    for _line in out.get("provisioned") or []:
+        print("  provision %s" % _line)
     print("  session  %s" % out["session"])
     print("  model    %s" % (out["model"] or "(inherited)"))
     # ITS OWN DEAD LOCKS, released and named (#108). A Crawler that exited holding a lock left it
