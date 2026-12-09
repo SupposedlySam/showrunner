@@ -21015,6 +21015,48 @@ def test_integrate_reclaim_names_the_base_it_judged():
     ok("...and nothing in the run reports the base as None", "None" not in both, both[-1200:])
 
 
+
+def test_a_parked_leafs_why_states_its_park_reason():
+    group("A parked leaf's why states the reason it recorded, not a usage limit (#126)")
+    if not have("git"):
+        skip("the park-reason group", "git is not installed")
+        return
+    # THE REAL reconcile, not a stand-in finding: the defect was a field nobody read, and a
+    # mocked finding would carry whatever the test put in it. The Crawler is DEAD (its pid has
+    # exited), so no harness is needed to judge it and the parked branch is what decides.
+    cfg = make_repo()
+    g = new_graph(cfg)
+    reason = "first turn failed: API Error: 529 overloaded_error"
+    for lid, why in (("pr1", reason), ("pr2", "")):
+        rec = worktree.spawn(cfg, g.show(g.add("parked work " + lid, leaf_id=lid)), actor=lid)
+        dead = DeadPid().pid
+        campaign.record_spawn(cfg, rec, pid=dead)
+        g.claim(lid, lid, pid=dead)
+        g.park(lid, why)
+    got = {c["leaf"]: c["why"] for c in campaign.waiting(cfg, g, record=False)[1]["parked_crawlers"]}
+    ok("the parked Crawler with a recorded reason is listed as parked", "pr1" in got, got)
+    ok("...and its why carries that reason", reason in got.get("pr1", ""), got)
+    ok("...and still says it is accounted for and its claim survives",
+       "accounted for" in got.get("pr1", "") and "claim survives" in got.get("pr1", ""), got)
+    ok("...and does not claim a usage limit it never recorded",
+       "usage limit" not in got.get("pr1", ""), got)
+    # THE COMPANION: an empty reason (`park --reason ""`), so none recorded. It must still be listed, still accounted for, and
+    # name no cause at all — the old text invented one.
+    ok("a parked Crawler with NO reason is still listed as parked", "pr2" in got, got)
+    ok("...and its why says no reason was recorded and names no usage limit",
+       "no reason recorded" in got.get("pr2", "") and "usage limit" not in got.get("pr2", ""),
+       got)
+    ok("...and still says its claim survives", "claim survives" in got.get("pr2", ""), got)
+    # reconcile's own verdict, which `reconcile` prints, follows the same reason.
+    verdicts = {f["leaf"]: f.get("verdict") for f in campaign.reconcile(cfg, g, record=False)}
+    ok("reconcile's verdict for the parked leaf states its recorded reason",
+       reason in (verdicts.get("pr1") or "") and "usage limit" not in (verdicts.get("pr1") or ""),
+       verdicts)
+    ok("...and for the leaf with no reason names no usage limit",
+       "usage limit" not in (verdicts.get("pr2") or "") and "PARKED" in (verdicts.get("pr2") or ""),
+       verdicts)
+
+
 def test_a_crawler_parked_on_its_own_waiter_is_waiting():
     group("A Crawler parked with --watcher-pid counts as waiting only while its waiter lives (#121)")
     if not have("git"):
@@ -21064,6 +21106,7 @@ def test_a_crawler_parked_on_its_own_waiter_is_waiting():
 
     def judge():
         finding[0]["parked"] = bool(g.show("cw1").get("parked"))
+        finding[0]["park_reason"] = g.show("cw1").get("park_reason") or ""
         campaign.reconcile = lambda *a, **k: finding
         try:
             return campaign.waiting(cfg, g, record=False)[1]
@@ -21088,7 +21131,7 @@ def test_a_crawler_parked_on_its_own_waiter_is_waiting():
        ([c["leaf"] for c in d["parked_crawlers"]], d["blocked_crawlers"]), (["cw1"], []))
     eq("...with today's reason, and no watcher", [(c["why"], c.get("watcher_pid"))
                                                   for c in d["parked_crawlers"]],
-       [("parked at a usage limit — not dead, and its claim survives", None)])
+       [("parked — usage limit — accounted for, not dead, and its claim survives", None)])
     ok("...and its own gate lets its turn end", own_gate()[0] is True, own_gate())
 
     # THE CLI'S REFUSALS: a pid that proves nothing is not recorded.
@@ -28493,6 +28536,7 @@ def main():
                test_guards_anchor_off_cwd,
                test_waiting, test_a_lead_park_counts_only_while_its_watcher_lives,
                test_a_crawler_parked_on_its_own_waiter_is_waiting,
+               test_a_parked_leafs_why_states_its_park_reason,
                test_a_lead_park_until_counts_only_before_its_deadline,
                test_work_since_block,
                test_unconfigured_checks,

@@ -1597,7 +1597,7 @@ def cmd_park(args):
               "and the watchdog keeps ringing. Re-park with --watcher-pid <pid> to name the "
               "process that will wake you, or --until <when> for a scheduled slot." % args.id)
     else:
-        print("parked %s — the claim survives; a Crawler at a usage limit is not dead." % args.id)
+        print("parked %s — the claim survives; a parked Crawler is accounted for, not dead." % args.id)
     return 0
 
 
