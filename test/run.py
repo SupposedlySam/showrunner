@@ -7609,17 +7609,19 @@ def test_a_crawler_that_dies_on_its_first_turn():
         time.sleep(0.05)
     st = run("status").stdout
     line = next((ln for ln in st.splitlines() if " F2 " in ln), "")
-    ok("status calls the leaf DEAD rather than claimed", line.strip().startswith("dead"), st)
-    ok("...with its log's last error line and the resume remedy",
-       API.rstrip(".") in st and "showrunner resume F2" in st, st)
+    ok("status calls the leaf EXITED rather than claimed", line.strip().startswith("exited"), st)
+    ok("...saying it exited without closing, with its log's last error line and the resume "
+       "remedy", "exited without closing" in st and API.rstrip(".") in st
+       and "showrunner resume F2" in st, st)
     line1 = next((ln for ln in st.splitlines() if " F1 " in ln), "")
     ok("...and the PARKED leaf is not called dead — a park is a deliberate pause",
        line1.strip().startswith("parked"), st)
     ok("...and the dead leaf is not ALSO counted as a stale claim steering to `reap`",
        "stale claim" not in st, st)
     rc = run("reconcile").stdout
-    ok("reconcile says DEAD, with the error line and the resume remedy",
-       "DEAD — leaf F2" in rc and API.rstrip(".") in rc and "showrunner resume F2" in rc, rc)
+    ok("reconcile says EXITED WITHOUT CLOSING, with the error line and the resume remedy",
+       "EXITED WITHOUT CLOSING — leaf F2" in rc and API.rstrip(".") in rc
+       and "showrunner resume F2" in rc, rc)
     ok("...and no longer claims the dead Crawler's pid is alive",
        "The pid is alive" not in rc, rc)
 
@@ -7656,7 +7658,7 @@ def test_a_crawler_that_dies_on_its_first_turn():
         out = buf.getvalue()
         harmless = next((ln for ln in out.splitlines() if "Harmless" in ln), "")
         ok("the printed reconcile does not count the dead Crawler as harmless",
-           "me-f2" not in harmless and "DEAD — leaf F2" in out, out)
+           "me-f2" not in harmless and "EXITED WITHOUT CLOSING — leaf F2" in out, out)
         ok("...and still summarises the parked one as idle drift — the companion that shows the "
            "summary line is produced at all", "me-f1" in harmless, out)
     finally:
@@ -25992,8 +25994,11 @@ def test_the_crawler_waker():
         cwd=cfg.root, stdin=subprocess.DEVNULL).returncode, 0)
 
     fresh_repo = make_repo()
+    # A SESSION OF ITS OWN: the suite runs inside a real session whose id other groups'
+    # `spawn --launch` recorded in the dispatched index, and those campaigns are not "nothing".
     once = subprocess.run([sys.executable, exe, "crawler-waker", "--once"], capture_output=True,
-                          text=True, cwd=fresh_repo.root, stdin=subprocess.DEVNULL)
+                          text=True, cwd=fresh_repo.root, stdin=subprocess.DEVNULL,
+                          env=dict(os.environ, SHOWRUNNER_SESSION="cw-fresh-%d" % os.getpid()))
     ok("`crawler-waker --once` with nothing dispatched says so, out loud, and exits 0",
        once.returncode == 0 and "nothing to ring" in once.stdout, (once.returncode, once.stdout))
     subprocess.run([sys.executable, exe, "worktree", "register"], capture_output=True, text=True,
@@ -26180,6 +26185,201 @@ def test_a_clean_close_rings_the_lead():
                         "reason": "the premise was wrong"}, 180)
     ok("a non-`closed` outcome says to read why, not to integrate",
        "refuted" in txt and "integrate" not in txt and "show L" in txt, txt)
+
+
+RESULT_API = ('{"type":"result","subtype":"error_during_execution","is_error":true,'
+              '"terminal_reason":"api_error","result":"API Error: EPROTO: The TLS handshake '
+              'failed   while   connecting","session_id":"s"}')
+
+
+def _fake_say_chat():
+    """A chat CLI that logs every call (argv, stdin, the session it posts as) and exits $RC."""
+    d = tmpdir("exitchat")
+    log = os.path.join(d, "say.log")
+    cli = os.path.join(d, "chat")
+    with open(cli, "w") as fh:
+        fh.write("#!%s\n" % sys.executable + textwrap.dedent('''
+            import json, os, sys
+            with open(%r, "a") as f:
+                f.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(),
+                                    "cwd": os.getcwd()}) + "\\n")
+            sys.exit(int(os.environ.get("FAKE_SAY_RC") or 0))
+            ''' % log))
+    os.chmod(cli, 0o755)
+
+    def calls():
+        try:
+            with open(log) as fh:
+                return [json.loads(x) for x in fh if x.strip()]
+        except OSError:
+            return []
+    return cli, calls
+
+
+def test_a_crawler_that_exits_without_closing_is_told():
+    group("a launched Crawler whose process exits with its leaf open: one room message naming "
+          "how it ended and the resume command, once per exit; status says exited (#125)")
+    if not have("git"):
+        skip("the exited-Crawler group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    cfg, g, rec, tp = _crawler_fixture("X1", pid=gone.pid)
+    c = rec["crawler"]
+    cli, calls = _fake_say_chat()
+    cfg.data["dispatch"] = {"chat": {"enabled": True, "cli": cli, "channel_prefix": "sr"}}
+    campaign.set_state(cfg, c, "running", channel="sr_" + c, pid_started="Mon Dec  1 00:00:00 2026")
+    scratch = cfg.abspath(rec["scratch"])
+    os.makedirs(scratch, exist_ok=True)
+    slog = os.path.join(scratch, "session.log")
+    with open(slog, "w") as fh:
+        fh.write('{"type":"system","subtype":"init"}\n' + RESULT_API + "\n")
+    clock = [float(time.time())]
+
+    def drive(budget=60):
+        cfg.data["crawler_waker"] = {"quiet_sec": 180, "poll_sec": 20, "budget_sec": budget}
+        return CW.run(cfg, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                      now=lambda: clock[0])
+
+    entry = _entry(cfg, None, "X1")
+    ended = dispatch.exit_result(cfg, entry)
+    eq("exit_result reads the LAST result line's terminal_reason, result (whitespace folded) "
+       "and is_error, and calls api_error retryable",
+       ended, {"terminal_reason": "api_error", "is_error": True, "retryable": True,
+               "source": "result line",
+               "result": "API Error: EPROTO: The TLS handshake failed while connecting"})
+    ok_, detail = campaign.waiting(cfg, g, record=False)
+    x = detail["exited_crawlers"]
+    ok("`waiting` lists the Crawler as EXITED, with the reason and its exit key, and is not "
+       "waiting", len(x) == 1 and x[0]["leaf"] == "X1" and "api_error" in x[0]["why"]
+       and x[0]["key"] == campaign.exit_key(entry) and not ok_, detail)
+
+    code, text = drive()
+    said = calls()
+    eq("the waker posts ONE room message and, the room being the wake, does not also ring",
+       (len(said), code), (1, 0))
+    msg = said[0] if said else {}
+    ok("...in the Crawler's room, AS the Crawler, to the orchestrator, from its tree",
+       msg.get("argv", [])[:4] == ["say", "sr_" + c, "--as", c]
+       and dispatch.orchestrator_identity(cfg) in msg.get("argv", [])
+       and os.path.realpath(msg.get("cwd", "")) == os.path.realpath(cfg.abspath(rec["worktree"])),
+       msg)
+    body = msg.get("stdin", "")
+    ok("...naming the leaf, that it exited without closing, the terminal_reason and result, "
+       "that it is retryable, and the exact resume command",
+       "X1" in body and "EXITED WITHOUT CLOSING" in body and "api_error: API Error: EPROTO" in body
+       and "Retryable" in body and "`showrunner resume X1`" in body, body)
+    ok("...and records the exit as told, under its key",
+       campaign.exit_key(entry) in (CW.load_state(cfg).get("rung") or []),
+       CW.load_state(cfg).get("rung"))
+    eq("a second waker over the same exit sends nothing and rings nothing",
+       (drive(), len(calls())), ((0, ""), 1))
+
+    st = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "status"],
+                        capture_output=True, text=True, cwd=cfg.root,
+                        env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL).stdout
+    line = next((ln for ln in st.splitlines() if " X1 " in ln), "")
+    ok("`status` marks the leaf `exited`, not a live-looking claim",
+       line.strip().startswith("exited"), st)
+    ok("...and says exited without closing, with the reason and the resume command",
+       "exited without closing" in st and "api_error: API Error: EPROTO" in st
+       and "(retryable)" in st and "showrunner resume X1" in st, st)
+
+    # A NEW EXIT (a resume recorded a new pid start) is told again; with the room unable to carry
+    # it, the waker RINGS instead, and the ring says what the message would have.
+    campaign.set_state(cfg, c, "running", pid_started="Tue Dec  2 00:00:00 2026")
+    os.environ["FAKE_SAY_RC"] = "1"
+    try:
+        code, text = drive()
+    finally:
+        os.environ.pop("FAKE_SAY_RC", None)
+    ok("a NEW exit of the same Crawler whose room post fails RINGS, naming the leaf, the reason "
+       "and the resume command", code == 2 and "EXITED WITHOUT CLOSING" in text
+       and "api_error" in text and "It is retryable" in text and "showrunner resume X1" in text,
+       (code, text))
+    eq("...after trying the room exactly once", len(calls()), 2)
+
+    # NO RESULT LINE: said as such, resume named, not called retryable.
+    with open(slog, "w") as fh:
+        fh.write("")
+    campaign.set_state(cfg, c, "running", pid_started="Wed Dec  3 00:00:00 2026")
+    code, text = drive()
+    body = (calls()[-1] if len(calls()) == 3 else {}).get("stdin", "")
+    ok("an exit with NO result line posts one message saying so, naming resume and NOT calling "
+       "itself retryable", code == 0 and len(calls()) == 3 and "no result line" in body
+       and "showrunner resume X1" in body and "etryable" not in body, (code, calls()[-1:]))
+    st = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "status"],
+                        capture_output=True, text=True, cwd=cfg.root,
+                        env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL).stdout
+    ok("...and `status` says exited without closing, ended: no result line",
+       "exited without closing" in st and "ended: no result line" in st, st)
+    rc = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "reconcile"],
+                        capture_output=True, text=True, cwd=cfg.root,
+                        env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL).stdout
+    ok("...and `reconcile` says EXITED WITHOUT CLOSING with the same reason and remedy",
+       "EXITED WITHOUT CLOSING — leaf X1" in rc and "Ended: no result line" in rc
+       and "showrunner resume X1" in rc, rc)
+
+    # A PLAIN-TEXT LOG (the default output): the last error line, an API Error read as retryable.
+    with open(slog, "w") as fh:
+        fh.write("working\nAPI Error: 529 overloaded\n")
+    eq("with no result line, exit_result falls back to the log's last error line",
+       dispatch.exit_result(cfg, entry), {"terminal_reason": None, "is_error": True,
+                                          "retryable": True, "source": "error line",
+                                          "result": "API Error: 529 overloaded"})
+    with open(slog, "w") as fh:
+        fh.write(RESULT_API + "\n" + '{"type":"result","terminal_reason":"max_turns",'
+                 '"is_error":false,"result":"done"}\n')
+    r = dispatch.exit_result(cfg, entry)
+    ok("the LAST result line wins, and a reason other than api_error is not retryable",
+       r["terminal_reason"] == "max_turns" and r["retryable"] is False
+       and "(retryable)" not in dispatch.exit_summary(r), r)
+    with open(slog, "w") as fh:
+        fh.write(RESULT_API + "\nresumed run\n")
+    r = dispatch.exit_result(cfg, dict(entry, log_offset=len(RESULT_API) + 1))
+    eq("a previous run's result line, before this run's log_offset, is not quoted",
+       r["source"], "no result line")
+    eq("...and with no log at all, the answer is 'no result line', never a healthy exit",
+       dispatch.exit_summary(dispatch.exit_result(cfg, {"scratch": "no/such/scratch"})),
+       "no result line")
+
+    # THE NON-EVENTS, each beside the case where it happens.
+    real_live = campaign.live
+    campaign.live = lambda e: True if e.get("crawler") == c else real_live(e)
+    try:
+        campaign.set_state(cfg, c, "running", pid_started="Thu Dec  4 00:00:00 2026")
+        d_live = campaign.waiting(cfg, g, record=False)[1]
+        n = len(calls())
+        code, _t = drive()
+        eq("a LIVE Crawler is not listed as exited and is told nothing",
+           (d_live["exited_crawlers"], code, len(calls())), ([], 0, n))
+
+        # ...and the same Crawler dying UNDER the waker is told at once.
+        seen = []
+
+        def dies(s):
+            clock[0] += s
+            if not seen:
+                seen.append(1)
+                campaign.live = real_live
+        cfg.data["crawler_waker"] = {"quiet_sec": 180, "poll_sec": 20, "budget_sec": 60}
+        code, _t = CW.run(cfg, sleep=dies, now=lambda: clock[0])
+        eq("a Crawler whose process ends while the waker watches is told, once",
+           (code, len(calls())), (0, n + 1))
+    finally:
+        campaign.live = real_live
+    campaign.set_state(cfg, c, "running", pid_started="Fri Dec  5 00:00:00 2026")
+    g.db.execute("UPDATE leaves SET status='closed' WHERE id='X1'")
+    g.db.commit()
+    n = len(calls())
+    eq("a CLOSED leaf whose Crawler is gone is not exited, and nothing is posted",
+       (campaign.waiting(cfg, g, record=False)[1]["exited_crawlers"], drive()[0], len(calls())),
+       ([], 0, n))
+    txt = CW.wake_text({"kind": "exited", "crawler": "c", "leaf": "L", "why": "no result line",
+                        "ended": {"retryable": False}}, 180)
+    ok("the ring for a non-retryable exit names resume without calling it retryable",
+       "showrunner resume L" in txt and "etryable" not in txt, txt)
 
 
 def test_a_waker_watches_the_campaigns_its_session_dispatched_into():
@@ -28223,7 +28423,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

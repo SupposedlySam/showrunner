@@ -143,6 +143,13 @@ Crawler, by `waiting`'s own classification:
 * was STOOD DOWN by game_loop after repeated refusals and let stop with its leaf open (after the
   window, or at once if its process has exited);
 * is STALLED;
+* EXITED WITHOUT CLOSING: launched, its process gone (pid plus start time), its leaf still
+  in_progress and not parked, and no stand-down. A dead process cannot post, so the waker posts
+  in the Crawler's room as the Crawler: the leaf, how the run ended (the last `"type": "result"`
+  line's `terminal_reason` and `result`, else the log's last error line, else "no result
+  line"), and `showrunner resume <leaf>`, called retryable for an `api_error`. That message is
+  the wake, as a close's is; with no room or a failed post it rings instead. Once per exit, not
+  per poll, and also for an exit that happened during your turn;
 * CLOSED its leaf, and the branch is not integrated. Read from the journal's `leaf.closed` line,
   only when the journal grew, so it adds nothing per poll while a Crawler works. The wake names
   the leaf, the first line of the close reason, and `showrunner integrate --only <leaf>` (a
@@ -358,8 +365,11 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # the line is printed, the leaf parked with it as the reason, exit 2. Output = producing.
 # Neither within the bound = "still running", exit 0 — a slow start is not a failure.
 #
-# A DEAD HOLDER (leaf in_progress, launched Crawler's process gone) is `dead` in `status`
-# and DEAD in `reconcile`, each with the log's last error line and `showrunner resume <id>`.
+# A DEAD HOLDER (leaf in_progress, launched Crawler's process gone) EXITED WITHOUT CLOSING:
+# `exited` in `status` and EXITED WITHOUT CLOSING in `reconcile`, each with how the run ended
+# (last result line's terminal_reason: result, else last error line, else "no result line";
+# api_error is "(retryable)") and `showrunner resume <id>`. `waiting --porcelain` lists it
+# under `exited_crawlers` (not waiting), and the Crawler waker posts it once in its room.
 # It is never "harness drifted (idle) ... Harmless" — that is for closed or parked leaves.
 #
 # A LEAF WHOSE ESTIMATE COLLIDES WITH A LIVE CLAIM IS REFUSED (exit 3). The estimate is

@@ -566,7 +566,10 @@ def is_dead_holder(entry, leaf_status, parked):
 
 
 def dead_holders(cfg, leaves):
-    """{leaf id: {crawler, pid, error}} for the in_progress leaves whose Crawler is dead."""
+    """{leaf id: {crawler, pid, error, ended}} for the in_progress leaves whose Crawler is dead.
+
+    `ended` is `dispatch.exit_result`: how its last run ended, by the CLI's own result line
+    when the log has one (#125)."""
     from . import dispatch as _dispatch
     latest = latest_by_leaf(load(cfg).get("crawlers", []))
     out = {}
@@ -574,8 +577,29 @@ def dead_holders(cfg, leaves):
         e = latest.get(leaf["id"])
         if e and is_dead_holder(e, leaf.get("status"), leaf.get("parked")):
             out[leaf["id"]] = {"crawler": e.get("crawler"), "pid": e.get("pid"),
-                               "error": _dispatch.log_error(cfg, e)}
+                               "error": _dispatch.log_error(cfg, e),
+                               "ended": _dispatch.exit_result(cfg, e)}
     return out
+
+
+def exit_key(entry):
+    """ONE EXIT of one Crawler: its pid and that pid's start time. A resume records a new pair,
+    so the next exit is a new one; the same exit seen by every poll and every waker is one."""
+    return "exited|%s|%s|%s" % (entry.get("crawler"), entry.get("pid"), entry.get("pid_started"))
+
+
+def _dead_holder(cfg, entry, f, latest):
+    """A DEAD HOLDER (#125): the latest Crawler on its leaf, launched, its process gone, its
+    leaf still in_progress and not parked, and NOT a stand-down — that one is reported as
+    blocked. {error, ended, summary, remedy, key} or None. One log read, for dead holders only."""
+    if (latest.get(entry.get("leaf")) is not entry or f.get("blocked")
+            or not is_dead_holder(entry, f.get("leaf_status"), f.get("parked"))):
+        return None
+    from . import dispatch as _dispatch
+    ended = _dispatch.exit_result(cfg, entry)
+    return {"error": _dispatch.log_error(cfg, entry), "ended": ended,
+            "summary": _dispatch.exit_summary(ended), "key": exit_key(entry),
+            "remedy": _dispatch.resume_command(entry.get("leaf"))}
 
 
 def tree_bytes(path):
@@ -1001,7 +1025,9 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
             # Crawler the campaign ever had. The keys are left ABSENT on purpose — see the
             # docstring — so reading one is a KeyError rather than a quiet wrong answer.
             f["scratch_files"] = []
-            findings.append(_shallow_tail(cfg, graph, entry, f, wt, record))
+            f = _shallow_tail(cfg, graph, entry, f, wt, record)
+            f["dead_holder"] = _dead_holder(cfg, entry, f, _latest)
+            findings.append(f)
             continue
         f["scratch_files"] = []
         f["uncommitted"] = []
@@ -1070,11 +1096,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         # says ABANDONED for this case and `reap` keys on that. What it did not say is WHY it
         # died, nor that `resume` is the remedy — and when the tree was also harness-drifted it
         # said "harmless", which is the line that let two first-turn deaths sit for hours.
-        f["dead_holder"] = None
-        if (_latest.get(entry.get("leaf")) is entry and not f["blocked"]
-                and is_dead_holder(entry, f["leaf_status"], f["parked"])):
-            f["dead_holder"] = {"error": _dispatch.log_error(cfg, entry),
-                                "remedy": "`showrunner resume %s`" % entry.get("leaf")}
+        f["dead_holder"] = _dead_holder(cfg, entry, f, _latest)
         if f["harness"] == "drifted" and (f["alive"] or f["blocked"]):
             # Louder than LIVE: this tree's gate is answering a different question than the
             # orchestrator's, so anything it certifies means less than it appears to.
@@ -1933,7 +1955,7 @@ def waiting(cfg, graph, base="HEAD", record=True):
     is the record of verdicts the watchdog acted on, and a host or a viewer asking out of
     curiosity would inflate it. `detail["journal"]` then says "not recorded".
     """
-    live, parked, blocked, stalled = [], [], [], []
+    live, parked, blocked, stalled, exited = [], [], [], [], []
     leads, unwatched = [], []
     crawler_leaves = set()
     # STALLED IS NOT WAITING (#101). `stalled_claims` already knows a live session whose
@@ -2043,6 +2065,14 @@ def waiting(cfg, graph, base="HEAD", record=True):
                             "why": _why + ("; last action: %s" % _last if _last else "")})
         elif f["alive"]:
             live.append({"crawler": f["crawler"], "leaf": f["leaf"], "branch": f["branch"]})
+        elif f.get("dead_holder"):
+            # EXITED WITHOUT CLOSING (#125): not waiting — nothing is left to wait on — and not
+            # blocked, since no harness refused it. Listed so the waker, which reads only this
+            # classification, can tell the lead; the verdict above does not change.
+            _d = f["dead_holder"]
+            exited.append({"crawler": f["crawler"], "leaf": f["leaf"], "pid": f.get("pid"),
+                           "key": _d["key"], "ended": _d["ended"], "why": _d["summary"],
+                           "remedy": _d["remedy"]})
 
     # A LEAF THE LEAD CLAIMED AND PARKED ITSELF (#114): no Crawler record names it, so the loop
     # above never saw it. It counts only while the watcher it recorded is alive and the deadline
@@ -2075,6 +2105,7 @@ def waiting(cfg, graph, base="HEAD", record=True):
         "parked_crawlers": parked,
         "blocked_crawlers": blocked,
         "stalled_crawlers": stalled,
+        "exited_crawlers": exited,
         "parked_leads": leads,
         "unwatched_leads": unwatched,
         "basis": "a live owning PID recorded at spawn, an explicit park, or a lead's park "
@@ -2103,6 +2134,7 @@ def waiting(cfg, graph, base="HEAD", record=True):
                 "parked": len(parked),
                 "blocked": len(blocked),
                 "stalled": len(stalled),
+                "exited": len(exited),
                 "parked_leads": len(leads),
                 "unwatched_leads": len(unwatched),
                 "leaves": [c["leaf"] for c in live + parked + leads],

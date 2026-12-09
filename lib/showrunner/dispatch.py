@@ -784,7 +784,8 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     # `pid_started` is what makes this pid checkable days later (#88): a pid alone names a slot
     # the OS will hand to somebody else, and `reap` acts on it.
     campaign.set_state(cfg, record["crawler"], "running", pid=proc.pid, dispatched_at=now(),
-                       pid_started=process_started(proc.pid), restricted=record.get("restricted"))
+                       pid_started=process_started(proc.pid), restricted=record.get("restricted"),
+                       log_offset=offset)
     first = confirm_first_turn(cfg, record["crawler"], proc, log, offset)
     return {"session": session_id, "model": model,
             "channel": channel if (chat_ok and _joined) else None,
@@ -845,7 +846,7 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, dispatched_at=now(),
                        pid_started=process_started(proc.pid), resumed_at=now(),
-                       resumes=int(entry.get("resumes") or 0) + 1)
+                       resumes=int(entry.get("resumes") or 0) + 1, log_offset=offset)
     first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)
     return {"session": session_id, "model": model, "cmd": cmd, "pid": proc.pid,
             "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first,
@@ -1014,6 +1015,14 @@ def announce_finished(cfg, entry, outcome, reason=None):
     keys membership to the session, and posting from the orchestrator's would be the orchestrator
     talking to itself. Never raises: a close must not fail over a notice.
     """
+    first = ((reason or "").strip().splitlines() or [""])[0][:200]
+    return say_as_crawler(cfg, entry, "%s: leaf %s %s%s\n" % (
+        entry.get("crawler"), entry.get("leaf", "?"), outcome, (" — " + first) if first else ""))
+
+
+def say_as_crawler(cfg, entry, text):
+    """Post `text` in the Crawler's room as the Crawler, to the orchestrator. (ok, detail).
+    Never raises."""
     channel = entry.get("channel")
     if not channel:
         return False, "no room"
@@ -1024,15 +1033,11 @@ def announce_finished(cfg, entry, outcome, reason=None):
     session = entry.get("session")
     if not session or not wt or not os.path.isdir(wt):
         return False, "no Crawler session or tree to post from"
-    first = ((reason or "").strip().splitlines() or [""])[0][:200]
-    text = "%s: leaf %s %s%s\n" % (entry.get("crawler"), entry.get("leaf", "?"), outcome,
-                                   (" — " + first) if first else "")
-    env = crawler_env(wt, session)
     try:
         p = subprocess.run([cli, "say", channel, "--as", entry["crawler"],
                             "--to", orchestrator_identity(cfg), "--file", "-"],
                            input=text, capture_output=True, text=True, timeout=60, cwd=wt,
-                           env=env)
+                           env=crawler_env(wt, session))
     except (OSError, subprocess.SubprocessError) as exc:            # noqa: BLE001
         return False, "could not post: %s" % exc
     if p.returncode != 0:
@@ -1145,6 +1150,100 @@ def log_error(cfg, entry):
             return last_error_line(fh.read()[-8000:])
     except OSError:
         return None
+
+
+RETRYABLE_REASONS = ("api_error",)
+EXIT_TAIL_BYTES = 65536
+
+
+def exit_result(cfg, entry):
+    """How a Crawler's LAST run ended, read from its session.log (#125). Never raises.
+
+    {"terminal_reason", "result", "is_error", "retryable", "source"}, where `source` says what
+    the answer rests on:
+
+    * "result line" — the last JSON line with `"type": "result"`, which `claude -p` writes when
+      `dispatch.claude_args` asks for `--output-format json` or `stream-json`. Its
+      `terminal_reason` and `result` are the CLI's own account of the end.
+    * "error line" — no result line, but the log's last API-error-shaped line (`log_error`'s
+      rule). Plain-text output, the default, writes `API Error: ...` and nothing structured, so
+      that line is the most the log can say. An `API Error` there is the same event the result
+      line calls `api_error`, and reads as retryable for the same reason.
+    * "no result line" — the log has neither, or there is no log to read. An absence, said as
+      one: it is not evidence the session ended well.
+
+    READ FROM THIS RUN ONLY. The log is appended to by every resume, so a previous run's error
+    would otherwise be quoted for a run that died silently. `launch` and `resume` record
+    `log_offset`; an entry from before that reads the tail.
+    """
+    none = {"terminal_reason": None, "result": None, "is_error": None, "retryable": False,
+            "source": "no result line"}
+    scratch = entry.get("scratch")
+    if not scratch:
+        return none
+    try:
+        with open(os.path.join(cfg.abspath(scratch), "session.log"), "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            off = entry.get("log_offset")
+            off = off if isinstance(off, int) and 0 <= off <= size else 0
+            fh.seek(max(off, size - EXIT_TAIL_BYTES))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return none
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{") or '"result"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "result":
+            continue
+        reason = obj.get("terminal_reason") or obj.get("subtype")
+        result = " ".join(str(obj.get("result") or "").split())[:300] or None
+        return {"terminal_reason": reason, "result": result, "is_error": obj.get("is_error"),
+                "retryable": reason in RETRYABLE_REASONS, "source": "result line"}
+    err = last_error_line(text)
+    if err:
+        return {"terminal_reason": None, "result": err, "is_error": True,
+                "retryable": err.lstrip().lower().startswith("api error"),
+                "source": "error line"}
+    return none
+
+
+def exit_summary(ended):
+    """One line for how a run ended: `api_error: API Error: ... (retryable)`."""
+    if ended.get("source") == "no result line":
+        return "no result line"
+    head = ": ".join(x for x in (ended.get("terminal_reason"), ended.get("result")) if x) \
+        or "a result line with no reason"
+    return head + (" (retryable)" if ended.get("retryable") else "")
+
+
+def resume_command(leaf):
+    """The remedy, backticked: a command printed in backticks is one the CLI-surface check reads."""
+    return "`showrunner resume %s`" % leaf
+
+
+def exited_text(entry, ended):
+    """The room message for a Crawler whose process exited with its leaf still open."""
+    leaf = entry.get("leaf") or "?"
+    return ("%s: leaf %s EXITED WITHOUT CLOSING — %s. %s %s.\n" % (
+        entry.get("crawler"), leaf, exit_summary(ended),
+        "Retryable; resume it:" if ended.get("retryable") else
+        "Read its session.log, then resume it:", resume_command(leaf)))
+
+
+def announce_exited(cfg, entry, ended):
+    """Post `exited_text` in the Crawler's room, as the Crawler, to the orchestrator. (ok, detail).
+
+    A dead process cannot post its own message, so the Crawler waker posts it on its behalf —
+    from the Crawler's tree and session, the identity `announce_finished` uses, because that is
+    the member of the room and the orchestrator does not deliver its own messages to itself.
+    Never raises.
+    """
+    return say_as_crawler(cfg, entry, exited_text(entry, ended))
 
 
 def confirm_first_turn(cfg, crawler, proc, log, offset, seconds=None):

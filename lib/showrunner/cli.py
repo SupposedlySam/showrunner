@@ -1162,14 +1162,16 @@ def cmd_status(args):
     dead = campaign.dead_holders(cfg, in_prog)
     for leaf in in_prog:
         d = dead.get(leaf["id"])
-        tag = "parked" if leaf.get("parked") else ("dead" if d else "claimed")
+        tag = "parked" if leaf.get("parked") else ("exited" if d else "claimed")
         print("  %s%s%s %-16s %-9s %s" % (RED if d else YEL, tag, OFF, leaf["id"],
                                           leaf.get("actor") or "?", leaf.get("title", "")[:70]))
         if d:
-            print("        its Crawler %s (pid %s) is not running%s — `showrunner resume %s`"
-                  % (d["crawler"], d.get("pid"),
-                     "; its log's last error: %s" % d["error"] if d.get("error") else
-                     "; its session.log carries no error line", leaf["id"]))
+            # EXITED WITHOUT CLOSING (#125), with how: the CLI's own result line when the log
+            # has one, else its last error line, else "no result line".
+            print("        exited without closing: its Crawler %s (pid %s) is not running; "
+                  "ended: %s — %s" % (d["crawler"], d.get("pid"),
+                                        dispatch.exit_summary(d.get("ended") or {}),
+                                        dispatch.resume_command(leaf["id"])))
     ls = locks.LockSet(cfg)
     for name in ls.names():
         for lock in ls.slot_locks(name):
@@ -4329,11 +4331,9 @@ def cmd_reconcile(args):
         if _dead:
             # DEAD, SAID AS DEAD. The verdict above names what is at risk; this names why the
             # Crawler stopped and what restarts it, in the words of its own log.
-            print("    %sDEAD%s — leaf %s is still claimed and its Crawler's process (pid %s) has "
-                  "exited.%s %s%s restarts its session in this tree."
-                  % (RED, OFF, f["leaf"], f.get("pid"),
-                     " Last error in its log: %s." % _dead["error"].rstrip(".") if _dead.get("error") else
-                     " Its session.log carries no error line.",
+            print("    %sEXITED WITHOUT CLOSING%s — leaf %s is still claimed and its Crawler's "
+                  "process (pid %s) has exited. Ended: %s. %s%s restarts its session in this tree."
+                  % (RED, OFF, f["leaf"], f.get("pid"), _dead.get("summary") or "no result line",
                      "Its harness is drifted too; re-provision, then " if f.get("harness") ==
                      "drifted" else "", _dead["remedy"]))
         elif _h.get("verdict") == "errored" and f.get("alive"):
