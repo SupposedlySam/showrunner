@@ -28269,6 +28269,8 @@ def test_galley_wake():
                   mark("m3", "raised", 2, "NOT MINE"), mark("m4", "answered", 1, "ANSWERED"),
                   mark("m5", "raised", None, "where")],
         "verdicts": [{"round": 3, "verdict": "approved", "by": "lead@x", "at": "t"},
+                     {"round": 3, "verdict": "changes_asked", "by": "Rae", "via": "claude",
+                      "at": "t"},
                      {"round": 2, "verdict": "approved", "by": "OTHERREV", "at": "t"}],
         "damaged": [{"id": "m7", "why": "anchor lost"}]}}})
     touch(2000)
@@ -28279,7 +28281,10 @@ def test_galley_wake():
     ok("...naming a raised mark on this campaign's leaf", "`m1` raised" in text
        and "leaf W1" in text and "cramped" in text, text)
     ok("...a reopened mark on a round the batch itself introduced", "`m2` reopened" in text, text)
-    ok("...a verdict on this leaf's round", "verdict `approved` by lead@x" in text, text)
+    ok("...a verdict on this leaf's round", "verdict `approved` by lead@x on round 3" in text,
+       text)
+    ok("...one an agent gave for its reviewer says so (0.8's `via`)",
+       "verdict `changes_asked` by Rae (via claude) on round 3" in text, text)
     ok("...a mark whose round is UNKNOWN (raised_in null), rung rather than dropped",
        "`m5`" in text and "UNKNOWN round" in text, text)
     ok("...and the damaged mark", "`m7`" in text and "anchor lost" in text, text)
@@ -28384,13 +28389,61 @@ def test_galley_doctor():
     got = levels()
     ok("a wrong MINOR is an error naming the minimum",
        bool(got) and got[0][0] == "error" and "0.7.2" in got[0][1], got)
-    _galley_fixtures(d, {"--version": {"out": {"galley": "0.8.0"}}, "status": _galley_status()})
+    ok("...and names the whole accepted range", bool(got) and "0.8.x" in got[0][1], got)
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.9.0"}}, "status": _galley_status()})
     eq("...a NEWER minor is refused too, not assumed compatible", first_level(), "error")
     _galley_fixtures(d, {"--version": {"out": {"galley": "0.7.1"}}, "status": _galley_status()})
     eq("...and patch 1 of the right minor", first_level(), "error")
     _galley_fixtures(d, {"--version": {"out": {"galley": "0.7.3"}}, "status": _galley_status()})
     eq("...while patch 3 passes", first_level(), "ok")
-    eq("MIN_VERSION is the one constant", GL.MIN_VERSION, (0, 7, 2))
+    for text, want in (("0.7.2", True), ("0.7.3", True), ("0.8.0", True), ("0.8.5", True),
+                       ("0.7.1", False), ("0.9.0", False), ("1.0.0", False), ("0.6.10", False),
+                       ("1.8.0", False), ("1.7.2", False)):
+        eq("version_ok(%s)" % text, GL.version_ok(GL.parse_version(text)), want)
+    eq("version_ok(None)", GL.version_ok(None), False)
+    eq("ACCEPTED is the one place the range is named", GL.ACCEPTED, {(0, 7): 2, (0, 8): 0})
+    eq("...and the error text reads it", GL.accepted_text(), "0.7.2 or a later 0.7.x, or 0.8.x")
+
+    # REVIEWERS, from 0.8: galley takes a verdict only from a named reviewer. `reviewers --json`
+    # exits 0 in every case, so the KEY decides (measured by galley-owner on the 0.8.0 binary).
+    v8 = {"out": {"galley": "0.8.0"}}
+
+    def rev_lines(reviewers, version=v8, **st):
+        fx = {"--version": version, "status": _galley_status(**st)}
+        if reviewers is not None:
+            fx["reviewers"] = reviewers
+        _galley_fixtures(d, fx)
+        return [(l, m) for l, m in levels() if "reviewer" in m]
+
+    got = rev_lines({"out": {"reviewers": {"value": []}}})
+    ok("0.8.0 with an EMPTY reviewer list warns, naming the fix and the held leaves",
+       len(got) == 1 and got[0][0] == "warn" and "reviewers --add <name> --by <name>" in got[0][1]
+       and "not approved" in got[0][1] and "names none" in got[0][1], got)
+    got = rev_lines({"out": {"reviewers": {"unknown": "its owner has not named them"}}})
+    ok("...an UNKNOWN list (never named) warns, with galley's reason",
+       len(got) == 1 and got[0][0] == "warn" and "its owner has not named them" in got[0][1], got)
+    got = rev_lines({"rc": 1, "err": "boom"})
+    ok("...an answer that cannot be read warns, never ok",
+       len(got) == 1 and got[0][0] == "warn" and "boom" in got[0][1], got)
+    got = rev_lines({"out": {"reviewers": {"value": ["Rae"]}}})
+    eq("THE PAIR: a NAMED reviewer is ok and named", got,
+       [("ok", "galley takes verdicts from its reviewers: Rae")])
+    eq("...and with reviewers named every line is ok",
+       [l for l, _ in levels()], ["ok"] * 4)
+    got = rev_lines({"out": {"reviewers": {"value": []}}},
+                    version={"out": {"galley": "0.8.5"}})
+    ok("0.8.5 is checked too", len(got) == 1 and got[0][0] == "warn", got)
+    cfg.data["dispatch"]["galley"]["require_approval"] = False
+    got = rev_lines({"out": {"reviewers": {"value": []}}})
+    ok("without require_approval it still warns, but does not claim integrate holds leaves",
+       len(got) == 1 and got[0][0] == "warn" and "not approved" not in got[0][1], got)
+    del cfg.data["dispatch"]["galley"]["require_approval"]
+    before = len(_galley_calls(d))
+    got = rev_lines({"out": {"reviewers": {"value": []}}}, version={"out": {"galley": "0.7.3"}})
+    eq("at 0.7.x doctor says nothing about reviewers", got, [])
+    ok("...and does not ask galley for them",
+       not any(c["argv"][:1] == ["reviewers"] for c in _galley_calls(d)[before:]),
+       _galley_calls(d)[before:])
     with open(os.path.join(cfg.root, ".gitignore"), "w") as fh:
         fh.write("other\n")
     got = levels()
@@ -28408,6 +28461,11 @@ def test_galley_doctor():
     got = levels()
     ok("a linked galley is named, and that the waker does not watch it",
        any(l == "warn" and "LINKED" in m and "does not watch" in m for l, m in got), got)
+    _galley_fixtures(d, {"--version": {"out": {"galley": "0.8.0"}}, "status": _galley_status(),
+                         "reviewers": {"out": {"reviewers": {"value": []}}}})
+    got = levels()
+    ok("...and at 0.8 a LINKED galley is not checked for reviewers (they are its members)",
+       not any("reviewer" in m for _, m in got) and any("LINKED" in m for _, m in got), got)
     cfg.data["dispatch"]["galley"]["app"] = "nope"
     got = levels()
     ok("an app dir that does not exist is an error", any(
@@ -28418,7 +28476,8 @@ def test_galley_doctor():
     p = subprocess.run([sys.executable, sr, "doctor"], capture_output=True, text=True,
                        cwd=cfg.root, stdin=subprocess.DEVNULL)
     ok("the doctor VERB prints the galley error",
-       "galley 0.6.10; showrunner needs 0.7.x" in p.stdout, p.stdout[-800:])
+       "galley 0.6.10; showrunner needs 0.7.2 or a later 0.7.x, or 0.8.x" in p.stdout,
+       p.stdout[-800:])
 
 
 def main():
