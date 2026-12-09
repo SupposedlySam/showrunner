@@ -1,6 +1,7 @@
 """Galley as an optional dispatch tool: `dispatch.galley`, beside `dispatch.chat`.
 
-Galley (0.7.2+) keeps rounds of an app's rendered frames and the marks reviewers pin to them.
+Galley (0.7.2 or a later 0.7.x, or 0.8.x) keeps rounds of an app's rendered frames and the marks
+reviewers pin to them.
 With `dispatch.galley.enabled` true, showrunner does four things with it, and nothing at all
 when it is off:
 
@@ -9,7 +10,9 @@ when it is off:
   environment so its answers are signed by the Crawler.
 - INTEGRATE refuses a leaf whose newest round is not clear (`gate`).
 - The CRAWLER WAKER rings the orchestrator when reviewers act on a dispatched leaf (`wake`).
-- DOCTOR checks the version, the app dir, the ignore rule and that there is a round to gate on.
+- DOCTOR checks the version, the app dir, the ignore rule and that there is a round to gate on,
+  and from 0.8 that a galley on this machine has named a reviewer: 0.8 takes a verdict only from
+  one, so a galley with none can approve no round. A verdict is a reviewer's, never a Crawler's.
 
 THE FEATURE NAME IS QUALIFIED BY THE CAMPAIGN. A leaf's branch is `showrunner/<leaf>` for every
 campaign in the checkout, and the galley lives in the main checkout, so a leaf id reused by a
@@ -25,9 +28,14 @@ import re
 import shlex
 import subprocess
 
-# THE ONE PLACE THE MINIMUM IS NAMED. 0.7.2 is the first release with `changes`, `rounds` and the
-# `feature_unknown`/`damaged` fields the gate and the wake read.
-MIN_VERSION = (0, 7, 2)
+# THE ONE PLACE THE ACCEPTED RANGE IS NAMED: each accepted (major, minor) and its lowest patch.
+# 0.7.2 is the first release with `changes`, `rounds` and the `feature_unknown`/`damaged` fields
+# the gate and the wake read. 0.8.0 changed only who may give a verdict (galley DESIGN D50), and
+# no command or field showrunner reads. Any other minor is refused, not assumed compatible.
+ACCEPTED = {(0, 7): 2, (0, 8): 0}
+
+# From this minor a galley on this machine takes a verdict only from a reviewer its owner named.
+REVIEWERS_FROM = (0, 8)
 
 # The label that opts a leaf out of the gate by hand: `add --label no-galley`,
 # `edit <leaf> --add-label no-galley`.
@@ -455,8 +463,9 @@ def wake(cfg, state, leaves):
         f, unknown = where(v.get("round"))
         if f is not None and f not in want:
             continue
-        lines.append("- verdict `%s` by %s on round %s (%s)" % (
-            v.get("verdict"), v.get("by") or "?", v.get("round"),
+        lines.append("- verdict `%s` by %s%s on round %s (%s)" % (
+            v.get("verdict"), v.get("by") or "?",
+            " (via %s)" % v["via"] if v.get("via") else "", v.get("round"),
             "leaf %s" % want[f] if f is not None else unknown))
     done = list(state.get("damaged") or [])
     for d in data.get("damaged") or []:
@@ -483,9 +492,45 @@ def parse_version(text):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def accepted_text():
+    """The accepted range in words, read from ACCEPTED: "0.7.2 or a later 0.7.x, or 0.8.x"."""
+    parts = []
+    for (major, minor), patch in sorted(ACCEPTED.items()):
+        parts.append("%d.%d.%d or a later %d.%d.x" % (major, minor, patch, major, minor)
+                     if patch else "%d.%d.x" % (major, minor))
+    return ", or ".join(parts)
+
+
 def version_ok(v):
-    """0.7.x with patch >= 2. A different minor is refused, not assumed compatible."""
-    return v is not None and v[:2] == MIN_VERSION[:2] and v[2] >= MIN_VERSION[2]
+    """A minor ACCEPTED names, at or above its lowest patch. Any other minor is refused."""
+    if v is None or tuple(v[:2]) not in ACCEPTED:
+        return False
+    return v[2] >= ACCEPTED[tuple(v[:2])]
+
+
+def _reviewers_line(cfg):
+    """(level, text) for a local 0.8+ galley: who may give a verdict, read from `reviewers
+    --json`. None of them, unknown, or an answer that cannot be read is a WARN, never an ok."""
+    rc, data, err = run(cfg, ["reviewers", "--json"])
+    rec = data.get("reviewers") if isinstance(data, dict) else None
+    names = rec.get("value") if isinstance(rec, dict) else None
+    if rc == 0 and isinstance(names, list) and names:
+        return "ok", "galley takes verdicts from its reviewers: %s" % ", ".join(
+            str(n) for n in names)
+    if rc == 0 and isinstance(names, list):
+        why = "it names none"
+    elif rc == 0 and isinstance(rec, dict) and rec.get("unknown"):
+        why = "unknown: %s" % rec["unknown"]
+    else:
+        why = "`reviewers --json` could not be read (exit %s: %s)" % (rc, err or "no output")
+    fix = "%s --galley %s --app %s reviewers --add <name> --by <name>" % (
+        " ".join(shlex.quote(c) for c in command(cfg)), shlex.quote(galley_dir(cfg)),
+        shlex.quote(app_dir(cfg)))
+    held = (", so integrate holds every leaf that changes UI with \"the newest round is not "
+            "approved\"" if require_approval(cfg) else "")
+    return "warn", ("galley has no reviewer (%s): it takes a verdict only from one, so no round "
+                    "can be approved%s. The project's human names one: `%s`"
+                    % (why, held, fix))
 
 
 def doctor(cfg):
@@ -494,7 +539,6 @@ def doctor(cfg):
         return []
     out = []
     app = app_dir(cfg)
-    want = ".".join(str(x) for x in MIN_VERSION)
     if not os.path.isdir(app):
         out.append(("error", "dispatch.galley.app: %s is not a directory" % app))
     try:
@@ -515,8 +559,7 @@ def doctor(cfg):
                              "%s): `dispatch.galley.cmd` %s" % (app, rc, command(cfg))))
         return out
     if not version_ok(v):
-        out.append(("error", "galley %s; showrunner needs 0.7.x with patch >= %d (%s+)"
-                             % (ver, MIN_VERSION[2], want)))
+        out.append(("error", "galley %s; showrunner needs %s" % (ver, accepted_text())))
         return out
     out.append(("ok", "galley %s runs from %s" % (ver, app)))
     g = galley_dir(cfg)
@@ -535,6 +578,8 @@ def doctor(cfg):
     if os.path.exists(os.path.join(g, "server.json")):
         out.append(("warn", "%s is LINKED to a server: it has no `changed` file here, so the "
                             "Crawler waker does not watch it" % rel))
+    elif tuple(v[:2]) >= REVIEWERS_FROM:
+        out.append(_reviewers_line(cfg))
     rc, data, err = run(cfg, ["status", "--json"])
     if rc == 0 and isinstance(data, dict) and data.get("newest") is not None:
         out.append(("ok", "galley has a round to gate on (newest %s)"

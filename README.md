@@ -421,7 +421,10 @@ independent of `dispatch.chat`: either can be on without the other.
 }
 ```
 
-Galley 0.7.2 or a later 0.7.x is required; `doctor` checks it.
+Galley 0.7.2 or a later 0.7.x, or 0.8.x, is required; `doctor` checks it. From 0.8 a galley on
+this machine takes a verdict only from a reviewer its owner named (`galley reviewers --add <name>
+--by <name>`). A verdict is a reviewer's, never a Crawler's: a Crawler packs, answers and pulls,
+and does not run `galley verdict`.
 
 - **Spawn** adds a Galley section to the brief. It lists the leaf's open and reopened marks, read
   with `pull --json --feature <feature>`. A feature with no round yet reads "No rounds for this
@@ -456,13 +459,17 @@ Galley 0.7.2 or a later 0.7.x is required; `doctor` checks it.
   the token in the waker's state, and rings once for the batch. A batch rings for raised or
   reopened marks and for verdicts on this campaign's dispatched leaves. It also rings for a mark
   whose round is unknown (`raised_in` null, or a round no `rounds` answer names), which it never
-  drops. Each damaged mark rings once. Rounds map to features through `rounds --json`, extended
+  drops. Each damaged mark rings once. A verdict an agent gave for its reviewer reads "by Rae
+  (via claude)". Rounds map to features through `rounds --json`, extended
   by each batch's `rounds`. A token galley refuses is replaced with a fresh one from `changes
   --json`, and the ring says that events in between were not read. A galley linked to a server
   (it has `server.json`) has no `changed` file, so it is not watched; `doctor` says so.
-- **`doctor`** checks that `--version --json`, run from the app directory, answers 0.7.x with
-  patch 2 or later, and that the galley directory is git-ignored. It warns "nothing to gate on
-  yet" when `status --json` has no newest round.
+- **`doctor`** checks that `--version --json`, run from the app directory, answers 0.7.2 or a
+  later 0.7.x, or 0.8.x, and that the galley directory is git-ignored. It warns "nothing to gate
+  on yet" when `status --json` has no newest round. From 0.8, for a galley that is not linked, it
+  reads `reviewers --json` and warns when the list is empty or unknown: no round can be approved,
+  so with `require_approval` integrate holds every leaf that changes UI. The warning names the
+  fix, `galley reviewers --add <name> --by <name>`, which the project's human runs.
 - **Galley calls are not serialized.** Galley locks its own writes, so Crawlers run it whenever
   they need to.
 
