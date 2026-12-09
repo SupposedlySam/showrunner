@@ -18,6 +18,16 @@ WHAT RINGS, decided by `waiting`'s own classification so the two never disagree:
 * a Crawler whose harness STOOD DOWN after repeated refusals and let it stop with its leaf open —
   after the same window, or AT ONCE if its process has exited, since nothing is left to carry on.
 * a Crawler `waiting` lists as STALLED (a live session whose transcript froze).
+* a Crawler `waiting` lists as EXITED: launched, its process gone (pid plus start time, as
+  `campaign.live` judges it), its leaf still in_progress and not parked, and no stand-down. A
+  dead process cannot post its own message, so the waker posts one in the Crawler's room, as
+  the Crawler: the leaf, how the run ended (`dispatch.exit_result`: the last result line's
+  `terminal_reason` and `result`, else the log's last error line, else "no result line"), and
+  the `showrunner resume <leaf>` to run — called retryable for an `api_error`. With chat on that
+  message is the wake, as a close's is; with no room, or a post that fails, it rings instead.
+  Once per exit (`campaign.exit_key`: pid and its start time), not per poll and not per waker,
+  and at once — an exit is not a pause the Crawler can recover from. Judged when a Crawler's
+  process ends under the waker, and at a waker's first look at a `running` entry already dead.
 
 * a Crawler that CLOSED its leaf (any outcome) whose branch is not yet integrated: that is when
   the lead has work — review it, integrate it. Judged from the journal's `leaf.closed` line, read
@@ -329,6 +339,14 @@ def wake_text(item, quiet_sec, cfg=None, foreign=False):
                 "(%s)%s\n\nReview it, then %s." % (
                     item.get("crawler"), leaf, camp, item.get("outcome"),
                     (": " + reason) if reason else "", what))
+    if item["kind"] == "exited":
+        return ("A Crawler exited without closing (the Crawler waker rang).\n\n  Crawler %s "
+                "(leaf %s)%s EXITED WITHOUT CLOSING: %s.\n\n%s `%s%s resume %s`; look first: "
+                "`%s%s show %s`." % (
+                    item.get("crawler"), leaf, camp, item.get("why") or "no result line",
+                    "It is retryable. Resume it:" if (item.get("ended") or {}).get("retryable")
+                    else "Read its session.log, then resume it:", where, sr, leaf, where, sr,
+                    leaf))
     if item["kind"] == "stalled":
         head = "Crawler %s (leaf %s) is STALLED: %s." % (item["crawler"], leaf, item["why"])
     elif item.get("stood_down"):
@@ -423,7 +441,34 @@ def judge(cfg, sp, detail, seen, rung, now_ts, mtimes):
         if key in seen or key in rung:
             continue
         ring.append(dict(s, kind="stalled", key=key))
+    for x in detail.get("exited_crawlers") or []:
+        # NEVER `seen` AT START: no turn-end gate judges an exit, so one that happened during the
+        # lead's turn is still news. `rung` alone keeps it to one.
+        if x.get("key") and x["key"] not in rung:
+            ring.append(dict(x, kind="exited"))
     return ring, due
+
+
+def _exit_candidate(entry, alive):
+    """A `running` Crawler whose process is gone: the only entries `waiting` can list as exited.
+    Asked so a waker's FIRST look judges an exit that happened before it started."""
+    return bool(entry.get("pid")) and entry.get("state") == "running" and not alive
+
+
+def _announce(cfg, data, ring):
+    """Post each exited item in its Crawler's room. The items the room did NOT carry are left to
+    ring; the room message is the wake for the rest."""
+    from . import dispatch
+    entries = {e.get("crawler"): e for e in data.get("crawlers") or []}
+    left = []
+    for i in ring:
+        if i["kind"] == "exited" and entries.get(i.get("crawler")):
+            ok, detail = dispatch.announce_exited(cfg, entries[i["crawler"]], i.get("ended") or {})
+            i["announced"] = detail
+            if ok:
+                continue
+        left.append(i)
+    return left
 
 
 def _ask(cfg):
@@ -643,6 +688,7 @@ def _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts):
     data = _record(w.cfg)
     entries = [e for e in data.get("crawlers") or [] if e.get("crawler")]
     mtimes, need = {}, once or (w.due is not None and t >= w.due)
+    rung_now = None
     for e in entries:
         c = e["crawler"]
         m = _transcript_mtime(w.cfg, e)
@@ -654,6 +700,13 @@ def _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts):
             need = True
         elif prev is not None and prev[1] and not alive:
             need = True                     # its process ended since the last look
+        elif prev is None and _exit_candidate(e, alive):
+            # DEAD BEFORE THIS WAKER STARTED, and not yet told (#125): one state read per dead
+            # `running` entry at the first look, and a `waiting` call only for an untold exit.
+            if rung_now is None:
+                rung_now = set(load_state(w.cfg).get("rung") or [])
+            if campaign.exit_key(e) not in rung_now:
+                need = True
         w.asked.setdefault(c, state)
     size = _journal_size(w.cfg)
     judge_close = w.close_due is not None and t >= w.close_due
@@ -699,10 +752,16 @@ def _poll(cfg, w, sp, t, once, ask, host, start, owner, would, counts):
         if gone(host):
             ring = None                 # nobody to hear it: record nothing as rung
         else:
-            text = w.text(ring, sp["quiet_sec"])
             # OLDEST DROPPED FIRST: insertion order, so the cap forgets the longest-rung keys.
             tstate["rung"] = list(dict.fromkeys(list(tstate.get("rung") or [])
                                                 + [i["key"] for i in ring]))[-2000:]
+            # AN EXIT IS TOLD IN ITS ROOM, under this lock so two wakers never both post it. What
+            # the room carried is rung (recorded above) and is not rung a second time here.
+            ring = _announce(w.cfg, data, ring)
+            if not ring:
+                _save_state(w.cfg, tstate)
+                return None
+            text = w.text(ring, sp["quiet_sec"])
             hstate = tstate if tpath == hpath else load_state(cfg)
             hstate["last_fired"] = int(t)
             hstate["last_crawlers"] = [i["crawler"] for i in ring]

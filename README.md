@@ -668,12 +668,16 @@ with it as the reason, and the command exits 2. Output means it is producing; no
 bound prints "still running", because a slow start is not a failure, and the caller is never held
 past the bound.
 
-**A Crawler whose process is gone while its leaf is still claimed is DEAD, and said so.**
-`status` marks the leaf `dead` rather than `claimed`, with its pid, the last error line in its
-session.log, and the remedy `showrunner resume <id>`; it is not also steered to `reap`.
-`reconcile` prints a DEAD line under the tree's verdict with the same error and remedy, and a dead
+**A Crawler whose process is gone while its leaf is still claimed EXITED WITHOUT CLOSING, and
+is said so.** `status` marks the leaf `exited` rather than `claimed`, with its pid, how the run
+ended, and the remedy `showrunner resume <id>`; it is not also steered to `reap`. How it ended
+is the last `"type": "result"` line in its session.log (`terminal_reason` and `result`), which
+`claude -p` writes when `dispatch.claude_args` asks for `--output-format json` or `stream-json`;
+with plain-text output it is the log's last error line, and with neither it says "no result
+line". An `api_error`, or a plain `API Error:` line, is called retryable. `reconcile` prints an
+EXITED WITHOUT CLOSING line under the tree's verdict with the same reason and remedy, and a dead
 holder is never filed as harmless harness drift — that wording is kept for idle trees whose leaf
-is closed or parked.
+is closed or parked. The Crawler waker tells you, once per exit (see below).
 
 **Config is four layers, and only the middle one ships.** Each is overlaid on the one above:
 
@@ -1512,8 +1516,12 @@ waker (`.showrunner/hooks/crawler-waker.sh`) is a Stop hook with `asyncRewake`, 
 restart cannot kill it the way it kills a background poll, and it needs no mandate. Using
 `waiting`'s own classification, it wakes you when a Crawler stays BLOCKED past the quiet window
 (`crawler_waker.quiet_sec`, default 180 s), when game_loop stands down after repeated refusals
-with the leaf still open, when a Crawler STALLS, or when a Crawler CLOSES a leaf that is not yet
-integrated, naming the close reason and `showrunner integrate --only <leaf>`. A close your
+with the leaf still open, when a Crawler STALLS, when a Crawler CLOSES a leaf that is not yet
+integrated, naming the close reason and `showrunner integrate --only <leaf>`, or when a launched
+Crawler's process EXITS WITHOUT CLOSING its leaf. A dead process cannot post, so for an exit the
+waker posts in the Crawler's room, as the Crawler: the leaf, how the run ended, and the
+`showrunner resume <leaf>` to run. That message is the wake, as a close's is; with no room, or a
+post that fails, it rings instead. Once per exit (pid and its start time), not per poll. A close your
 turn-end already saw, one the Crawler's room announced, or one already integrated does not ring,
 and each event rings once however many wakers are alive. It does not wake on the refusal itself, which
 is the gate working: a refused Crawler usually acts again within a second and closes its leaf by
