@@ -27884,6 +27884,137 @@ def test_galley_close_does_not_gate():
     eq("...the leaf is closed", new_graph(cfg).show("C1")["status"], "closed")
 
 
+def test_galley_held_next_follows_the_cause():
+    group("dispatch.galley ON: a held leaf's NEXT names what THAT leaf needs, and no verdict line "
+          "close or integrate prints ends a sentence twice")
+    if not have("git"):
+        skip("the galley NEXT group", "git is not installed")
+        return
+    from showrunner import galley as GL
+    cfg, d = _galley_repo({"status": _galley_status()})
+    g = new_graph(cfg)
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    ui4 = ["app/lib/a.dart", "app/lib/b.dart", "app/lib/c.dart", "app/lib/d.dart"]
+
+    def ui_leaf(leaf_id, close_by_cli=False):
+        """A leaf whose branch changes four UI files; closed through the graph, or left claimed
+        for the `close` verb."""
+        g.add("work " + leaf_id, leaf_id=leaf_id, labels=["backend"])
+        rec = worktree.spawn(cfg, g.show(leaf_id), actor=leaf_id)
+        campaign.record_spawn(cfg, rec, pid=DeadPid().pid)
+        for path in ui4:
+            full = os.path.join(rec["worktree"], path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "a") as fh:
+                fh.write("changed by %s\n" % leaf_id)
+        sh(["git", "add", "-A"], rec["worktree"])
+        sh(["git", "commit", "-q", "-m", "work " + leaf_id], rec["worktree"])
+        g.claim(leaf_id, leaf_id, pid=os.getpid())
+        if not close_by_cli:
+            g.close(leaf_id, "closed", rec["worktree"], "done")
+        return rec
+
+    rec = ui_leaf("L1")
+    verdict_lines = []
+
+    def integrate_next(fx):
+        _galley_fixtures(d, {"status": fx})
+        p = subprocess.run([sys.executable, sr, "integrate", "--dry-run", "--only", "L1"],
+                           capture_output=True, text=True, cwd=cfg.root, stdin=subprocess.DEVNULL)
+        lines = [l.strip() for l in p.stdout.splitlines() if l.startswith("    ")]
+        verdict_lines.extend(lines)
+        nexts = [l[len("NEXT: "):] for l in lines if l.startswith("NEXT: ")]
+        return (nexts[0] if len(nexts) == 1 else nexts), p.stdout[-1200:]
+
+    no_newest = _galley_status(newest=None)
+    unreadable = _galley_status()
+    del unreadable["out"]["approved"]
+    cases = {"no-round": GALLEY_NO_ROUNDS, "review": _galley_status(unresolved=2),
+             "not-approved": _galley_status(approved=False),
+             "no-answer": {"rc": 70, "err": "boom"}, "unreadable": unreadable,
+             "no-newest": no_newest}
+    got = {k: integrate_next(fx) for k, fx in cases.items()}
+
+    # NO ROUND, UI CHANGED: the pack command the brief gave, then approval. No marks exist.
+    pack = GL.pack_command(cfg, "L1", rec["crawler"], rec["worktree"], rec["branch"])
+    text = brief.build(cfg, g.show("L1"), rec)
+    ok("the pack command integrate names is the one the leaf's brief gave, for this leaf's "
+       "feature and branch", pack in text and (" pack --feature L1 --branch %s" % rec["branch"])
+       in pack, (pack, text[-1500:]))
+    nxt, out = got["no-round"]
+    eq("NO ROUND: NEXT packs a round with the brief's command, then approval",
+       nxt, "pack a round under `L1` with the pack command from this leaf's brief (its Galley "
+            "section; `showrunner brief L1` reprints it): `%s`, have it approved and its marks "
+            "answered, then re-run integrate." % pack)
+    nxt, out = got["no-newest"]
+    ok("NO NEWEST ROUND: NEXT packs a round too, not 'answer the marks'",
+       isinstance(nxt, str) and nxt.startswith("pack a round under `L1`") and pack in nxt
+       and "withdraw" not in nxt, out)
+    # MARKS / APPROVAL: the review is the cause; the leaf is closed, so no `edit` hint.
+    for k in ("review", "not-approved"):
+        eq("%s: NEXT answers the marks and gets approval, with no `edit` for a closed leaf" % k,
+           got[k][0], "answer or withdraw the marks and have the newest round approved, then "
+                      "re-run integrate. The `no-galley` label opts a leaf out only when it is "
+                      "added (`add --label no-galley`).")
+    cfg.data["dispatch"]["galley"]["require_approval"] = False
+    config.write(cfg)
+    nxt, out = integrate_next(_galley_status(unresolved=1))
+    ok("...and with require_approval off it does not ask for an approval",
+       isinstance(nxt, str) and nxt.startswith("answer or withdraw the marks, then re-run")
+       and "approved" not in nxt, out)
+    eq("...the whole NEXT, with require_approval off", nxt,
+       "answer or withdraw the marks, then re-run integrate. The `no-galley` label opts a leaf "
+       "out only when it is added (`add --label no-galley`).")
+    nxt, out = integrate_next(GALLEY_NO_ROUNDS)
+    ok("...nor does the no-round NEXT", isinstance(nxt, str) and "approved" not in nxt
+       and "answer any marks on it, then re-run integrate." in nxt, out)
+    eq("...the whole no-round NEXT, with require_approval off", nxt,
+       "pack a round under `L1` with the pack command from this leaf's brief (its Galley "
+       "section; `showrunner brief L1` reprints it): `%s`, answer any marks on it, then re-run "
+       "integrate." % pack)
+    cfg.data["dispatch"]["galley"]["require_approval"] = True
+    config.write(cfg)
+    # UNKNOWN: galley is the thing to fix.
+    for k in ("no-answer", "unreadable"):
+        eq("%s: NEXT fixes galley and names doctor, and mentions no marks and no pack" % k,
+           got[k][0], "fix galley so it answers `status --json --feature L1` (`doctor` checks "
+                      "it), then re-run integrate.")
+    eq("an unreadable diff: NEXT names the two refs to check (integrate skips a missing branch, "
+       "so this is read directly)",
+       GL.gate_next(cfg, g.show("L1"), "diff", branch="showrunner/L1", base="main"),
+       "check that `showrunner/L1` and `main` both exist here (`git diff --name-only "
+       "main...showrunner/L1`), then re-run integrate.")
+    ok("the cause gate_full returns is the one NEXT is chosen by",
+       [GL.gate_full(cfg, g.show("L1"), rec["branch"], campaign.base_branch(cfg), cfg.root)[2]
+        for _ in [_galley_fixtures(d, {"status": GALLEY_NO_ROUNDS})]] == ["no-round"])
+
+    # CLOSE: one leaf per cause, through the verb.
+    for i, (k, fx) in enumerate(sorted(cases.items())):
+        lid = "C%d" % i
+        ui_leaf(lid, close_by_cli=True)
+        _galley_fixtures(d, {"status": fx})
+        proof = os.path.join(cfg.root, "proof-%s.txt" % lid)
+        with open(proof, "w") as fh:
+            fh.write("done\n")
+        p = subprocess.run([sys.executable, sr, "close", lid, "--proof", "proof-%s.txt" % lid,
+                            "--reason", "done", "--premise", "holds", "--premise-read",
+                            "README.md"], capture_output=True, text=True, cwd=cfg.root,
+                           stdin=subprocess.DEVNULL)
+        lines = [l.strip() for l in p.stdout.splitlines() if "galley:" in l]
+        ok("close prints one galley verdict line for %s" % k, p.returncode == 0 and len(lines) == 1,
+           (p.stdout + p.stderr)[-600:])
+        verdict_lines.extend(lines)
+        if k == "no-round":
+            ok("...and a reason that ends its own sentence is followed by ONE period",
+               len(lines) == 1 and lines[0].endswith(
+                   "label skips the gate. integrate will hold it until that clears."), lines)
+    ok("THE PAIR: the ', ...' elision of a long UI file list was printed, so the exception below "
+       "was exercised", any(", ...)" in l for l in verdict_lines), verdict_lines)
+    doubled = [l for l in verdict_lines if ".." in l.replace(", ...)", "")]
+    eq("no verdict line printed by close or integrate contains '..'", doubled, [])
+    ok("...out of every line looked at", len(verdict_lines) >= 20, len(verdict_lines))
+
+
 def test_galley_wake():
     group("dispatch.galley ON: the Crawler waker reads galley only when `changed` moves, and "
           "rings once per batch for this campaign's leaves")
@@ -28092,7 +28223,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

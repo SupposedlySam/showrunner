@@ -417,6 +417,8 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # INTEGRATE GATES each leaf on `status --json --feature <f>`, under --dry-run too: held when
 # unresolved > 0, damaged or feature_unknown non-empty, or (require_approval) not approved.
 # Galley failing, an unreadable answer, or no newest round = UNKNOWN = held, with what to do.
+# NEXT follows the cause: no round -> the brief's pack command; marks/approval -> answer them
+# and get approval; unreadable galley -> fix galley, `doctor`.
 # Other leaves still merge; held ones print HELD BY GALLEY and integrate exits 2.
 # A LEAF WITH NO UI IS NOT BLOCKED: no round for the feature + a branch touching nothing under
 # ui_paths passes. The `no-galley` label skips the gate entirely; set it when the leaf is added
