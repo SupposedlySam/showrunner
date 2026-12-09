@@ -439,8 +439,10 @@ Galley 0.7.2 or a later 0.7.x is required; `doctor` checks it.
   `unresolved` is above 0, `damaged` or `feature_unknown` is non-empty, or (with
   `require_approval`) the newest round is not approved. If galley fails, answers something it
   cannot read, or reports no newest round, the answer is UNKNOWN and the leaf is held too, with
-  what to do. Other ready leaves still merge. Held leaves make integrate exit non-zero and print
-  `HELD BY GALLEY`. `--dry-run` applies the same gate.
+  what to do. Each held leaf's NEXT follows its cause: with no round, the pack command from its
+  brief; with marks or no approval, answer them and get the round approved; when galley's answer
+  cannot be read, fix galley (`doctor` checks it). Other ready leaves still merge. Held leaves
+  make integrate exit non-zero and print `HELD BY GALLEY`. `--dry-run` applies the same gate.
 - **A leaf with no UI is not blocked.** When galley has no round for the feature and the branch
   touches nothing under `ui_paths`, the leaf passes. A leaf carrying the `no-galley` label is not
   gated at all, and galley is not asked. Set that label when the leaf is added (`add --label

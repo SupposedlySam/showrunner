@@ -1645,10 +1645,8 @@ def cmd_close(args):
                                        campaign.base_branch(cfg), campaign.trunk(cfg))
         except Exception as exc:                                    # noqa: BLE001
             verdict, why = "unknown", "could not be read: %s" % exc
-        print("  %sgalley: %s — %s. integrate %s.%s" % (
-            DIM if verdict in ("pass", "opt-out") else YEL, verdict, why,
-            "will merge it on this" if verdict in ("pass", "opt-out") else "will hold it until "
-            "that clears", OFF))
+        print("  %s%s%s" % (DIM if verdict in ("pass", "opt-out") else YEL,
+                             galley.close_line(verdict, why), OFF))
     return 0
 
 

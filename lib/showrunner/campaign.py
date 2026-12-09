@@ -2376,12 +2376,19 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
             # "opt-out" merge: a held leaf and an UNKNOWN answer both refuse. The other branches
             # go on — a held leaf is waiting on a reviewer, not broken, and its merge was never
             # attempted, so nothing later stacks on it.
-            verdict, why = galley.gate(cfg, entry.get("_leaf"), branch, base, trunk(cfg))
+            verdict, why, cause = galley.gate_full(cfg, entry.get("_leaf"), branch, base,
+                                                   trunk(cfg))
             if verdict not in ("pass", "opt-out"):
+                # NEXT FOLLOWS THE CAUSE: a leaf with no round has no marks to answer, and an
+                # unknown is galley's to fix. The pack command is the one the brief gave.
+                wt = cfg.abspath(entry.get("worktree")) if entry.get("worktree") else None
                 record({"crawler": entry["crawler"], "branch": branch,
                         "status": "galley-%s" % verdict,
                         "report": [why],
-                        "next": galley.HELD_NEXT % {"label": galley.NO_GALLEY}})
+                        "next": galley.gate_next(
+                            cfg, entry.get("_leaf"), cause, branch=branch, base=base,
+                            crawler=entry.get("crawler"),
+                            tree=wt if wt and os.path.isdir(wt) else None)})
                 galley_held = True
                 continue
             entry = dict(entry, _galley_note="galley %s — %s" % (verdict, why))

@@ -155,6 +155,19 @@ def open_marks(cfg, leaf_id):
     return lines, ("marks" if lines else "none")
 
 
+def _prefix(cfg, crawler, tree):
+    return "GALLEY_BY=%s %s --galley %s --app %s" % (
+        shlex.quote(crawler), " ".join(shlex.quote(c) for c in command(cfg)),
+        shlex.quote(galley_dir(cfg)), shlex.quote(app_dir(cfg, tree)))
+
+
+def pack_command(cfg, leaf_id, crawler, tree, branch):
+    """The pack command a leaf's brief names. One builder, so the NEXT integrate prints for a
+    leaf with no round is the same command its Crawler was given."""
+    return "%s pack --feature %s --branch %s" % (
+        _prefix(cfg, crawler, tree), shlex.quote(feature_name(cfg, leaf_id)), shlex.quote(branch))
+
+
 def brief_block(cfg, leaf, record):
     """The brief's Galley section, or "" when galley is off — so a brief without it is
     byte-for-byte what it always was."""
@@ -162,9 +175,7 @@ def brief_block(cfg, leaf, record):
         return ""
     feature = feature_name(cfg, leaf["id"])
     wt = record["worktree"]
-    pre = "GALLEY_BY=%s %s --galley %s --app %s" % (
-        shlex.quote(record["crawler"]), " ".join(shlex.quote(c) for c in command(cfg)),
-        shlex.quote(galley_dir(cfg)), shlex.quote(app_dir(cfg, wt)))
+    pre = _prefix(cfg, record["crawler"], wt)
     lines, state = open_marks(cfg, leaf["id"])
     if state == "no-rounds":
         marks = "No rounds for this leaf yet — nothing has been packed under its feature name."
@@ -179,7 +190,7 @@ def brief_block(cfg, leaf, record):
             (", or a newest round nobody approved" if require_approval(cfg) else ""))
     return GALLEY_BLOCK.format(
         feature=feature, marks=marks,
-        pack="%s pack --feature %s --branch %s" % (pre, q, shlex.quote(record["branch"])),
+        pack=pack_command(cfg, leaf["id"], record["crawler"], wt, record["branch"]),
         pull="%s pull --json --feature %s" % (pre, q),
         fixed="%s answer <id> fixed --commit <sha>" % pre,
         wontfix="%s answer <id> wont-fix --note \"<why>\"" % pre,
@@ -212,13 +223,45 @@ must change files there without changing what anyone sees, pack a round anyway a
 close reason.
 """
 
-# WHAT TO DO ABOUT A HELD LEAF, naming only commands that work on it: `edit` refuses a leaf that is
-# no longer open, so the `no-galley` label is a decision taken when the leaf is added.
-HELD_NEXT = ("answer or withdraw the marks and have the newest round approved, then re-run "
-             "integrate. A leaf that changes no UI passes on its own when it never packed a round "
-             "and touches no UI path. The `%(label)s` label opts a leaf out only before it is "
-             "claimed (`add --label %(label)s`, or `edit <leaf> --add-label %(label)s` while it "
-             "is open).")
+# WHAT TO DO ABOUT A HELD LEAF, by WHY it is held, naming only commands that work on it.
+# Integrate sees closed leaves only and `edit` refuses a leaf that is no longer open, so no NEXT
+# offers `edit --add-label`: the `no-galley` label is a decision taken when the leaf is added.
+HELD_NEXT = ("answer or withdraw the marks%(approve)s, then re-run integrate. The `%(label)s` label "
+             "opts a leaf out only when it is added (`add --label %(label)s`).")
+
+NO_ROUND_NEXT = ("pack a round under `%(feature)s` with the pack command from this leaf's brief "
+                 "(its Galley section; `showrunner brief %(leaf)s` reprints it)%(cmd)s, %(clear)s, "
+                 "then re-run integrate.")
+
+UNKNOWN_NEXT = ("fix galley so it answers `status --json --feature %(feature)s` "
+                "(`doctor` checks it), then re-run integrate.")
+
+DIFF_NEXT = ("check that `%(branch)s` and `%(base)s` both exist here (`git diff --name-only "
+             "%(base)s...%(branch)s`), then re-run integrate.")
+
+
+def _clear_words(cfg):
+    return ("have it approved and its marks answered" if require_approval(cfg)
+            else "answer any marks on it")
+
+
+def gate_next(cfg, leaf, cause, branch=None, base=None, crawler=None, tree=None):
+    """What to do about a leaf the gate refused, from the CAUSE `gate_full` returned. Every
+    string is whole sentences ending in one period."""
+    leaf_id = leaf["id"] if leaf is not None else "<leaf>"
+    feature = feature_name(cfg, leaf_id) if leaf is not None else "<feature>"
+    if cause in ("no-round", "no-newest"):
+        cmd = ""
+        if crawler and tree and branch and leaf is not None:
+            cmd = ": `%s`" % pack_command(cfg, leaf_id, crawler, tree, branch)
+        return NO_ROUND_NEXT % {"feature": feature, "leaf": leaf_id, "cmd": cmd,
+                                "clear": _clear_words(cfg)}
+    if cause == "review":
+        return HELD_NEXT % {"label": NO_GALLEY, "approve": (
+            " and have the newest round approved" if require_approval(cfg) else "")}
+    if cause == "diff":
+        return DIFF_NEXT % {"branch": branch, "base": base}
+    return UNKNOWN_NEXT % {"feature": feature}
 
 
 # ------------------------------------------------------------------ integrate gate
@@ -240,9 +283,17 @@ def touches_ui(cfg, files):
 def gate(cfg, leaf, branch, base, cwd):
     """(verdict, why). verdict is "pass", "opt-out", "held" or "unknown"; only the first two
     merge. An answer this cannot read is UNKNOWN and refuses, never a pass."""
+    verdict, why, _cause = gate_full(cfg, leaf, branch, base, cwd)
+    return verdict, why
+
+
+def gate_full(cfg, leaf, branch, base, cwd):
+    """(verdict, why, cause): `gate` plus WHY it decided, for `gate_next`. cause is one of
+    "label", "no-ui", "no-round", "diff", "no-answer", "no-newest", "unreadable", "review",
+    "clear"."""
     leaf_id = leaf["id"] if leaf is not None else None
     if NO_GALLEY in _labels(leaf):
-        return "opt-out", "the leaf carries the %s label" % NO_GALLEY
+        return "opt-out", "the leaf carries the %s label" % NO_GALLEY, "label"
     feature = feature_name(cfg, leaf_id)
     rc, data, err = run(cfg, ["status", "--json", "--feature", feature])
     if _no_rounds(rc, err):
@@ -250,26 +301,26 @@ def gate(cfg, leaf, branch, base, cwd):
         if files is None:
             return "unknown", ("galley has no round for `%s`, and the branch's diff against %s "
                                "could not be read, so whether it touched UI is unknown"
-                               % (feature, base))
+                               % (feature, base)), "diff"
         ui = touches_ui(cfg, files)
         if not ui:
             return "opt-out", ("no round for `%s` and the branch touches nothing under %s"
-                               % (feature, ", ".join(ui_paths(cfg))))
+                               % (feature, ", ".join(ui_paths(cfg)))), "no-ui"
         return "held", ("no round for `%s`, but the branch changes UI (%s%s). A round must be "
                         "packed (`pack --feature %s`) and cleared; only a leaf added with the %s "
                         "label skips the gate." % (feature, ", ".join(ui[:3]), ", ..." if len(ui) > 3 else "",
-                                    feature, NO_GALLEY))
+                                    feature, NO_GALLEY)), "no-round"
     if rc != 0 or not isinstance(data, dict):
         return "unknown", ("galley did not answer for `%s` (exit %s): %s. Fix galley and re-run "
-                           "integrate; `doctor` checks it." % (feature, rc, err or "no output"))
+                           "integrate; `doctor` checks it." % (feature, rc, err or "no output")), "no-answer"
     if data.get("newest") is None:
         return "unknown", ("galley reports no newest round for `%s`, so there is nothing to "
                            "gate on. Pack a round under that feature, then re-run integrate."
-                           % feature)
+                           % feature), "no-newest"
     for key in ("unresolved", "damaged", "feature_unknown", "approved"):
         if key not in data:
             return "unknown", ("galley's status for `%s` has no `%s`, so it cannot be read as "
-                               "clear" % (feature, key))
+                               "clear" % (feature, key)), "unreadable"
     why = []
     if not isinstance(data["unresolved"], int) or data["unresolved"] > 0:
         why.append("%s unresolved mark(s)" % data["unresolved"])
@@ -282,8 +333,17 @@ def gate(cfg, leaf, branch, base, cwd):
     if require_approval(cfg) and data["approved"] is not True:
         why.append("the newest round is not approved")
     if why:
-        return "held", "`%s`: %s" % (feature, "; ".join(why))
-    return "pass", "`%s`: clear" % feature
+        return "held", "`%s`: %s" % (feature, "; ".join(why)), "review"
+    return "pass", "`%s`: clear" % feature, "clear"
+
+
+def close_line(verdict, why):
+    """What `close` says about the gate. A reason may already end its last sentence (most
+    multi-sentence ones do); this line ends it exactly once."""
+    return "galley: %s — %s. integrate %s." % (
+        verdict, why.rstrip().rstrip("."),
+        "will merge it on this" if verdict in ("pass", "opt-out")
+        else "will hold it until that clears")
 
 
 # ------------------------------------------------------------------ wake
