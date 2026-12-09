@@ -2174,6 +2174,17 @@ TARGETS = [
      "    return None, None\ndef _neutered_porcelain(binary, verb):\n"),
     # Added by applying the RECENCY lens: the most recently argued producer is the one with
     # the least behind it, because the argument is fresh and feels like evidence.
+    # #126. The fixed string restored EXACTLY: every plain park reads "at a usage limit",
+    # whatever it recorded — a failed first turn included. Silent because a park that really
+    # was a usage limit reads correctly either way.
+    ("waiting's why for a plain park (#126)", "campaign.waiting", "lib/showrunner/campaign.py",
+     r'(                           )(?="parked — %s" % park_why\(f\.get\("park_reason"\)\)\}\))',
+     '"parked at a usage limit — not dead, and its claim survives" if True else '),
+    ("what a plain park says about itself (#126)", "campaign.park_why",
+     "lib/showrunner/campaign.py",
+     r"(def park_why\(reason\):\n)",
+     "    return \"at a usage limit — not dead, and its claim survives\"\n"
+     "def _neutered_park_why(reason):\n"),
     ("waiting (orchestrator liveness)", "campaign.waiting", "lib/showrunner/campaign.py",
      r'(def waiting\(cfg, graph, base="HEAD", record=True\):\n)',
      "    return False, {'waiting': False, 'live_crawlers': [], 'parked_crawlers': [],\n"

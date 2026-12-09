@@ -554,6 +554,18 @@ def latest_by_leaf(entries):
     return out
 
 
+def park_why(reason):
+    """What a plain park says about itself: the reason it RECORDED, then that it is accounted for.
+
+    A park is not always a usage limit — `spawn --launch` parks a leaf whose first turn failed,
+    and a lead parks for whatever it is waiting on — so the text states the recorded reason
+    rather than assuming one. With no reason recorded it names no cause at all.
+    """
+    reason = (reason or "").strip()
+    return ("%s — accounted for, not dead, and its claim survives" % reason if reason else
+            "no reason recorded — accounted for, not dead, and its claim survives")
+
+
 def is_dead_holder(entry, leaf_status, parked):
     """A LAUNCHED Crawler whose leaf is still claimed and open, and whose process is gone.
 
@@ -870,6 +882,7 @@ def _shallow_tail(cfg, graph, entry, f, wt, record=True):
         pass
     f["leaf_status"] = leaf.get("status") if leaf else "unknown"
     f["parked"] = bool(leaf.get("parked")) if leaf else False
+    f["park_reason"] = (leaf.get("park_reason") or "") if leaf and f["parked"] else ""
 
     # BLOCKED IS NOT WORKING (issue #24). Asked of a tree that is still alive, because a refused
     # turn-end matters exactly while the process is up: that is the state where every other
@@ -1129,7 +1142,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         elif f["alive"]:
             f["verdict"] = "LIVE — do not disturb"
         elif f["parked"]:
-            f["verdict"] = "PARKED — paused at a usage limit, claim intentionally survives"
+            f["verdict"] = "PARKED — %s" % park_why(f.get("park_reason"))
         elif f["empty"] and f["leaf_status"] not in ("closed", "refuted"):
             # Contained in base only because it never contributed anything.
             f["verdict"] = "ABANDONED — the branch never received a commit"
@@ -2016,7 +2029,7 @@ def waiting(cfg, graph, base="HEAD", record=True):
                             "blocks nobody, but it is doing nothing and only its owner "
                             "can restart it")
                            if f["blocked"] else
-                           "parked at a usage limit — not dead, and its claim survives"})
+                           "parked — %s" % park_why(f.get("park_reason"))})
         elif (f["blocked"] and not worked) or (lapsed and f["alive"] and not worked):
             # The second half: a Crawler whose watcher park passed its OWN gate has no refusal
             # recorded, so without it a dead waiter would leave it reading "live" forever.

@@ -1910,6 +1910,10 @@ inert-Crawler gate either — but it is still reported, and the report says when
 is ALSO inert so its owner learns the run is stalled. A Crawler parked with `--watcher-pid` is
 the exception: it is excused only while its watcher lives (next section).
 
+A park is not always a usage limit: `spawn --launch` parks a leaf whose first turn failed, with
+`first turn failed: <the error>` as its reason. So `waiting` and `reconcile` state the reason the
+park recorded, and a park with an empty reason says none was recorded rather than naming a cause.
+
 ## A Crawler waiting on its own background waiter
 
 A Crawler whose leaf loops on a background waiter is idle on purpose, and none of the signals

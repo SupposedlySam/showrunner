@@ -996,8 +996,9 @@ must not require knowing about it.
 that dies leaves its leaf claimed forever — `ready` means unblocked *and unclaimed*, so the work
 silently leaves the queue, `ready` goes dry, and the loop terminates **reporting success** on work
 nobody did. `showrunner reap` reclaims loudly and is dry-run by default; an abandoned worktree may
-hold the only copy of real work, so it is surfaced, never deleted. A Crawler *parked* at a usage limit
-is not dead and its claim survives.
+hold the only copy of real work, so it is surfaced, never deleted. A *parked* Crawler — at a usage limit,
+or after a failed first turn — is not dead and its claim survives; `waiting` and `reconcile` state
+the reason its park recorded.
 
 **Integration means green on the merged result.** Green on a branch is evidence about a trunk that no
 longer exists once the second branch lands — two Crawlers adding an entry to the same dispatch table
