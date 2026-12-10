@@ -413,7 +413,9 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 #   dispatch.galley = {enabled, cmd (argv; default ["galley"]), app (the app's subdir),
 #                      galley (default <main checkout>/.galley), require_approval (default true),
 #                      ui_paths (what counts as a UI change; default <app>/lib)}
-# Needs galley 0.7.2 or a later 0.7.x.
+# Needs galley 0.7.2 or a later 0.7.x, or 0.8.x. From 0.8 a galley on this machine takes a
+# verdict only from a reviewer its owner named (`galley reviewers --add <name> --by <name>`);
+# a Crawler packs, answers and pulls, and never runs `galley verdict`.
 # FEATURE NAME = <campaign>/<leaf> under a campaign, else the leaf id. Branches are checkout-wide
 # and the galley is shared, so a bare id reused by a later campaign would inherit an approved
 # round. A lead's children use the MAIN checkout's galley like every other leaf.
@@ -441,8 +443,10 @@ showrunner integrate                 # serial merge, checks re-run on each MERGE
 # dropped), and each damaged mark once. Rounds map to features via `rounds --json` plus each
 # batch's `rounds`. A refused token is replaced from `changes --json` and the ring says events in
 # between were NOT read. A LINKED galley (server.json) has no `changed` file: not watched.
-# DOCTOR: `--version --json` from the app dir is 0.7.x patch >= 2; the galley dir is git-ignored;
-# warns "nothing to gate on yet" when `status --json` has no newest round.
+# DOCTOR: `--version --json` from the app dir is 0.7.2 or a later 0.7.x, or 0.8.x; the galley dir
+# is git-ignored; warns "nothing to gate on yet" when `status --json` has no newest round. From
+# 0.8, for a galley that is not linked, warns when `reviewers --json` is empty, unknown or unreadable: no
+# round can be approved, so with require_approval integrate holds every leaf that changes UI.
 showrunner reap                      # dry run; --apply to reclaim dead Crawlers' claims and locks,
                                      # close rooms they left open, and SIGTERM processes that
                                      # outlived their leaf — ONLY a process proved to be the
