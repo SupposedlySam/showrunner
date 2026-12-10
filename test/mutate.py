@@ -362,23 +362,23 @@ TARGETS = [
     # branch squash-merged and then edited again on main reads unintegrated, and `gc` holds it
     # forever (16 of 24 trees in the measured checkout).
     ("did the branch land as one commit", "campaign.landed_as", "lib/showrunner/campaign.py",
-     r"(def landed_as\(cfg, branch, base, known=None, cache=None\):\n)",
-     "    return None\ndef _neutered_landed_as(cfg, branch, base, known=None, cache=None):\n"),
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None\):\n)",
+     "    return None\ndef _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None):\n"),
     # NOT A STUB — the detector that fires on everything. Only the held controls (a squash edited
     # at merge time, a branch that never landed, a missing branch) can kill it.
     ("landed_as matching every branch", "campaign.landed_as", "lib/showrunner/campaign.py",
-     r"(def landed_as\(cfg, branch, base, known=None, cache=None\):\n)",
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None\):\n)",
      "    return {'sha': '0' * 40, 'subject': 'mutant'}\n"
-     "def _neutered_landed_as(cfg, branch, base, known=None, cache=None):\n"),
+     "def _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None):\n"),
     # "could not tell" folded into "no": a missing branch reads as checked-and-unmatched.
     ("landed_as: a missing branch reads False", "campaign.landed_as",
      "lib/showrunner/campaign.py",
-     r"(rather than once per branch\.\n    \"\"\"\n    if not branch or not branch_exists"
+     r"(never what this returns\.\n    \"\"\"\n    if not branch or not branch_exists"
      r"\(cfg, branch, known\):\n        return )None",
      "False"),
     # ...and an empty diff, which has no patch-id at all, reads as checked-and-unmatched.
     ("landed_as: an empty diff reads False", "campaign.landed_as", "lib/showrunner/campaign.py",
-     r"(        if not mine:\n            return )None",
+     r"(            if not mine:\n                return )None",
      "False"),
     # The cache ignored: correct answers, one `git log -p` per branch instead of per merge-base.
     ("landed_as: the per-pass cache is read", "campaign.landed_as",
@@ -389,6 +389,44 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(        sha = ids\.get\(pid\)\n)",
      "        cache is not None and cache.clear()\n"),
+    # landed_as's DISK cache (#128). A wrong entry reads "landed" for work that never landed,
+    # and that licenses removing a tree, so each of these is a way to trust a file too far.
+    # The version check skipped: a file another format wrote is read as this one.
+    ("landed cache: the version check", "campaign.LandedStore.load",
+     "lib/showrunner/campaign.py",
+     r"(        if not isinstance\(data, dict\) or )data\.get\(\"version\"\) != "
+     r"LANDED_CACHE_VERSION:",
+     "False:"),
+    # A corrupt file read as a HIT WITH NO ENTRIES rather than a miss: every landing reads False.
+    ("landed cache: a corrupt file is a miss", "campaign.LandedStore.load",
+     "lib/showrunner/campaign.py",
+     r"(            data = json\.loads\(text\)\n        except ValueError:\n)            return\n",
+     "            self.range = lambda mb, base: {'ids': {}, 'dups': False}\n            return\n"),
+    # "Cannot tell" stored as a result: a failed `git log -p` caches an empty map for good.
+    ("landed cache: None is never stored", "campaign._stored_range",
+     "lib/showrunner/campaign.py",
+     r"(    got = _range_ids\(cfg, mb, base_sha\)\n    if got is None:\n)        return None\n",
+     "        store.put_range(mb, base_sha, {}, False)\n        return None\n"),
+    # The incremental path without its ancestry check: a rewritten base keeps the old ids,
+    # including landings the rewrite removed.
+    ("landed cache: incremental only from an ancestor", "campaign._stored_range",
+     "lib/showrunner/campaign.py",
+     r"(        rc, _, _ = git\(\[\"merge-base\", \"--is-ancestor\", old, base_sha\], "
+     r"cwd=cfg\.root\)\n)        if rc != 0:\n            continue\n",
+     "        pass\n"),
+    # The producers behind it, each neutered to its quiet form: no range read, no signature (so
+    # nothing loads or saves), and a save that writes nothing. Each costs the warm pass its
+    # cache, or every answer, and the cold/warm assertions see it.
+    ("landed cache: the range read", "campaign._range_ids", "lib/showrunner/campaign.py",
+     r"(def _range_ids\(cfg, lo, hi\):\n)",
+     "    return None\ndef _neutered_range_ids(cfg, lo, hi):\n"),
+    ("landed cache: its signature", "campaign.LandedStore.signature",
+     "lib/showrunner/campaign.py",
+     r"(    def signature\(self\):\n)",
+     "        return None\n    def _neutered_signature(self):\n"),
+    ("landed cache: the save", "campaign.LandedStore.save", "lib/showrunner/campaign.py",
+     r"(    def save\(self\):\n)",
+     "        return False\n    def _neutered_save(self):\n"),
     ("patch-ids of a patch", "campaign._patch_id", "lib/showrunner/campaign.py",
      r"(def _patch_id\(cfg, patch\):\n)",
      "    return None\ndef _neutered_patch_id(cfg, patch):\n"),
@@ -400,6 +438,11 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(        f\[\"landed_as\"\] = \(None if )f\[\"merged\"\] or f\[\"content_in_base\"\] is True",
      "False"),
+    # The cache saved only by recording passes: `snapshot`, the poller, pays the full log every run.
+    ("reconcile saves the patch-id cache under record=False too", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r"(no answer\.\n)    _store\.save\(\)\n",
+     "    if record:\n        _store.save()\n"),
     # Each reclaim site with the fourth ground dropped from its condition.
     ("gc: landed_as as a take ground", "campaign.reclaimable", "lib/showrunner/campaign.py",
      r"(        elif not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"

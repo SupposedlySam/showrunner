@@ -572,6 +572,13 @@ unintegrated. A null means "could not tell", never "no":
   null when `merged` or `content_in_base` already answered, or when it could not tell: the
   branch is gone, git failed, or the branch changed nothing. `gc` treats a commit here as
   integrated.
+  Its patch-ids are cached by full SHA in `<scratch_root>/_cache/landed.json`: one
+  `(merge-base, base)` range each, plus each `(merge-base, branch tip)` diff. With the base
+  unchanged, no `git log -p` runs. A base that moved forward reads only old..new. A rewritten base,
+  a repeated id, or a file that is missing, unparseable, of another version or signature (git
+  argv, `git --version`, `diff.*` config) is recomputed in full. Failures are never stored. A save
+  keeps only what that pass used. `snapshot` saves it too: it is derived local state, not the
+  campaign record. The answer is the same with or without the cache.
 - `branch_exists`: the recorded branch still exists locally.
 - `integrated_via`: `{crawler, branch, merged, landed_as, pr}` of a leaf integrated on its own
   evidence whose branch carries this one's tip (the early commits of a squashed PR), else null.
