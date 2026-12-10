@@ -53,10 +53,11 @@ target gets optimised rather than understood:
 * **A kill count is not coverage.** Ten assertions reading one line of output all flip
   together and count ten. A high number can mean one well-tested behaviour or ten; the
   number cannot tell you which, and neither can it be made to.
-* **Nothing here reads shell.** `install.sh` and `prototype/*.sh` have no AST and no
-  mutation harness, so they are outside this entirely — stated as a limit rather than left
-  to be discovered, because a denominator that silently excludes a language is the same
-  false green as one that silently excludes a file.
+* **Nothing here reads shell.** `install.sh` and `prototype/*.sh` have no AST, so the
+  accounting cannot derive their producers and they are outside it — stated as a limit rather
+  than left to be discovered, because a denominator that silently excludes a language is the
+  same false green as one that silently excludes a file. The few hand-written anchors on
+  `install.sh` in PAYLOAD_TARGETS are spot checks, not coverage.
 * **It only covers the producers in TARGETS**, chosen as the things that *gate or decide*:
   guards, validators, detectors, routers. Everything else is either excluded in `NOT_SWEPT`
   with a reason or fails the accounting. So "0 unprotected" is a statement about the swept
@@ -1892,6 +1893,14 @@ TARGETS = [
     ("the copy's stamp, written", "pin.write_install_stamp", "lib/showrunner/pin.py",
      r"(def write_install_stamp\(dest, stamp\):\n)",
      "    return None\ndef _neutered_write_install_stamp(dest, stamp):\n"),
+    # `install.sh --ref` VERIFIES the exported commit in the clone. The reassuring wrong answer
+    # is the declared stamp the export's own installer already wrote: the sha the caller named,
+    # unresolved, and marked as nobody having checked it.
+    ("a --ref copy's stamp, verified", "pin.ref_install_stamp", "lib/showrunner/pin.py",
+     r"(def ref_install_stamp\(repo, commit\):\n)",
+     "    return {'kind': 'declared', 'sha': commit, 'dirty': None, 'tags': [], "
+     "'branch': None, 'origin': None, 'path': repo}\n"
+     "def _neutered_ref_install_stamp(repo, commit):\n"),
     ("what code is running", "pin.describe", "lib/showrunner/pin.py",
      r"(def describe\(\):\n)",
      "    return 'showrunner 0.1.0'\ndef _neutered_describe():\n"),
@@ -2853,6 +2862,18 @@ PAYLOAD_TARGETS += [
      r"(stated at 47)1", "2"),
     ("BOUNDARY cites 1209 as 1210", "boundary.cite.1209", "docs/BOUNDARY.md",
      r"(guard-writes-impl\.sh:12)09", "10"),
+]
+
+
+# MUTANTS OF THE INSTALLER, which is shell and so has no function key either; the same regex
+# anchors reach it. `install.sh --ref` exports the ref's tree: installing the clone's WORKING
+# TREE instead runs, succeeds, stamps the ref's sha, and leaves the clone untouched, so only an
+# assertion about WHICH code landed can flip.
+PAYLOAD_TARGETS += [
+    ("--ref exports the working tree", "install.ref-export",
+     "install.sh",
+     r"(\n)(?=  git -C \"\$SRC\" archive --format=tar \"\$REF_SHA\")",
+     '  (cd "$SRC" && tar --exclude=.git -cf - .) | tar -x -C "$EXPORT"; : # '),
 ]
 
 

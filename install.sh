@@ -14,23 +14,33 @@ COPY=0
 SKILLS=ask
 TARGET="."
 SOURCE_COMMIT="${SHOWRUNNER_SOURCE_COMMIT:-}"
-# A WHILE LOOP, not `for arg`, because --source-commit takes a value.
+REF=""
+HAVE_REF=0
+# Every argument except --ref and the skills flags, in order: what an exported tree's own
+# install.sh is handed under --ref. The skills step stays HERE, because it links into the
+# source, and an export is deleted when this script exits.
+FWD=()
+# A WHILE LOOP, not `for arg`, because --source-commit and --ref take a value.
 while [ "$#" -gt 0 ]; do
   arg="$1"
   shift
   case "$arg" in
+    --ref=*) REF="${arg#*=}"; HAVE_REF=1; continue ;;
+    --ref)
+      if [ "$#" = 0 ]; then echo "install.sh: --ref needs a git ref (a tag, branch or commit)" >&2; exit 64; fi
+      REF="$1"; HAVE_REF=1; shift; continue ;;
     --source-commit=*) SOURCE_COMMIT="${arg#*=}" ;;
     --source-commit)
       if [ "$#" = 0 ]; then echo "install.sh: --source-commit needs a commit hash" >&2; exit 64; fi
-      SOURCE_COMMIT="$1"; shift ;;
+      SOURCE_COMMIT="$1"; FWD+=("$arg"); arg="$1"; shift ;;
     --central) CENTRAL=1 ;;
     --local)   LOCAL=1 ;;
     --shared)  SHARED=1 ;;
     --copy)    COPY=1 ;;
-    --skills) SKILLS=yes ;;
-    --no-skills) SKILLS=no ;;
+    --skills) SKILLS=yes; continue ;;
+    --no-skills) SKILLS=no; continue ;;
     -h|--help)
-      echo "usage: ./install.sh [--local|--shared] [--central|--copy] [--skills|--no-skills] /path/to/your/project"
+      echo "usage: ./install.sh [--local|--shared] [--central|--copy] [--skills|--no-skills] [--ref <ref>] /path/to/your/project"
       echo
       echo "  With no mode flag, a re-install KEEPS the mode the target already has: a --local"
       echo "  install stays local and a --central one stays central. A mode changes only when"
@@ -55,10 +65,15 @@ while [ "$#" -gt 0 ]; do
       echo "              for a source tree with NO .git (a packager copied it): the commit it"
       echo "              was cut from, recorded in .showrunner/INSTALLED as DECLARED, not verified."
       echo "              Env: SHOWRUNNER_SOURCE_COMMIT. From a git clone, git answers instead."
+      echo "  --ref <ref> install the tree of <ref> (a tag, branch or commit) from this git clone"
+      echo "              instead of its working tree. The ref is exported to a temporary"
+      echo "              directory, so the clone's HEAD, index, working tree and branches stay"
+      echo "              exactly where they are. The stamp names the ref's commit, verified."
       exit 0 ;;
     -*) echo "install.sh: unknown option $arg" >&2; exit 64 ;;
     *)  TARGET="$arg" ;;
   esac
+  FWD+=("$arg")
 done
 
 if [ "$LOCAL" = 1 ] && [ "$SHARED" = 1 ]; then
@@ -75,6 +90,154 @@ if [ -n "$SOURCE_COMMIT" ] && ! printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-
   echo "install.sh: --source-commit '$SOURCE_COMMIT' is not a commit hash (7-64 hex characters)." >&2
   echo "  A ref name would be recorded as if it were a commit; resolve it first." >&2
   exit 64
+fi
+
+# ------------------------------------------------------------------- skills
+# THE ONE THING THIS SCRIPT WRITES OUTSIDE THE TARGET REPO, so it is the one thing it asks about.
+# The skills are what makes showrunner reachable without remembering the CLI, and they are global
+# by nature: the question "what are my agents doing" gets asked from whichever project you are
+# standing in, not from the one that happens to have been installed last.
+#
+# ASKS ONLY ON A TTY, and defaults to doing nothing. `curl | bash`, CI and the test suite all run
+# with stdin closed or piped — an installer that blocks there for an answer nobody can type is an
+# installer that hangs, and one that assumes "yes" writes into a HOME nobody offered it.
+SKILLS_SRC="$SRC/.claude/skills"
+SKILLS_DEST="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
+SKILL_NAMES="showrunner sr-status sr-doctor sr-install"
+
+skills_missing() {
+  local name missing=""
+  for name in $SKILL_NAMES; do
+    [ -d "$SKILLS_SRC/$name" ] || continue
+    if [ ! -e "$SKILLS_DEST/$name" ] && [ ! -L "$SKILLS_DEST/$name" ]; then
+      missing="$missing $name"
+    fi
+  done
+  echo "${missing# }"
+}
+
+install_skills() {
+  local name linked=0 copied=0 kept=0
+  mkdir -p "$SKILLS_DEST"
+  for name in $SKILL_NAMES; do
+    [ -d "$SKILLS_SRC/$name" ] || continue
+    if [ -e "$SKILLS_DEST/$name" ] || [ -L "$SKILLS_DEST/$name" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    # SYMLINK, NOT COPY, when it can: a copy is a second source of truth that goes stale in
+    # exactly the way `--central` exists to stop, and nothing would ever tell you it had.
+    if ln -s "$SKILLS_SRC/$name" "$SKILLS_DEST/$name" 2>/dev/null; then
+      linked=$((linked + 1))
+    else
+      cp -R "$SKILLS_SRC/$name" "$SKILLS_DEST/$name"
+      copied=$((copied + 1))
+    fi
+  done
+  [ "$linked" = 0 ] || echo "  linked  $linked skill(s) → $SKILLS_DEST (they follow this checkout)"
+  [ "$copied" = 0 ] || echo "  copied  $copied skill(s) → $SKILLS_DEST (a COPY — it will not follow this checkout)"
+  [ "$kept" = 0 ]   || echo "  kept    $kept skill(s) already in $SKILLS_DEST — not replaced"
+}
+
+skills_step() {
+MISSING="$(skills_missing)"
+case "$SKILLS" in
+  no)
+    # SAID, not silent. "Nothing was written" is also what a failed install looks like, and a
+    # flag whose whole effect is an absence should leave a line the reader can point at.
+    if [ -n "$MISSING" ]; then
+      echo "  note    --no-skills: Claude Code skills NOT installed ($MISSING)."
+      echo "          Nothing was written to $SKILLS_DEST. Add them later with:"
+      echo "            $SRC/install.sh --skills $TARGET"
+    fi ;;
+  yes) install_skills ;;
+  *)
+    if [ -z "$MISSING" ]; then
+      : # every skill is already there; nothing to ask about
+    elif [ -t 0 ] && [ -t 1 ]; then
+      echo
+      echo "Claude Code skills for showrunner are not installed for your user:"
+      echo "   $MISSING"
+      echo "  They are global on purpose — you ask 'what are my agents doing' from whatever"
+      echo "  project you are standing in. Linked, not copied, so they follow this checkout."
+      printf '  Install them into %s? [y/N] ' "$SKILLS_DEST"
+      read -r reply || reply=""
+      case "$reply" in
+        [yY]*) install_skills ;;
+        *) echo "  skipped — re-run with --skills, or link them yourself" ;;
+      esac
+    else
+      echo "  note    Claude Code skills are available but NOT installed ($MISSING)."
+      echo "          Non-interactive run, so nothing was written to $SKILLS_DEST."
+      echo "          Add them with:  $SRC/install.sh --skills $TARGET"
+    fi ;;
+esac
+
+}
+
+# ------------------------------------------------------------------- --ref
+# INSTALL A REF WITHOUT CHECKING IT OUT. The clone this runs from is often somebody's working
+# checkout, and an upgrade that moves its HEAD moves it out from under them. So the ref's tree
+# is exported into a temporary directory and THAT tree's install.sh does the install: the code
+# installed is the ref's, the installer is the ref's, and the clone's HEAD, index, working tree
+# and branch refs are never written. Everything below this block is the export's job.
+if [ "$HAVE_REF" = 1 ]; then
+  if [ -z "$REF" ]; then
+    echo "install.sh: --ref needs a git ref (a tag, branch or commit)" >&2
+    exit 64
+  fi
+  if [ -n "$SOURCE_COMMIT" ]; then
+    echo "install.sh: --ref and --source-commit both name the commit; pass one." >&2
+    echo "  --ref resolves it in this clone, which is the verified answer." >&2
+    exit 64
+  fi
+  # THIS directory must be the clone's top level. A copy sitting inside some other repo would
+  # otherwise resolve the ref in THAT repo and install code that is not showrunner's.
+  SRC_TOP="$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$SRC_TOP" ] || [ "$(cd "$SRC_TOP" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
+    echo "install.sh: --ref needs a git clone, and $SRC is not one (no .git)." >&2
+    echo "  Without git there is no ref to resolve; install this tree as it is, without --ref." >&2
+    exit 64
+  fi
+  REF_SHA="$(git -C "$SRC" rev-parse --verify --quiet "$REF^{commit}" 2>/dev/null || true)"
+  if [ -z "$REF_SHA" ]; then
+    echo "install.sh: --ref '$REF' does not resolve to a commit in $SRC." >&2
+    echo "  Nothing was installed. For a release tag, fetch first: git -C $SRC fetch --tags --force" >&2
+    exit 64
+  fi
+  EXPORT="$(mktemp -d "${TMPDIR:-/tmp}/showrunner-ref.XXXXXX")"
+  # Removed on EVERY exit, the failing ones included; a signal exits through the same trap.
+  trap 'rm -rf "$EXPORT"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # The ref's TREE, from the object store. `git archive` reads objects and writes nothing in
+  # the clone, so there is no index, HEAD or worktree registration to put back afterwards.
+  git -C "$SRC" archive --format=tar "$REF_SHA" | tar -x -C "$EXPORT"
+  if [ ! -f "$EXPORT/install.sh" ]; then
+    echo "install.sh: --ref '$REF' ($REF_SHA) has no install.sh at its top level." >&2
+    exit 64
+  fi
+  echo "Exported $REF ($REF_SHA) — this clone's checkout is not touched."
+  # --no-skills: the export's skills would be links into a directory that is about to go.
+  # The skills step runs below, from this clone, as it would without --ref.
+  set +e
+  bash "$EXPORT/install.sh" --no-skills --source-commit "$REF_SHA" ${FWD[@]+"${FWD[@]}"}
+  RC=$?
+  set -e
+  [ "$RC" = 0 ] || exit "$RC"
+  # The export's installer stamped the commit as DECLARED, because the export has no .git.
+  # Git resolved it here, so it is re-stamped as verified, from this clone.
+  TARGET="$(git -C "$TARGET" rev-parse --show-toplevel)"
+  if [ -d "$TARGET/.showrunner/lib/showrunner" ]; then
+    # No bytecode: running this clone's binary would otherwise leave __pycache__ in its tree.
+    STAMP_OUT=$(PYTHONDONTWRITEBYTECODE=1 "$SRC/bin/showrunner" self --stamp-install \
+                "$TARGET/.showrunner" --source-commit "$REF_SHA" --source-git "$SRC" 2>&1) || {
+      echo "install.sh: could not record provenance: $STAMP_OUT" >&2; exit 70; }
+    printf '%s\n' "$STAMP_OUT" | sed '1s/^/  verified /; 2,$s/^/           /'
+    echo "           (git resolved $REF here; this replaces the declared stamp above)"
+  fi
+  skills_step
+  exit 0
 fi
 
 if [ ! -d "$TARGET" ]; then
@@ -444,85 +607,7 @@ if [ "$SHARED" = "1" ] && [ "$WAS_LOCAL" = "1" ]; then
   fi
 fi
 
-# ------------------------------------------------------------------- skills
-# THE ONE THING THIS SCRIPT WRITES OUTSIDE THE TARGET REPO, so it is the one thing it asks about.
-# The skills are what makes showrunner reachable without remembering the CLI, and they are global
-# by nature: the question "what are my agents doing" gets asked from whichever project you are
-# standing in, not from the one that happens to have been installed last.
-#
-# ASKS ONLY ON A TTY, and defaults to doing nothing. `curl | bash`, CI and the test suite all run
-# with stdin closed or piped — an installer that blocks there for an answer nobody can type is an
-# installer that hangs, and one that assumes "yes" writes into a HOME nobody offered it.
-SKILLS_SRC="$SRC/.claude/skills"
-SKILLS_DEST="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
-SKILL_NAMES="showrunner sr-status sr-doctor sr-install"
-
-skills_missing() {
-  local name missing=""
-  for name in $SKILL_NAMES; do
-    [ -d "$SKILLS_SRC/$name" ] || continue
-    if [ ! -e "$SKILLS_DEST/$name" ] && [ ! -L "$SKILLS_DEST/$name" ]; then
-      missing="$missing $name"
-    fi
-  done
-  echo "${missing# }"
-}
-
-install_skills() {
-  local name linked=0 copied=0 kept=0
-  mkdir -p "$SKILLS_DEST"
-  for name in $SKILL_NAMES; do
-    [ -d "$SKILLS_SRC/$name" ] || continue
-    if [ -e "$SKILLS_DEST/$name" ] || [ -L "$SKILLS_DEST/$name" ]; then
-      kept=$((kept + 1))
-      continue
-    fi
-    # SYMLINK, NOT COPY, when it can: a copy is a second source of truth that goes stale in
-    # exactly the way `--central` exists to stop, and nothing would ever tell you it had.
-    if ln -s "$SKILLS_SRC/$name" "$SKILLS_DEST/$name" 2>/dev/null; then
-      linked=$((linked + 1))
-    else
-      cp -R "$SKILLS_SRC/$name" "$SKILLS_DEST/$name"
-      copied=$((copied + 1))
-    fi
-  done
-  [ "$linked" = 0 ] || echo "  linked  $linked skill(s) → $SKILLS_DEST (they follow this checkout)"
-  [ "$copied" = 0 ] || echo "  copied  $copied skill(s) → $SKILLS_DEST (a COPY — it will not follow this checkout)"
-  [ "$kept" = 0 ]   || echo "  kept    $kept skill(s) already in $SKILLS_DEST — not replaced"
-}
-
-MISSING="$(skills_missing)"
-case "$SKILLS" in
-  no)
-    # SAID, not silent. "Nothing was written" is also what a failed install looks like, and a
-    # flag whose whole effect is an absence should leave a line the reader can point at.
-    if [ -n "$MISSING" ]; then
-      echo "  note    --no-skills: Claude Code skills NOT installed ($MISSING)."
-      echo "          Nothing was written to $SKILLS_DEST. Add them later with:"
-      echo "            $SRC/install.sh --skills $TARGET"
-    fi ;;
-  yes) install_skills ;;
-  *)
-    if [ -z "$MISSING" ]; then
-      : # every skill is already there; nothing to ask about
-    elif [ -t 0 ] && [ -t 1 ]; then
-      echo
-      echo "Claude Code skills for showrunner are not installed for your user:"
-      echo "   $MISSING"
-      echo "  They are global on purpose — you ask 'what are my agents doing' from whatever"
-      echo "  project you are standing in. Linked, not copied, so they follow this checkout."
-      printf '  Install them into %s? [y/N] ' "$SKILLS_DEST"
-      read -r reply || reply=""
-      case "$reply" in
-        [yY]*) install_skills ;;
-        *) echo "  skipped — re-run with --skills, or link them yourself" ;;
-      esac
-    else
-      echo "  note    Claude Code skills are available but NOT installed ($MISSING)."
-      echo "          Non-interactive run, so nothing was written to $SKILLS_DEST."
-      echo "          Add them with:  $SRC/install.sh --skills $TARGET"
-    fi ;;
-esac
+skills_step
 
 echo
 echo "Done. Next:"

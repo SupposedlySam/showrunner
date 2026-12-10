@@ -2001,7 +2001,18 @@ def _stamp_install(args):
     dest = os.path.abspath(os.path.expanduser(args.stamp_install))
     if not os.path.isdir(dest):
         die("self --stamp-install: %s is not a directory" % dest, code=64)
-    stamp = pin.install_stamp(pin.code_root(), declared)
+    if args.source_git:
+        # `install.sh --ref`: the copy came from an export of `declared`, and the clone at
+        # --source-git is asked to resolve it, so the commit is recorded as verified.
+        if not declared:
+            die("self --stamp-install: --source-git needs --source-commit, the commit that "
+                "was exported", code=64)
+        stamp = pin.ref_install_stamp(os.path.expanduser(args.source_git), declared)
+        if stamp is None:
+            die("self --stamp-install: %s does not resolve %s to a commit, so nothing verifies "
+                "it" % (args.source_git, declared), code=64)
+    else:
+        stamp = pin.install_stamp(pin.code_root(), declared)
     pin.write_install_stamp(dest, stamp)
     if stamp is None:
         print("unknown — %s has no .git and no --source-commit was given, so NO commit names "
@@ -5287,6 +5298,10 @@ def build_parser():
     s.add_argument("--source-commit", metavar="SHA",
                    help="with --stamp-install, for a tree with no .git: the commit it was cut "
                         "from, recorded as DECLARED, not verified (env: SHOWRUNNER_SOURCE_COMMIT)")
+    s.add_argument("--source-git", metavar="CLONE",
+                   help="with --stamp-install and --source-commit: the git clone the copy was "
+                        "exported from (install.sh --ref). Git resolves the commit there, so "
+                        "it is recorded as verified")
     s.set_defaults(func=cmd_self)
 
     s = sub.add_parser("lock", help="single-consumer resource locks")
