@@ -410,6 +410,16 @@ def cmd_doctor(args):
     else:
         print("  %s no resources configured — nothing is serialized, so `default_lane: "
               "serialized` has no lock to take." % (YEL + "warn " + OFF))
+    # A COUNT AN OUTSIDE POLICY SETS is shown with where it came from; a fallback is a warn,
+    # because it means the policy is down or wrote something showrunner will not use.
+    for name in ls.all_names():
+        spec = ls.spec(name)
+        if spec and spec.get("capacity_from"):
+            pool = ls.pool(name)
+            fell = pool.capacity_source.startswith("fallback")
+            print("  %s resource %s: capacity %d (%s)"
+                  % ((YEL + "warn " + OFF) if fell else (GRN + "ok   " + OFF), name,
+                     pool.capacity, pool.capacity_source))
 
     for line in harness.report(cfg):
         print("  %s %s" % (GRN + "ok   " + OFF, line))
@@ -1713,10 +1723,12 @@ def cmd_lock_status(args):
         pool = ls.pool(name)
         # A POOL OR A MACHINE-WIDE RESOURCE SAYS SO, then one line per slot. A capacity-1 repo
         # resource prints exactly the one line it always has.
+        # THE COUNT SAYS WHERE IT CAME FROM: configured, default, from <file>, or the fallback.
         indent = ""
-        if pool.capacity > 1 or pool.scope != locks.REPO:
-            print("%-14s capacity %d, %s (%s)"
+        if pool.capacity > 1 or pool.scope != locks.REPO or pool.capacity_from:
+            print("%-14s capacity %d%s, %s (%s)"
                   % (name, pool.capacity,
+                     " (%s)" % pool.capacity_source,
                      "machine-wide" if pool.scope == locks.MACHINE else "this repo", pool.root))
             indent = "  "
         for lock, state, h in pool.states():
@@ -3113,7 +3125,8 @@ def cmd_lock_run(args):
                                                "path": "run", "waited": _waited_field(args.wait)},
                                               **_refused_fields(pool)))
         eprint("BLOCKED: %s.%s" % (pool.blocked(),
-                                   " One consumer at a time." if pool.capacity == 1 else ""))
+                                   " One consumer at a time." if pool.capacity == 1
+                                   and not pool.capacity_from else ""))
         return 2
     events.emit(cfg, "lock.acquired", {"resource": args.resource, "who": args.holder,
                                        "lock_pid": os.getpid(), "path": "run",

@@ -1866,6 +1866,16 @@ went quiet is waiting, not hung. Any resource can take `"capacity": N` (N slots,
 live-PID lock) and `"scope": "machine"`; `suite` has no match patterns, so it changes no lane,
 guard or collision decision in a repo that does not declare it with patterns.
 
+**A resource's count can come from a file:** `"capacity_from": "<path>"` (absolute or `~`), in the
+project or user-level config, also on the built-in `suite`. The file holds one whole number
+(whitespace allowed), and showrunner reads it on every `lock run` attempt (each `--wait` poll
+included), every `lock guard` check, and in `lock status` and `doctor`. A missing or unreadable
+file, or anything but a whole number from 1 to 256, falls back to the capacity the resource has
+without it (`capacity`, else the default), so the minimum is 1: a policy can narrow a pool to one
+consumer, never stop it. A count below the slots already held stops nothing; those stay HELD until
+released, and a new take waits until fewer are held than the count. `lock status` shows the count
+and its source (`from <path>`, `fallback: <why>`, `configured`, `default`); BLOCKED lines give it.
+
 **`.showrunner/bin/showrunner` works in your tree the same as in the main checkout**, so a
 verify line that names it by that relative path runs here too. It is gitignored and `git worktree
 add` carries tracked files only, so `spawn`, `worktree fork` and `resume` link it in: a real

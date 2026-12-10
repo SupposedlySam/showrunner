@@ -234,6 +234,27 @@ Override it like any resource, in the project or the user-level config:
 machine-wide `suite` override lists it too. `suite` has no `match` patterns, so it routes no leaf,
 blocks no `lock guard` and changes no lane in a repo that does not declare it with patterns.
 
+**An outside policy can set the count.** A resource entry may carry `"capacity_from": "<path>"`, an
+absolute path or one starting with `~`, in the project or user-level config:
+`{"name": "suite", "capacity_from": "~/.config/slots/suite"}` works for the built-in `suite` with no
+other change. The file holds one whole number, surrounding whitespace allowed, and showrunner reads
+it each time it considers a slot: on every attempt of `lock run`, including each poll of a queued
+`--wait`, on every `lock guard` check, and in `lock status` and `doctor`. A process that watches the
+machine (memory pressure, someone at the keyboard) rewrites the file; showrunner keeps the mutex and
+the queue and holds no policy of its own.
+
+- A missing or unreadable file, or content that is not a whole number from 1 to 256, falls back to
+  the capacity the resource has without the file (its `capacity`, else the computed default). A
+  policy that is down never blocks work and never invents a count. The minimum is therefore 1: a
+  policy can narrow a pool to one consumer but cannot stop it.
+- A count below the slots already held stops nothing. Those slots stay held, show as HELD, and are
+  released normally; a new take waits until fewer slots are held than the current count, and never
+  uses a slot numbered above it.
+- `lock status` prints the count with its source: `from <path>`, `fallback: <why>`, `configured` or
+  `default`. `doctor` prints the count and source of every resource that has `capacity_from`, as a
+  warn when it fell back. The BLOCKED lines of `lock run` and `lock guard` and the `--wait` line give
+  the current count and its source.
+
 > **What the lock does not cover**, stated in the guard itself: `lock guard` is a verb matcher, and a
 > rogue raw command that matches no pattern escapes it. Routing and guarding are optimisations; the
 > lock is the guarantee only where the *consumer* takes it. Belt and suspenders.

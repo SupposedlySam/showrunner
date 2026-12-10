@@ -587,10 +587,12 @@ class Config:
             if not r.get("match") and r.get("name") not in _locks.BUILTIN:
                 out.append(("warn", "resource %r has no match patterns — nothing will route to it"
                             % r.get("name")))
-            if r.get("scope") is not None or r.get("capacity") is not None:
+            if (r.get("scope") is not None or r.get("capacity") is not None
+                    or r.get("capacity_from") is not None):
                 problem = _locks.spec_problem({"name": r.get("name"),
                                                "scope": r.get("scope") or _locks.REPO,
-                                               "capacity": r.get("capacity", 1)})
+                                               "capacity": r.get("capacity", 1),
+                                               "capacity_from": r.get("capacity_from")})
                 if problem:
                     out.append(("error", problem))
 
