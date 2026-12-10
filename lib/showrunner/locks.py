@@ -319,25 +319,97 @@ def _waited(seconds):
     return "%dh%02dm" % (h, rest // 60)
 
 
-class Pool:
-    """N slots of one resource. Acquire takes any FREE slot, or reclaims a PROVED-DEAD one."""
+# CAPACITY FROM A FILE (#127). An outside policy — memory pressure, someone at the keyboard —
+# rewrites one file holding one whole number, and the pool reads it EACH TIME a slot is
+# considered: every attempt of `lock run` (each poll of `--wait` included), every guard check,
+# every `lock status`. showrunner keeps the mutex and the queue; the policy is not in here.
+#
+# A file that is missing, unreadable, or not a whole number from 1 to CAPACITY_FROM_MAX answers
+# the capacity the pool would have without it — a policy that is down never blocks work and
+# never invents a count. The minimum is therefore 1: a policy can narrow a pool to one consumer,
+# never stop it. The upper bound exists because each slot is a Lock object a status prints.
+CAPACITY_FROM_MAX = 256
 
-    def __init__(self, root, name, capacity=1, scope=REPO, record=None):
+
+def read_capacity(path, fallback):
+    """(count, source) for a `capacity_from` file: the file's whole number and "from <path>", or
+    `fallback` and "fallback: <why>"."""
+    try:
+        with open(path) as fh:
+            raw = fh.read(4096)
+    except FileNotFoundError:
+        return fallback, "fallback: %s is missing" % path
+    except (OSError, UnicodeDecodeError) as exc:
+        return fallback, "fallback: cannot read %s (%s)" % (path, getattr(exc, "strerror", None)
+                                                            or exc)
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= CAPACITY_FROM_MAX:
+        return fallback, ("fallback: %s holds %r, not a whole number from 1 to %d"
+                          % (path, text[:40], CAPACITY_FROM_MAX))
+    return int(text), "from %s" % path
+
+
+class Pool:
+    """N slots of one resource. Acquire takes any FREE slot, or reclaims a PROVED-DEAD one.
+
+    N is `capacity`, or — with `capacity_from` — whatever that file says at each `refresh`.
+    `slots` are the indices a NEW take may use (0..N-1). `extra` are slots at N or above that
+    exist on disk, left by a larger count: they stay held, show as held and count against N,
+    and are released normally, but no new take ever lands on one.
+    """
+
+    def __init__(self, root, name, capacity=1, scope=REPO, record=None, capacity_from=None,
+                 source="configured"):
         self.root = root
         self.name = name
         self.scope = scope
-        self.capacity = max(1, int(capacity))
+        self.static_capacity = max(1, int(capacity))
+        self.static_source = source
+        self.capacity_from = capacity_from
         # Written into every slot this pool takes, beside the caller's own extras. A machine-scoped
         # pool records the repo it was taken from, so a waiter in ANOTHER repo can say which one.
         self.record = dict(record or {})
-        self.slots = [Lock(root, slot_name(name, i)) for i in range(self.capacity)]
+        self.refresh()
+
+    def refresh(self):
+        """Re-read the count, and rebuild the slots a new take may use. Called per attempt."""
+        if self.capacity_from:
+            self.capacity, self.capacity_source = read_capacity(self.capacity_from,
+                                                                self.static_capacity)
+            if self.capacity_source.startswith("fallback"):
+                self.capacity_source += "; %s capacity %d" % (self.static_source,
+                                                              self.static_capacity)
+        else:
+            self.capacity, self.capacity_source = self.static_capacity, self.static_source
+        self.slots = [Lock(self.root, slot_name(self.name, i)) for i in range(self.capacity)]
+        self.extra = self._beyond()
+        return self.capacity
+
+    def _beyond(self):
+        """Slots on disk at an index at or above the current count, found by prefix."""
+        try:
+            present = os.listdir(self.root)
+        except OSError:
+            return []
+        pat = re.compile(r"^%s\.(\d+)\.lock$" % re.escape(self.name))
+        idx = sorted(int(m.group(1)) for m in (pat.match(d) for d in present) if m)
+        return [Lock(self.root, slot_name(self.name, i - 1)) for i in idx if i - 1 >= self.capacity]
 
     def states(self):
-        return [(lock,) + lock.state() for lock in self.slots]
+        return [(lock,) + lock.state() for lock in self.slots + self.extra]
 
     def holders(self):
         """Every holder a refusal names: each slot somebody holds (HELD or STALE), in slot order."""
         return [h for _, state, h in self.states() if state != FREE and h]
+
+    def _open_slots(self, rows):
+        """The slots a new take may try now: FREE or STALE, below the current count, and none at
+        all while the slots held (or UNREADABLE, which cannot be proved dead) reach the count."""
+        occupied = sum(1 for _, state, _ in rows if state in (HELD, UNREADABLE))
+        if occupied >= self.capacity:
+            return []
+        usable = {lock.name for lock in self.slots}
+        return [lock for lock, state, _ in rows if state in (FREE, STALE) and lock.name in usable]
 
     def blocked(self, holders=None):
         """What a BLOCKED line says after the colon, naming EVERY holder of the pool.
@@ -345,16 +417,22 @@ class Pool:
         Capacity 1 keeps the single-lock wording, `'x' held by pid N (who)`. Above 1 it states
         the capacity and lists each holder — pid, who, and the repo for a machine-scoped pool —
         because naming one holder of a full pool reads as "one consumer at a time", which is
-        false there, and sends the reader to wait on the one pid that may not free first.
+        false there, and sends the reader to wait on the one pid that may not free first. A pool
+        with `capacity_from` always says the current count and where it came from, since the
+        count it refused at is not the one in any config.
         """
         hs = self.holders() if holders is None else holders
-        if self.capacity == 1:
+        if self.capacity == 1 and not self.capacity_from:
             h = hs[0] if hs else {}
             return "%r held by pid %s (%s)" % (self.name, h.get("pid"), h.get("who"))
         parts = []
         for h in hs:
             extra = ", %s" % (h.get("repo") or "?") if self.scope == MACHINE else ""
             parts.append("pid %s (%s%s)" % (h.get("pid"), h.get("who"), extra))
+        if self.capacity_from:
+            return "%r: %d held at a current capacity of %d (%s), by %s" % (
+                self.name, len(hs), self.capacity, self.capacity_source,
+                "; ".join(parts) or "nobody readable")
         return "%r: all %d slots held, by %s" % (self.name, self.capacity,
                                                  "; ".join(parts) or "nobody readable")
 
@@ -382,18 +460,20 @@ class Pool:
         deadline = start + max(0, wait)
         shown = None
         while True:
+            # THE COUNT IS READ PER ATTEMPT, so a queued `--wait` follows a policy that raises or
+            # lowers it without being restarted.
+            self.refresh()
             unreadable = None
-            held = []
-            for lock in self.slots:
+            rows = []
+            for lock in self.slots + self.extra:
                 state, h = lock.state()
                 if state == UNREADABLE:
                     state, h = lock.settled_state()
                 if state == UNREADABLE:
                     unreadable = unreadable or (lock, h)
-                    continue
-                if state == HELD:
-                    held.append((lock, state, h))
-                    continue
+                rows.append((lock, state, h))
+            held = [r for r in rows if r[1] == HELD]
+            for lock in self._open_slots(rows):
                 # FREE or STALE: the primitive takes it, or reclaims it by proof of death. It can
                 # still lose a race to another acquirer, which just means look at the next slot.
                 if lock.acquire(pid, who, session=session, wait=0,
@@ -409,7 +489,10 @@ class Pool:
             if announce:
                 key = sorted((lock.name, str(h.get("pid")), str(h.get("ts"))) for lock, _, h in held)
                 if key != shown:
-                    announce("waiting for %s lock held by %s" % (self.name, self._holder_line(held)))
+                    announce("waiting for %s lock held by %s%s"
+                             % (self.name, self._holder_line(held),
+                                " (capacity %d, %s)" % (self.capacity, self.capacity_source)
+                                if self.capacity_from else ""))
                     shown = key
             time.sleep(poll)
 
@@ -424,6 +507,11 @@ def spec_problem(spec):
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         return ("resource %r has capacity %r — it must be a whole number of 1 or more"
                 % (spec.get("name"), cap))
+    src = spec.get("capacity_from")
+    if src is not None and (not isinstance(src, str)
+                            or not os.path.isabs(os.path.expanduser(src))):
+        return ("resource %r has capacity_from %r — it must be an absolute path or start with ~"
+                % (spec.get("name"), src))
     return None
 
 
@@ -456,7 +544,10 @@ class LockSet:
         return names + [n for n in BUILTIN if n not in names]
 
     def spec(self, name):
-        """{name, capacity, scope} for a configured or built-in resource, else None.
+        """{name, capacity, scope, source} for a configured or built-in resource, else None.
+
+        `source` is where the static capacity came from ("configured" or "default"). With
+        `capacity_from` set, the spec also carries that path, `~` expanded; the pool reads it.
 
         A config entry overrides the built-in's fields one by one, under the normal config
         precedence, so `{"name": "suite", "capacity": 3}` keeps the machine scope.
@@ -465,15 +556,20 @@ class LockSet:
         base = BUILTIN.get(name)
         if conf is None and base is None:
             return None
-        out = {"name": name, "scope": REPO, "capacity": default_capacity(name)}
+        out = {"name": name, "scope": REPO, "capacity": default_capacity(name),
+               "source": "default"}
         out.update(base or {})
-        for key in ("scope", "capacity"):
+        for key in ("scope", "capacity", "capacity_from"):
             if (conf or {}).get(key) is not None:
                 out[key] = conf[key]
+        if (conf or {}).get("capacity") is not None:
+            out["source"] = "configured"
         problem = spec_problem(out)
         if problem:
             die(problem, code=2)
         out["capacity"] = int(out["capacity"])
+        if out.get("capacity_from"):
+            out["capacity_from"] = os.path.expanduser(out["capacity_from"])
         return out
 
     def root_for(self, spec):
@@ -485,14 +581,18 @@ class LockSet:
             die("no resource named %r in config (known: %s)"
                 % (name, ", ".join(self.all_names()) or "<none>"), code=2)
         record = {"repo": self.cfg.root} if spec["scope"] == MACHINE else None
-        return Pool(self.root_for(spec), name, spec["capacity"], spec["scope"], record=record)
+        return Pool(self.root_for(spec), name, spec["capacity"], spec["scope"], record=record,
+                    capacity_from=spec.get("capacity_from"),
+                    source=spec.get("source", "configured"))
 
     def lock(self, name):
         """Slot 1 of a resource — for a capacity-1 resource, THE lock."""
         return self.pool(name).slots[0]
 
     def slot_locks(self, name):
-        return self.pool(name).slots
+        """Every slot a view lists: those below the current count, then any held above it."""
+        pool = self.pool(name)
+        return pool.slots + pool.extra
 
     def on_disk(self):
         """Every lock directory under the root, configured or not.
@@ -624,21 +724,24 @@ class LockSet:
         for name, pat in hits:
             # BLOCKED ONLY WHEN EVERY SLOT IS HELD BY SOMEBODY ELSE. A capacity-1 resource has
             # one slot, so this is the single-lock rule unchanged.
-            rows = [r for r in self.pool(name).states()]
-            if any(state != HELD for _, state, _ in rows):
-                continue
-            if session and any(h.get("session") == session for _, _, h in rows):
-                continue  # we hold it
+            # Slots held above a lowered count still count; the count is read now, per check.
             pool = self.pool(name)
-            held = [h for _, _, h in rows]
-            if pool.capacity == 1:
+            rows = pool.states()
+            if sum(1 for _, state, _ in rows if state == HELD) < pool.capacity:
+                continue
+            if session and any(h.get("session") == session for _, state, h in rows
+                               if state == HELD):
+                continue  # we hold it
+            held = [h for _, state, h in rows if state == HELD]
+            if pool.capacity == 1 and not pool.capacity_from:
                 h = held[0]
                 head = "%r is held by pid %s (%s)" % (name, h.get("pid"), h.get("who"))
                 rule = "This is a single-consumer resource: one Crawler in the boss room at a time."
             else:
                 head = pool.blocked(held)
-                rule = ("This resource admits %d consumers at a time, and every slot is taken."
-                        % pool.capacity)
+                rule = ("This resource admits %d consumers at a time%s, and every slot is taken."
+                        % (pool.capacity, " right now (%s)" % pool.capacity_source
+                           if pool.capacity_from else ""))
             return False, (
                 "BLOCKED: %s. Matched pattern %r.\n"
                 "  Command: %s\n"

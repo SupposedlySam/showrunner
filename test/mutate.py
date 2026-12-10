@@ -841,6 +841,39 @@ TARGETS = [
      r"(    def acquire\(self, pid, who, session=None, wait=0, poll=1\.0, extra=None, announce=None\):\n)",
      "        return self.slots[0]\n    def _neutered_pool_acquire(self, pid, who, session=None, "
      "wait=0, poll=1.0, extra=None, announce=None):\n"),
+    # CAPACITY FROM A FILE (#127), read ONCE instead of per attempt: the first read stands for
+    # the pool's life, so a queued `lock run --wait` never sees a policy raise the count and
+    # waits out its deadline behind a slot that is free.
+    ("the count read per attempt", "locks.Pool.refresh", "lib/showrunner/locks.py",
+     r"(    def refresh\(self\):\n)",
+     "        if not hasattr(self, '_read_once'):\n"
+     "            self._read_once = self._neutered_refresh()\n"
+     "        return self._read_once\n"
+     "    def _neutered_refresh(self):\n"),
+    # THE FALLBACK SKIPPED: a missing file or garbage becomes 1, and 0 or a negative is taken as
+    # written — a policy that is down narrows every pool to one, or empties it, instead of
+    # leaving the capacity it would have without the file.
+    ("a capacity_from file's count or its fallback", "locks.read_capacity",
+     "lib/showrunner/locks.py",
+     r"(def read_capacity\(path, fallback\):\n)",
+     "    try:\n"
+     "        n = int(open(path).read().strip())\n"
+     "    except (OSError, ValueError):\n"
+     "        n = 1\n"
+     "    return n, 'from %s' % path\n"
+     "def _neutered_read_capacity(path, fallback):\n"),
+    # A SLOT AT OR ABOVE THE CURRENT COUNT: every free index up to count+1, with no check of
+    # what is already held — a lowered count admits one more than it says.
+    ("the slots a new take may use", "locks.Pool._open_slots", "lib/showrunner/locks.py",
+     r"(    def _open_slots\(self, rows\):\n)",
+     "        return [l for l in (Lock(self.root, slot_name(self.name, i))\n"
+     "                            for i in range(self.capacity + 1)) if l.state()[0] in (FREE, STALE)]\n"
+     "    def _open_slots_neutered(self, rows):\n"),
+    # [] forgets the slots held above a lowered count: they vanish from `lock status`, stop
+    # counting against the count, and a new take lands beside them.
+    ("slots held above the current count", "locks.Pool._beyond", "lib/showrunner/locks.py",
+     r"(    def _beyond\(self\):\n)",
+     "        return []\n    def _neutered_beyond(self):\n"),
     # NOT None. None is "no such resource", and `pool()` dies on it: every lock in every group
     # refuses, which is loud and crashes groups instead of measuring them. The SILENT direction
     # is the one that matters — the plain single repo lock it replaced, ignoring the built-in
