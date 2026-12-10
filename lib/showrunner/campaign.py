@@ -355,7 +355,226 @@ def _patch_id(cfg, patch):
     return pairs
 
 
-def landed_as(cfg, branch, base, known=None, cache=None):
+# ------------------------------------------------------------ landed_as's disk cache (#128)
+# The exact git argv every cached patch-id comes from. They are written into the cache file's
+# signature, so changing any of them invalidates every entry instead of serving ids that the new
+# arguments would not have produced.
+LANDED_DIFF_ARGS = ("diff", "--no-color", "--no-ext-diff")
+LANDED_LOG_ARGS = ("log", "-p", "--no-color", "--no-ext-diff", "--format=commit %H")
+LANDED_PATCH_ID_ARGS = ("patch-id", "--stable")
+LANDED_CACHE_VERSION = 1
+_HEX = set("0123456789abcdef")
+
+
+def _is_sha(v):
+    return isinstance(v, str) and len(v) in (40, 64) and set(v) <= _HEX
+
+
+class LandedStore:
+    """landed_as's patch-ids, kept on disk across runs. One per `reconcile` pass.
+
+    WHY: every `snapshot`, `status` and `reconcile` started with an empty map and re-read
+    `git log -p merge-base..base` for every squash-merged leaf: 97 s in a 1.7k-commit repo, on
+    every poll, with base unchanged.
+
+    WHAT IS KEPT, all keyed by full SHAs, never by a ref name that can move:
+      ranges  "<merge-base> <base>" -> {"ids": {patch-id: first sha with it}, "dups": bool}
+      tips    "<merge-base> <branch tip>" -> the branch's one patch-id
+    plus the format version and a signature of everything the ids depend on (the git argv above,
+    `git --version`, and the repo's `diff.*` config). Either one differing makes the WHOLE file a
+    miss.
+
+    A WRONG ENTRY READS "LANDED" FOR WORK THAT NEVER LANDED, and that licenses removing a tree.
+    So a file that is missing, unreadable, truncated, of another version or signature, or whose
+    shape does not validate entry by entry is treated as ABSENT: everything recomputes, and the
+    file is rewritten whole. Never a partial trust, never "no entries" (which would read False).
+    A None ("cannot tell") is never stored, so a git call that failed is retried next run.
+
+    BOUNDED: `save` keeps only the entries this pass used. A range for a merge-base no live
+    Crawler shares, a base that has moved on, a tip that moved: all dropped at the next save.
+    """
+
+    def __init__(self, cfg, path=None):
+        self.cfg = cfg
+        self.path = path or os.path.join(cfg.scratch_root, "_cache", "landed.json")
+        self.ranges = {}
+        self.tips = {}
+        self.used_ranges = set()
+        self.used_tips = set()
+        self.dirty = False
+        self._sig = None
+        self._loaded = False
+        self._bases = {}
+
+    def signature(self):
+        """What every cached id depends on besides the SHAs in its key. None: cannot tell."""
+        if self._sig is None:
+            rc, ver, _ = git(["--version"], cwd=self.cfg.root)
+            if rc != 0:
+                return None
+            # rc 1 is "no such keys", a real answer; anything else is a read that did not happen.
+            rc, conf, _ = git(["config", "--get-regexp", r"^diff\."], cwd=self.cfg.root)
+            if rc not in (0, 1):
+                return None
+            self._sig = json.dumps({"diff": LANDED_DIFF_ARGS, "log": LANDED_LOG_ARGS,
+                                    "patch_id": LANDED_PATCH_ID_ARGS, "git": ver.strip(),
+                                    "config": sorted((conf or "").splitlines())},
+                                   sort_keys=True)
+        return self._sig
+
+    def load(self):
+        """Read the file once. Anything short of a fully valid file leaves the store EMPTY."""
+        if self._loaded:
+            return
+        self._loaded = True
+        sig = self.signature()
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, ValueError):
+            return
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return
+        if not isinstance(data, dict) or data.get("version") != LANDED_CACHE_VERSION:
+            return
+        if sig is None or data.get("sig") != sig:
+            return
+        ranges, tips = data.get("ranges"), data.get("tips")
+        if not isinstance(ranges, dict) or not isinstance(tips, dict):
+            return
+        good_r, good_t = {}, {}
+        for k, v in ranges.items():
+            parts = k.split(" ") if isinstance(k, str) else []
+            if (len(parts) != 2 or not all(_is_sha(x) for x in parts) or not isinstance(v, dict)
+                    or not isinstance(v.get("ids"), dict)
+                    or not isinstance(v.get("dups"), bool)
+                    or not all(_is_sha(p) and _is_sha(c) for p, c in v["ids"].items())):
+                return
+            good_r[(parts[0], parts[1])] = {"ids": dict(v["ids"]), "dups": v["dups"]}
+        for k, v in tips.items():
+            parts = k.split(" ") if isinstance(k, str) else []
+            if len(parts) != 2 or not all(_is_sha(x) for x in parts) or not _is_sha(v):
+                return
+            good_t[(parts[0], parts[1])] = v
+        self.ranges, self.tips = good_r, good_t
+
+    def resolve(self, ref):
+        """`ref` as a full commit SHA, once per pass. None: git could not answer."""
+        if ref not in self._bases:
+            rc, out, _ = git(["rev-parse", "--verify", "--quiet", "%s^{commit}" % ref],
+                             cwd=self.cfg.root)
+            out = (out or "").strip()
+            self._bases[ref] = out if rc == 0 and _is_sha(out) else None
+        return self._bases[ref]
+
+    def tip(self, mb, tip):
+        self.load()
+        v = self.tips.get((mb, tip))
+        if v is not None:
+            self.used_tips.add((mb, tip))
+        return v
+
+    def put_tip(self, mb, tip, pid):
+        self.tips[(mb, tip)] = pid
+        self.used_tips.add((mb, tip))
+        self.dirty = True
+
+    def range(self, mb, base):
+        self.load()
+        v = self.ranges.get((mb, base))
+        if v is not None:
+            self.used_ranges.add((mb, base))
+        return v
+
+    def older(self, mb, base):
+        """Cached ranges from the same merge-base to some OTHER base, most recently written first."""
+        self.load()
+        return [(b, v) for (m, b), v in reversed(list(self.ranges.items()))
+                if m == mb and b != base]
+
+    def put_range(self, mb, base, ids, dups):
+        self.ranges.pop((mb, base), None)
+        self.ranges[(mb, base)] = {"ids": ids, "dups": dups}
+        self.used_ranges.add((mb, base))
+        self.dirty = True
+
+    def save(self):
+        """Keep what this pass used, write it whole, atomically. Never raises: it is a cache."""
+        if not self._loaded:
+            return False
+        sig = self.signature()
+        if sig is None:
+            return False
+        ranges = {k: v for k, v in self.ranges.items() if k in self.used_ranges}
+        tips = {k: v for k, v in self.tips.items() if k in self.used_tips}
+        if not self.dirty and len(ranges) == len(self.ranges) and len(tips) == len(self.tips):
+            return False
+        data = {"version": LANDED_CACHE_VERSION, "sig": sig,
+                "ranges": {"%s %s" % k: v for k, v in ranges.items()},
+                "tips": {"%s %s" % k: v for k, v in tips.items()}}
+        try:
+            atomic_write_json(self.path, data)
+        except OSError:
+            return False
+        self.ranges, self.tips, self.dirty = ranges, tips, False
+        return True
+
+
+def _range_ids(cfg, lo, hi):
+    """{patch-id: first sha in `git log lo..hi` with it}, and whether any id repeated. None: failed."""
+    rc, log, _ = git(list(LANDED_LOG_ARGS) + ["%s..%s" % (lo, hi)], cwd=cfg.root)
+    if rc != 0:
+        return None
+    pairs = _patch_id(cfg, log)
+    if pairs is None:
+        return None
+    ids, dups = {}, False
+    for p, sha in pairs:
+        if p in ids:
+            dups = True
+        ids.setdefault(p, sha)
+    return ids, dups
+
+
+def _stored_range(cfg, store, mb, base_sha):
+    """The patch-id map for mb..base_sha, from disk, incrementally, or whole. None: failed.
+
+    INCREMENTAL ONLY WHEN IT IS PROVABLY THE SAME ANSWER. An older base B for this merge-base
+    extends to the new one only if B is an ancestor of it (otherwise base was rewritten and
+    mb..B holds commits mb..new does not). And only when no patch-id occurs twice across the two
+    ranges: with every id unique the map is a function of the SET of commits, so the union is
+    exactly what the whole log gives; with a repeat, which sha is "first" depends on git's walk
+    order over the whole range, so it is recomputed whole rather than guessed.
+    """
+    hit = store.range(mb, base_sha)
+    if hit is not None:
+        return hit["ids"]
+    for old, entry in store.older(mb, base_sha):
+        if entry["dups"]:
+            continue
+        rc, _, _ = git(["merge-base", "--is-ancestor", old, base_sha], cwd=cfg.root)
+        if rc != 0:
+            continue
+        got = _range_ids(cfg, old, base_sha)
+        if got is None:
+            return None
+        new, dups = got
+        if dups or any(p in entry["ids"] for p in new):
+            break
+        ids = dict(entry["ids"])
+        ids.update(new)
+        store.put_range(mb, base_sha, ids, False)
+        return ids
+    got = _range_ids(cfg, mb, base_sha)
+    if got is None:
+        return None
+    store.put_range(mb, base_sha, got[0], got[1])
+    return got[0]
+
+
+def landed_as(cfg, branch, base, known=None, cache=None, store=None):
     """Did this branch's WHOLE change land in `base` as one commit? {sha, subject} / False / None.
 
     THE GROUND `content_in_base` CANNOT SEE. That one compares base's CURRENT bytes with the
@@ -374,6 +593,9 @@ def landed_as(cfg, branch, base, known=None, cache=None):
     `cache` is a dict owned by the caller's pass. The `git log -p merge-base..base` it reads is
     the expensive half, and every branch spawned off the same base shares a merge-base, so it is
     computed once per (merge-base, base) rather than once per branch.
+
+    `store` is a LandedStore: the same patch-ids kept on disk across runs, keyed by full SHAs
+    (#128). It changes how often git is asked, never what this returns.
     """
     if not branch or not branch_exists(cfg, branch, known):
         return None
@@ -382,26 +604,34 @@ def landed_as(cfg, branch, base, known=None, cache=None):
         mb = (mb or "").strip()
         if rc != 0 or not mb:
             return None
-        rc, diff, _ = git(["diff", "--no-color", "--no-ext-diff", mb, branch], cwd=cfg.root)
-        if rc != 0:
-            return None
-        mine = _patch_id(cfg, diff)
-        if not mine:
-            return None
-        pid = mine[0][0]
+        tip = base_sha = None
+        if store is not None:
+            tip, base_sha = store.resolve(branch), store.resolve(base)
+            if not tip or not base_sha:
+                return None
+        pid = store.tip(mb, tip) if store is not None else None
+        if pid is None:
+            rc, diff, _ = git(list(LANDED_DIFF_ARGS) + [mb, tip or branch], cwd=cfg.root)
+            if rc != 0:
+                return None
+            mine = _patch_id(cfg, diff)
+            if not mine:
+                return None
+            pid = mine[0][0]
+            if store is not None:
+                store.put_tip(mb, tip, pid)
         key = (mb, base)
         ids = cache.get(key) if cache is not None else None
         if ids is None:
-            rc, log, _ = git(["log", "-p", "--no-color", "--no-ext-diff", "--format=commit %H",
-                              "%s..%s" % (mb, base)], cwd=cfg.root)
-            if rc != 0:
-                return None
-            pairs = _patch_id(cfg, log)
-            if pairs is None:
-                return None
-            ids = {}
-            for p, sha in pairs:
-                ids.setdefault(p, sha)
+            if store is not None:
+                ids = _stored_range(cfg, store, mb, base_sha)
+                if ids is None:
+                    return None
+            else:
+                got = _range_ids(cfg, mb, base)
+                if got is None:
+                    return None
+                ids = got[0]
             if cache is not None:
                 cache[key] = ids
         sha = ids.get(pid)
@@ -1014,7 +1244,8 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
     known = existing_branches(cfg)
     findings = []
     _cwds = [None]          # one process listing per call, and only if a dead tree needs it
-    _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass only
+    _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass
+    _store = LandedStore(cfg)   # ...and the same ids on disk, across passes (#128)
     _latest = latest_by_leaf(data.get("crawlers", []))
     for entry in data.get("crawlers", []):
         wt = cfg.abspath(entry.get("worktree"))
@@ -1053,9 +1284,11 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         f["content_in_base"] = (True if f["merged"] else
                                 content_in_base(cfg, entry.get("branch") or "", base, known))
         # THE FOURTH GROUND, asked only when the cheaper two did not answer: a branch squash-merged
-        # and then edited again on base. `_landed` keeps the `git log -p` to one per merge-base.
+        # and then edited again on base. `_landed` keeps the `git log -p` to one per merge-base,
+        # and `_store` to none at all while base has not moved since the last pass.
         f["landed_as"] = (None if f["merged"] or f["content_in_base"] is True else
-                          landed_as(cfg, entry.get("branch") or "", base, known, _landed))
+                          landed_as(cfg, entry.get("branch") or "", base, known, _landed,
+                                    _store))
         f["empty"] = is_empty(cfg, entry.get("branch") or "", entry.get("base_sha"), known)
         # What was DISPATCHED against what actually RAN. Imported here rather than at module
         # scope because dispatch imports campaign — the comparison lives with reconciliation,
@@ -1216,6 +1449,10 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         else:
             f["verdict"] = "ABANDONED — owner is not alive and the work is not integrated"
         findings.append(f)
+    # SAVED UNDER `record=False` TOO. That flag keeps the campaign record unwritten; this file
+    # is derived local state under scratch, not a record, and `snapshot` -- a `record=False`
+    # verb -- is the poller it exists for. A save that fails is silent and changes no answer.
+    _store.save()
     return findings
 
 

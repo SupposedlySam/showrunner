@@ -16980,6 +16980,352 @@ def test_gc_sees_a_squash_main_edited_later():
        rows.get("pa1"))
 
 
+def _landed_cache_fixture(n_base=300):
+    """A repo that SQUASH-merges, with `n_base` commits on main and Crawlers spawned at three
+    different points of it. Returns (cfg, leaves) where leaves maps a name to its spawn record.
+
+      la1  squashed, then main edits its file again: landed_as names the squash
+      ed1  squashed with a reviewer's edit at merge time: a different patch-id, False
+      nl1  never landed: False
+      lb1  spawned later (its own merge-base), squashed, then edited on main: landed
+    """
+    cfg = make_repo()
+    # THE STATE DIR'S .gitignore, as `init` and install.sh write it. Without it the `git add -A`
+    # below commits the cache file, and a `reset --hard` on main then rewinds the cache with it.
+    with open(os.path.join(cfg.root, ".showrunner", ".gitignore"), "w") as fh:
+        fh.write(config.state_ignore_text())
+    g = new_graph(cfg)
+
+    def commit(tree, name, text, msg):
+        with open(os.path.join(tree, name), "w") as fh:
+            fh.write(text)
+        sh(["git", "add", "-A"], tree)
+        sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", msg], tree)
+
+    def leaf(lid):
+        rec = worktree.spawn(cfg, g.show(g.add(lid, leaf_id=lid)), actor=lid)
+        campaign.record_spawn(cfg, rec)
+        return rec, cfg.abspath(rec["worktree"])
+
+    def squash(branch, subject, extra=None):
+        sh(["git", "merge", "--squash", "-q", branch], cfg.root)
+        if extra:
+            with open(os.path.join(cfg.root, extra[0]), "w") as fh:
+                fh.write(extra[1])
+            sh(["git", "add", "-A"], cfg.root)
+        sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", subject],
+           cfg.root)
+
+    def bulk(n, tag):
+        # `n` commits on main through fast-import: a few hundred `git commit`s cost seconds.
+        head = sh(["git", "rev-parse", "HEAD"], cfg.root).stdout.strip()
+        lines = []
+        for i in range(n):
+            body = "%s %d\n" % (tag, i)
+            msg = "%s %d" % (tag, i)
+            lines += ["commit refs/heads/main", "committer t <t@t> %d +0000" % (1700000000 + i),
+                      "data %d" % len(msg), msg]
+            if i == 0:
+                lines.append("from %s" % head)
+            lines += ["M 100644 inline bulk/%s-%d.txt" % (tag, i), "data %d" % len(body),
+                      body.rstrip("\n"), ""]
+        p = subprocess.run(["git", "fast-import", "--quiet"], cwd=cfg.root, text=True,
+                           input="\n".join(lines) + "\n", capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr)
+        sh(["git", "reset", "-q", "--hard", "main"], cfg.root)
+
+    leaves = {}
+    bulk(n_base // 2, "early")
+    for lid in ("la1", "ed1", "nl1"):
+        leaves[lid] = leaf(lid)
+    commit(leaves["la1"][1], "a.txt", "a1\na2\n", "a")
+    commit(leaves["la1"][1], "a2.txt", "second\n", "a second commit")
+    commit(leaves["ed1"][1], "e.txt", "e\n", "e")
+    commit(leaves["nl1"][1], "n.txt", "n\n", "n")
+    bulk(n_base - n_base // 2, "late")
+    leaves["lb1"] = leaf("lb1")
+    commit(leaves["lb1"][1], "b.txt", "b\n", "b")
+    squash(leaves["la1"][0]["branch"], "Land a (#12)")
+    squash(leaves["ed1"][0]["branch"], "Land e, edited", extra=("e.txt", "e\nreviewer fixup\n"))
+    squash(leaves["lb1"][0]["branch"], "Land b")
+    commit(cfg.root, "a.txt", "a1\na2\nmain edited it after\n", "main edits a")
+    commit(cfg.root, "b.txt", "b\nmain edited it after\n", "main edits b")
+    g.db.close()
+    return cfg, {k: v[0] for k, v in leaves.items()}
+
+
+def test_landed_as_keeps_its_patch_ids_on_disk():
+    group("landed_as keeps its patch-ids on disk across runs (#128): an unchanged base reads no "
+          "`git log -p`, a moved base reads only old..new, and every answer is unchanged")
+    if not have("git"):
+        skip("the landed_as disk cache group", "git is not installed")
+        return
+    cfg, leaves = _landed_cache_fixture()
+    store_path = campaign.LandedStore(cfg).path
+    calls = []
+    real_git, real_run = campaign.git, campaign.run
+
+    def counting_git(args, cwd=None, check=False):
+        calls.append(list(args))
+        return real_git(args, cwd=cwd, check=check)
+
+    def counting_run(cmd, *a, **kw):
+        calls.append(list(cmd[1:]) if cmd[:1] == ["git"] else list(cmd))
+        return real_run(cmd, *a, **kw)
+
+    def logs():
+        return [c[-1] for c in calls if c[:2] == ["log", "-p"]]
+
+    def diffs():
+        return [c for c in calls if tuple(c[:3]) == campaign.LANDED_DIFF_ARGS]
+
+    def pass_(record=True):
+        del calls[:]
+        campaign.git, campaign.run = counting_git, counting_run
+        try:
+            fs = campaign.reconcile(cfg, new_graph(cfg), "main", record=record)
+        finally:
+            campaign.git, campaign.run = real_git, real_run
+        return {f["leaf"]: f.get("landed_as") for f in fs}
+
+    def truth():
+        """Every leaf's answer with no cache of any kind: the reference."""
+        return {lid: campaign.landed_as(cfg, rec["branch"], "main") for lid, rec in leaves.items()}
+
+    def main_sha():
+        return sh(["git", "rev-parse", "main"], cfg.root).stdout.strip()
+
+    def subj(sha):
+        return sh(["git", "log", "-1", "--format=%s", sha], cfg.root).stdout.strip()
+
+    ref = truth()
+    eq("the fixture holds: two landings named, the edited squash and the never-landed branch "
+       "False", {k: (v or {}).get("subject", v) for k, v in ref.items()},
+       {"la1": "Land a (#12)", "ed1": False, "nl1": False, "lb1": "Land b"})
+
+    # THE PAIR FIRST: a cold pass DOES read the log, so "no log on the warm pass" below is a
+    # measurement and not the shape of a pass that never reached landed_as.
+    eq("no cache file before the first pass", os.path.exists(store_path), False)
+    cold = pass_()
+    eq("a cold pass answers exactly what no cache answers", cold, ref)
+    ok("...and it did read `git log -p` (once per distinct merge-base)",
+       len(logs()) == 2, logs())
+    ok("...and wrote the cache", os.path.exists(store_path), store_path)
+    eq("...at a path the state dir's own .gitignore already covers",
+       subprocess.run(["git", "check-ignore", "-q", store_path], cwd=cfg.root).returncode, 0)
+    cold_calls = len(calls)
+
+    warm = pass_()
+    eq("a warm pass with base unchanged answers the same", warm, ref)
+    eq("...and reads NO `git log -p`", logs(), [])
+    eq("...and no branch diff either: each tip's patch-id is kept", diffs(), [])
+    ok("...so it spends fewer git calls than the cold pass (%d vs %d)" % (len(calls), cold_calls),
+       len(calls) < cold_calls, (len(calls), cold_calls))
+
+    # A `record=False` PASS (snapshot's) USES THE SAME CACHE. With nothing new to store, no
+    # pass rewrites the file: a save happens only when an entry was added or pruned.
+    def mtime():
+        return os.stat(store_path).st_mtime_ns if os.path.exists(store_path) else None
+    before = mtime()
+    eq("a `record=False` pass (snapshot's) reads the cache too", (pass_(record=False), logs()),
+       (ref, []))
+    eq("...and, with nothing new to store, does not rewrite it", mtime(),
+       before)
+
+    # BASE ADVANCES BY ONE COMMIT: only old..new is read, per merge-base.
+    old = main_sha()
+    sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty",
+        "-m", "one more"], cfg.root)
+    with open(os.path.join(cfg.root, "c.txt"), "w") as fh:
+        fh.write("c\n")
+    sh(["git", "add", "-A"], cfg.root)
+    sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c on main"],
+       cfg.root)
+    new = main_sha()
+    moved = pass_()
+    eq("after base advances, the answers are still the uncached ones", moved, truth())
+    eq("...and every log read is old..new, nothing from a merge-base",
+       sorted(set(logs())), ["%s..%s" % (old, new)])
+    eq("...and the pass after that reads no log again", (pass_(), logs()), (truth(), []))
+
+    # A FAILED READ IS NEVER STORED: the next pass asks git again and gets the real answer.
+    def failing_git(args, cwd=None, check=False):
+        calls.append(list(args))
+        if args[:2] == ["log", "-p"]:
+            return 128, "", "fatal: simulated"
+        return real_git(args, cwd=cwd, check=check)
+    if os.path.exists(store_path):
+        os.unlink(store_path)
+    del calls[:]
+    campaign.git, campaign.run = failing_git, counting_run
+    try:
+        failed = {f["leaf"]: f.get("landed_as")
+                  for f in campaign.reconcile(cfg, new_graph(cfg), "main")}
+    finally:
+        campaign.git, campaign.run = real_git, real_run
+    eq("a pass whose `git log -p` fails answers None (cannot tell) for every asked leaf",
+       failed, {lid: None for lid in leaves})
+    after_fail = pass_()
+    eq("...and the next pass re-reads and answers correctly: None was not cached",
+       (after_fail, len(logs()) > 0), (truth(), True))
+
+    # A REWRITTEN BASE: the old base is not an ancestor of the new one, and the commit that
+    # carried lb1's landing is gone. The incremental path would union the old ids and say landed.
+    sh(["git", "reset", "-q", "--hard", "HEAD~3"], cfg.root)        # drops c, one more, b edit
+    sh(["git", "reset", "-q", "--soft", "HEAD~1"], cfg.root)        # ...and un-commits a's edit
+    sh(["git", "reset", "-q", "--hard", "HEAD~1"], cfg.root)        # ...and drops Land b
+    with open(os.path.join(cfg.root, "a.txt"), "w") as fh:
+        fh.write("a1\na2\nmain edited it after\n")
+    with open(os.path.join(cfg.root, "d.txt"), "w") as fh:
+        fh.write("rewritten\n")
+    sh(["git", "add", "-A"], cfg.root)
+    sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "rewritten"],
+       cfg.root)
+    rewritten = main_sha()
+    ok("the fixture holds: the cached base is NOT an ancestor of the rewritten one",
+       subprocess.run(["git", "merge-base", "--is-ancestor", new, rewritten], cwd=cfg.root)
+       .returncode == 1, (new, rewritten))
+    ref2 = truth()
+    eq("...and with no cache lb1 no longer reads landed", ref2.get("lb1"), False)
+    rw = pass_()
+    eq("a pass after the rewrite answers what no cache answers", rw, ref2)
+    ok("...because it read whole ranges from the merge-bases, not old..new",
+       logs() and all(not r.startswith(new + "..") for r in logs()), logs())
+
+    # A CORRUPT OR FOREIGN FILE IS A MISS, NEVER AN EMPTY HIT (which would read False).
+    pass_()                                     # warm for the current base
+    good = open(store_path).read() if os.path.exists(store_path) else "{}"
+    data = json.loads(good)
+    data.setdefault("ranges", {})
+    data.setdefault("tips", {})
+    data.setdefault("sig", "")
+    ok("the warm file holds a range and a tip to corrupt", data["ranges"] and data["tips"],
+       data)
+    # Each mutation degrades to the unmodified file when there is nothing to alter, so a
+    # producer that stores nothing fails the assertions below rather than raising here.
+    bad_key = dict(data, ranges=dict(data["ranges"]))
+    for first in sorted(data["ranges"])[:1]:
+        bad_key["ranges"]["z" * 40 + first[40:]] = bad_key["ranges"].pop(first)
+    null_tip = dict(data, tips=dict(data["tips"]))
+    for first in sorted(data["tips"])[:1]:
+        null_tip["tips"][first] = None
+    os.makedirs(os.path.dirname(store_path), exist_ok=True)
+    for label, body in (("a truncated", good[:len(good) // 2]),
+                        ("a non-JSON", "{{{"),
+                        ("a JSON-list", "[]"),
+                        ("a non-hex-sha", json.dumps(bad_key)),
+                        ("a null-tip", json.dumps(null_tip))):
+        with open(store_path, "w") as fh:
+            fh.write(body)
+        got = pass_()
+        eq("%s cache file falls back to recomputing, with the right answers" % label,
+           (got, len(logs()) > 0), (ref2, True))
+    # POISONED: every cached range claims nothing landed, and every tip claims nl1's patch-id.
+    poison = dict(data, ranges={k: {"ids": {}, "dups": False} for k in data["ranges"]})
+    for label, mod in (("another version", {"version": campaign.LANDED_CACHE_VERSION + 1}),
+                       ("another signature", {"sig": data["sig"] + " "})):
+        with open(store_path, "w") as fh:
+            json.dump(dict(poison, **mod), fh)
+        got = pass_()
+        eq("a cache file of %s is ignored: its (poisoned) entries are not read" % label,
+           (got, len(logs()) > 0), (ref2, True))
+        try:
+            with open(store_path) as fh:
+                now = json.load(fh)
+        except (OSError, ValueError):
+            now = {}
+        ok("...and the pass replaced it: current version and signature, real ids in every range",
+           now.get("version") == campaign.LANDED_CACHE_VERSION and now.get("sig") == data["sig"]
+           and now.get("ranges") and all(r.get("ids") for r in now["ranges"].values()),
+           {k: now.get(k) for k in ("version", "sig")})
+    with open(store_path, "w") as fh:
+        json.dump(poison, fh)
+    eq("the pair: the same poisoned entries under the current version and signature ARE read "
+       "(the cache is the answer)", {k: bool(v) for k, v in pass_().items()},
+       {k: False for k in leaves})
+    if os.path.exists(store_path):
+        os.unlink(store_path)
+
+    # BOUNDED: after the passes above, the file holds only what the last pass used.
+    pass_()
+    kept = {"ranges": {}, "tips": {}}
+    if os.path.exists(store_path):
+        with open(store_path) as fh:
+            kept = json.load(fh)
+    cur = main_sha()
+    ok("the file keeps only ranges ending at the current base",
+       kept["ranges"] and all(k.split()[1] == cur for k in kept["ranges"]), sorted(kept["ranges"]))
+    eq("...one per distinct merge-base still asked about", len(kept["ranges"]), 2)
+    ok("...and only the tips this pass used", 0 < len(kept["tips"]) <= len(leaves),
+       sorted(kept["tips"]))
+
+
+
+def test_snapshot_keeps_the_patch_id_cache_and_no_record():
+    group("`snapshot` keeps the patch-id cache across runs (#128): a second run with base "
+          "unchanged reads no `git log -p`, and the cache is the only thing it writes")
+    if not have("git"):
+        skip("the snapshot patch-id cache group", "git is not installed")
+        return
+    cfg, leaves = _landed_cache_fixture()
+    state = os.path.join(cfg.root, ".showrunner")
+    cache_rel = os.path.relpath(campaign.LandedStore(cfg).path, state)
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    home = tmpdir("snap-cache-home")
+    trace_dir = tmpdir("snap-cache-trace")
+
+    def tree():
+        out = {".": (os.lstat(state).st_mtime_ns, None)}
+        for d, dirs, files in os.walk(state):
+            for n in dirs + files:
+                pth = os.path.join(d, n)
+                digest = None
+                if os.path.isfile(pth) and not os.path.islink(pth):
+                    with open(pth, "rb") as fh:
+                        digest = hashlib.sha1(fh.read()).hexdigest()
+                out[os.path.relpath(pth, state)] = (os.lstat(pth).st_mtime_ns, digest)
+        return out
+
+    def snapshot(n):
+        trace = os.path.join(trace_dir, "trace-%d" % n)
+        env = dict(os.environ, HOME=home, GIT_TRACE=trace)
+        env.pop("SHOWRUNNER_CAMPAIGN", None)
+        before = tree()
+        p = subprocess.run([sys.executable, exe, "snapshot", "--base", "main"], cwd=cfg.root,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        after = tree()
+        text = open(trace).read() if os.path.exists(trace) else ""
+        logs = [l for l in text.splitlines() if re.search(r"\bgit log -p\b", l)]
+        changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        try:
+            landed = {lf["leaf"]: (lf.get("landed_as") or {}).get("subject", lf.get("landed_as"))
+                      for lf in json.loads(p.stdout).get("crawlers") or []}
+        except ValueError:
+            landed = None
+        return p, logs, changed, landed
+
+    want = {"la1": "Land a (#12)", "ed1": False, "nl1": False, "lb1": "Land b"}
+    cache_paths = {cache_rel, os.path.dirname(cache_rel), os.path.dirname(os.path.dirname(cache_rel))}
+
+    # THE PAIR FIRST: the cold run DOES read `git log -p` and DOES write the cache, so the same
+    # trace and the same tree comparison see both when they happen.
+    p, logs, changed, landed = snapshot(1)
+    ok("the first `snapshot` ran", p.returncode == 0 and "Traceback" not in p.stderr,
+       (p.returncode, p.stderr[-300:]))
+    eq("...and names each leaf's landing", landed, want)
+    ok("...reading `git log -p` (the trace sees it)", len(logs) >= 1, logs)
+    ok("...and writing the cache file", cache_rel in changed, changed)
+    eq("...and nothing else under .showrunner/: no campaign record is written",
+       [c for c in changed if c not in cache_paths], [])
+
+    p, logs, changed, landed = snapshot(2)
+    ok("the second `snapshot`, base unchanged, ran", p.returncode == 0 and "Traceback" not in p.stderr,
+       (p.returncode, p.stderr[-300:]))
+    eq("...and names the same landings", landed, want)
+    eq("...reading NO `git log -p`", logs, [])
+    eq("...and changing nothing under .showrunner/ at all", changed, [])
+
 def test_gc_sees_a_squash_merge():
     group("`gc` reclaimed 0 of 48 trees in a squash-merging repo, and the reason it printed was "
           "false (#79)")
@@ -24576,8 +24922,14 @@ def test_snapshot_carries_each_crawlers_merge_state():
 
     # NO WRITES, on the world that exercises the ancestry pass: `_integrated_via_leaf` ran a real
     # query here (the early leaf's row above proves it), so this is not the vacuous no-op case.
-    eq("`snapshot` changed nothing: no byte or mtime under .showrunner/, no ref, no journal event",
-       sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k)), [])
+    # The one exception is the patch-id cache (#128): derived local state under scratch, which
+    # `snapshot` keeps like any other pass. It is named exactly, with the two dirs that hold it.
+    cache_rel = os.path.relpath(campaign.LandedStore(cfg).path, os.path.join(cfg.root, ".showrunner"))
+    cache_paths = {cache_rel, os.path.dirname(cache_rel), os.path.dirname(os.path.dirname(cache_rel))}
+    eq("`snapshot` changed nothing but the patch-id cache: no other byte or mtime under "
+       ".showrunner/, no ref, no journal event",
+       sorted(k for k in set(before) | set(after)
+              if before.get(k) != after.get(k) and k not in cache_paths), [])
     # THE PAIR: the same comparison sees a write when one happens.
     sh(["git", "update-ref", "refs/heads/snap-probe", "main"], cfg.root)
     ok("...and the comparison sees a write when one happens",
@@ -28738,7 +29090,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
