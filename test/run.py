@@ -11025,6 +11025,220 @@ def test_install_provenance():
        pin._strip_credentials("git@github.com:a/b.git"), "git@github.com:a/b.git")
 
 
+def test_install_from_ref():
+    """`install.sh --ref` installs a ref's tree and leaves the clone's checkout where it is."""
+    group("install.sh --ref installs a tag's tree without moving the clone's HEAD")
+    if not have("git"):
+        skip("install --ref", "git is not installed")
+        return
+    from showrunner import pin
+
+    def payload(dest):
+        # THE WORKING TREE'S installer and code, as test_install_provenance does: the code under
+        # test is never ROOT's HEAD while it is being written.
+        os.makedirs(dest)
+        for rel_path in ("bin", "lib", "templates", os.path.join(".showrunner", "hooks"),
+                         os.path.join(".claude", "skills")):
+            shutil.copytree(os.path.join(ROOT, rel_path), os.path.join(dest, rel_path),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(os.path.join(ROOT, "install.sh"), os.path.join(dest, "install.sh"))
+        return dest
+
+    def commit(d, msg):
+        sh(["git", "add", "-A"], d)
+        sh(["git", "commit", "-q", "-m", msg], d)
+
+    def consumer():
+        d = tmpdir("ref-consumer")
+        sh(["git", "init", "-q", "-b", "main"], d)
+        sh(["git", "config", "user.email", "t@t"], d)
+        sh(["git", "config", "user.name", "t"], d)
+        sh(["git", "commit", "-q", "--allow-empty", "-m", "seed"], d)
+        return d
+
+    init_py = os.path.join("lib", "showrunner", "__init__.py")
+
+    def append(d, rel, text):
+        with open(os.path.join(d, rel), "a") as fh:
+            fh.write(text)
+
+    # THE CLONE: the tag, then a commit past it on main, then a branch, then an uncommitted
+    # edit and an untracked module. HEAD, the working tree and the tag all carry different code.
+    src = payload(os.path.join(tmpdir("ref-src"), "showrunner"))
+    sh(["git", "init", "-q", "-b", "main"], src)
+    sh(["git", "config", "user.email", "t@t"], src)
+    sh(["git", "config", "user.name", "t"], src)
+    append(src, init_py, "# REF-MARK-TAG\n")
+    commit(src, "the release")
+    sh(["git", "tag", "v-ref-test"], src)
+    tag_sha = sh(["git", "rev-parse", "HEAD"], src).stdout.strip()
+    append(src, init_py, "# REF-MARK-HEAD\n")
+    with open(os.path.join(src, "lib", "showrunner", "head_only_ref_test.py"), "w") as fh:
+        fh.write("# committed after the tag\n")
+    commit(src, "past the release")
+    sh(["git", "branch", "side"], src)
+    append(src, init_py, "# REF-MARK-DIRTY\n")
+    with open(os.path.join(src, "lib", "showrunner", "untracked_ref_test.py"), "w") as fh:
+        fh.write("# never committed\n")
+
+    def clone_state():
+        # BYTES, not a summary: HEAD's file, the index, every ref, and porcelain status.
+        def read(rel):
+            try:
+                with open(os.path.join(src, ".git", rel), "rb") as fh:
+                    return fh.read()
+            except OSError as exc:
+                return "unreadable: %s" % exc
+        return {"HEAD": read("HEAD"), "index": read("index"),
+                "head_sha": sh(["git", "rev-parse", "HEAD"], src).stdout,
+                "refs": sh(["git", "for-each-ref"], src).stdout,
+                # --no-optional-locks: a plain status may refresh, and so rewrite, the index.
+                "status": sh(["git", "--no-optional-locks", "status", "--porcelain",
+                              "--untracked-files=all"], src).stdout,
+                "worktrees": sh(["git", "worktree", "list", "--porcelain"], src).stdout}
+
+    def install(target, *flags, tmp=None, env=None):
+        e = dict(os.environ, **(env or {}))
+        if tmp:
+            e["TMPDIR"] = tmp
+        return subprocess.run([os.path.join(src, "install.sh"), *flags, target], cwd=src,
+                              capture_output=True, text=True, timeout=180, env=e)
+
+    def tree_files(root, rel):
+        base = os.path.join(root, rel)
+        out = set()
+        for dirpath, dirnames, files in os.walk(base):
+            dirnames[:] = [x for x in dirnames if x != "__pycache__"]
+            out.update(os.path.relpath(os.path.join(dirpath, f), base) for f in files)
+        return out
+
+    def snapshot(d):
+        # Every file outside .git with its bytes, plus git's own view of the tree.
+        files = {}
+        for dirpath, dirnames, names in os.walk(d):
+            dirnames[:] = [x for x in dirnames if x != ".git"]
+            for n in names:
+                full = os.path.join(dirpath, n)
+                with open(full, "rb") as fh:
+                    files[os.path.relpath(full, d)] = fh.read()
+        return files, sh(["git", "--no-optional-locks", "status", "--porcelain",
+                          "--untracked-files=all"], d).stdout
+
+    # ---- the install itself ----
+    before = clone_state()
+    target = consumer()
+    exports = tmpdir("ref-exports")
+    p = install(target, "--no-skills", "--ref", "v-ref-test", tmp=exports)
+    eq("install.sh --ref <tag> from a clone whose HEAD is elsewhere succeeds", p.returncode, 0)
+    after = clone_state()
+    for key in ("HEAD", "head_sha", "index", "refs", "status", "worktrees"):
+        eq("...the clone's %s is byte-identical afterwards" % key, after[key], before[key])
+    ok("...including the uncommitted edit, still in the clone's working tree",
+       "REF-MARK-DIRTY" in open(os.path.join(src, init_py)).read())
+    installed = os.path.join(target, ".showrunner", "lib", "showrunner")
+    try:
+        with open(os.path.join(installed, "__init__.py")) as fh:
+            got = fh.read()
+    except OSError as exc:
+        got = "unreadable: %s" % exc
+    ok("the installed code is the TAG's: it carries the tag's marker", "REF-MARK-TAG" in got,
+       got[-200:])
+    ok("...and neither HEAD's commit nor the uncommitted edit",
+       "REF-MARK-HEAD" not in got and "REF-MARK-DIRTY" not in got, got[-200:])
+    tag_lib = set(x[len("lib/showrunner/"):] for x in sh(
+        ["git", "ls-tree", "-r", "--name-only", "v-ref-test", "lib/showrunner"],
+        src).stdout.split())
+    eq("...file for file: the installed lib is exactly the tag's lib/showrunner",
+       sorted(tree_files(target, os.path.join(".showrunner", "lib", "showrunner"))),
+       sorted(tag_lib))
+    eq("no export directory is left behind after a success", os.listdir(exports), [])
+    ok("...and the run says it left the checkout alone",
+       "not touched" in p.stdout, p.stdout[:300])
+
+    # ---- provenance: the tag's commit, VERIFIED ----
+    v = subprocess.run([os.path.join(target, ".showrunner", "bin", "showrunner"), "--version",
+                        "--json"], cwd=target, capture_output=True, text=True)
+    try:
+        doc = json.loads(v.stdout)
+    except ValueError:
+        doc = {"unparsed": v.stdout + v.stderr}
+    eq("the installed copy's --version --json names the tag's sha", doc.get("sha"), tag_sha)
+    eq("...as provenance 'copy' — git resolved it, so it is not 'declared'",
+       doc.get("provenance"), "copy")
+    eq("...clean, because it is the commit's own tree", doc.get("dirty"), False)
+    eq("...with the tag among its refs", (doc.get("refs") or {}).get("tags"), ["v-ref-test"])
+    stamp = pin.read_install_stamp(os.path.join(target, ".showrunner")) or {}
+    eq("the stamp FILE says kind 'copy' for a --ref install", stamp.get("kind"), "copy")
+    eq("...naming the clone it was resolved in, not the deleted export",
+       os.path.realpath(stamp.get("path") or ""), os.path.realpath(src))
+    eq("the producer verifies a commit in a clone", (pin.ref_install_stamp(src, tag_sha[:10])
+                                                     or {}).get("sha"), tag_sha)
+    eq("...and returns None for one the clone does not have",
+       pin.ref_install_stamp(src, "0" * 40), None)
+
+    # ---- --ref=<ref>, and a branch as the ref ----
+    p = install(target, "--no-skills", "--ref=side", tmp=exports)
+    eq("--ref=<ref> is the same flag", p.returncode, 0)
+    with open(os.path.join(installed, "__init__.py")) as fh:
+        got = fh.read()
+    ok("...and a branch installs that branch's tree", "REF-MARK-HEAD" in got and
+       "REF-MARK-DIRTY" not in got, got[-200:])
+    eq("...leaving the clone's state unchanged again", clone_state(), before)
+
+    # ---- a bad ref: exit 64, the target untouched, nothing left behind ----
+    fresh = consumer()
+    snap = snapshot(fresh)
+    p = install(fresh, "--no-skills", "--ref", "no-such-ref", tmp=exports)
+    eq("a ref that does not resolve exits 64", p.returncode, 64)
+    ok("...and says which ref", "no-such-ref" in p.stderr, p.stderr[-300:])
+    eq("...and the target is unchanged, byte for byte", snapshot(fresh), snap)
+    eq("no export directory is left behind after a bad ref", os.listdir(exports), [])
+    eq("...and the clone is still unchanged", clone_state(), before)
+
+    # ---- a failure INSIDE the export's installer still removes the export ----
+    not_a_repo = tmpdir("ref-not-a-repo")
+    p = install(not_a_repo, "--no-skills", "--ref", "v-ref-test", tmp=exports)
+    eq("a failing exported installer passes its exit code through", p.returncode, 64)
+    eq("...and still leaves no export directory behind", os.listdir(exports), [])
+
+    # ---- conflicting and impossible requests ----
+    p = install(consumer(), "--no-skills", "--ref", "v-ref-test", "--source-commit", tag_sha)
+    ok("--ref with --source-commit is refused with 64", p.returncode == 64 and
+       "pass one" in p.stderr, p.stderr[-300:])
+    loose = payload(os.path.join(tmpdir("ref-loose"), "showrunner"))
+    fresh = consumer()
+    snap = snapshot(fresh)
+    p = subprocess.run([os.path.join(loose, "install.sh"), "--no-skills", "--ref", "stable",
+                        fresh], cwd=loose, capture_output=True, text=True, timeout=60)
+    ok("--ref from a source with no .git exits 64 and says it needs a git clone",
+       p.returncode == 64 and "needs a git clone" in p.stderr, p.stderr[-300:])
+    eq("...and writes nothing to the target", snapshot(fresh), snap)
+
+    # ---- skills link into the CLONE, never into the export that is about to be deleted ----
+    cfg_dir = tmpdir("ref-claude-config")
+    p = install(consumer(), "--skills", "--ref", "v-ref-test", tmp=exports,
+                env={"CLAUDE_CONFIG_DIR": cfg_dir})
+    eq("--ref --skills succeeds", p.returncode, 0)
+    link = os.path.join(cfg_dir, "skills", "showrunner")
+    ok("...and the linked skill resolves after the export is gone",
+       os.path.exists(os.path.join(link, "SKILL.md")),
+       os.path.realpath(link) if os.path.lexists(link) else "no link")
+    ok("...because it points into the clone", os.path.realpath(link).startswith(
+        os.path.realpath(src)), os.path.realpath(link) if os.path.lexists(link) else "no link")
+
+    # ---- the docs say the new line, and the old one is gone ----
+    for doc_name in ("README.md", "llms.txt"):
+        with open(os.path.join(ROOT, doc_name)) as fh:
+            # Flattened, so a wrapped "checkout\nstable" cannot pass the absence check.
+            doc = re.sub(r"\s+", " ", fh.read())
+        ok("%s's clone upgrade line installs with --ref instead of checking out" % doc_name,
+           "<clone>/install.sh --ref stable <repo>" in doc and
+           "checkout stable" not in doc, doc_name)
+    help_out = subprocess.run([os.path.join(ROOT, "install.sh"), "--help"],
+                              capture_output=True, text=True).stdout
+    ok("install.sh --help documents --ref", "--ref <ref>" in help_out, help_out[-400:])
+
+
 def test_self_vendored_pin():
     group("Self-vendoring: editing the tool must not disarm the tool (game_loop's .game_loop_self)")
     if not have("git"):
@@ -28755,7 +28969,7 @@ def main():
                test_unconfigured_checks,
                test_concurrency,
                test_integration, test_worktree_lease, test_worktree_guard_from_inside_a_worktree,
-               test_self_pin, test_install_provenance, test_self_vendored_pin, test_roles,
+               test_self_pin, test_install_provenance, test_install_from_ref, test_self_vendored_pin, test_roles,
                test_harness_installer_provenance, test_void_run, test_dispatch_guard,
                test_seat_and_whoami, test_crawler_seat_resolves_to_a_role,
                test_role_seat_verbs,

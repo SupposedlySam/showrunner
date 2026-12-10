@@ -81,11 +81,13 @@ git ls-remote --tags https://github.com/SupposedlySam/showrunner refs/tags/stabl
 
 ```
 # clone-based (shared or --local): a re-install keeps the mode, so pass no mode flag
-git -C <clone> fetch --tags --force && git -C <clone> checkout stable && <clone>/install.sh <repo>
+git -C <clone> fetch --tags --force && <clone>/install.sh --ref stable <repo>
 # central: re-pin from the clone; every repo wired to that path runs it on its next call
 git -C <clone> fetch --tags --force && <clone>/bin/showrunner self --pin stable --dest <central path>
 ```
 
+`--ref stable` installs that tag's tree from a temporary export and leaves the clone's checkout
+(HEAD, index, working tree, branches) where it is.
 `--force` because `stable` MOVES: without it git refuses to update a tag it already has ("would
 clobber existing tag", exit 1), and the clone stays on the old release. Done means
 `./.showrunner/bin/showrunner --version --json` reports the `sha` that `ls-remote` gives for

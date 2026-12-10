@@ -98,12 +98,13 @@ verb a person runs, with hook-only verbs left out. It reads no config and writes
 
 ```bash
 # a clone-based install (shared, --local): the mode is kept, no flag needed
-git -C <clone> fetch --tags --force && git -C <clone> checkout stable && <clone>/install.sh <repo>
+git -C <clone> fetch --tags --force && <clone>/install.sh --ref stable <repo>
 # central: re-pin the shared copy from the clone; every repo wired to it moves at once
 git -C <clone> fetch --tags --force && <clone>/bin/showrunner self --pin stable --dest ~/.claude/showrunner-central
 ```
 
 `--force` is needed because `stable` moves, and git does not overwrite an existing tag without it.
+`--ref stable` installs the tag's tree from a temporary export, so it leaves the clone's checkout where it is.
 Then check that `./.showrunner/bin/showrunner --version --json` reports the `sha` that
 `git ls-remote` gives for `stable`, and that `doctor` shows no `ERROR`.
 

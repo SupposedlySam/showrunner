@@ -265,6 +265,23 @@ def install_stamp(source, declared=None):
     return stamp
 
 
+def ref_install_stamp(repo, commit):
+    """The stamp for a copy exported from `commit` in the clone `repo` (`install.sh --ref`).
+
+    VERIFIED, not declared: git resolves the commit here, and the copy is that commit's own
+    tree rather than a checkout, so it cannot be dirty. The branch stays None because nothing
+    was checked out. None when git cannot resolve `commit` in `repo`, which the caller refuses.
+    """
+    repo = os.path.realpath(repo)
+    rc, out, _ = git(["rev-parse", "--verify", "--quiet", "%s^{commit}" % commit], cwd=repo)
+    sha = (out or "").strip()
+    if rc != 0 or not _looks_like_sha(sha):
+        return None
+    return {"kind": _stamp_kind(True), "sha": sha, "dirty": False,
+            "tags": _refs_at(repo, sha)["tags"], "branch": None,
+            "origin": _origin(repo), "path": repo, "at": now()}
+
+
 def write_install_stamp(dest, stamp):
     """Replace the stamp at `dest` — or remove it when `stamp` is None. Re-installs replace."""
     path = os.path.join(dest, INSTALL_STAMP_FILE)
