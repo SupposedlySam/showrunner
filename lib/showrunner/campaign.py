@@ -1004,21 +1004,37 @@ def _integrated_via_leaf(cfg, findings):
 
     An ancestry query that fails answers nothing, and nothing is marked: a failed read never
     licenses a delete.
+
+    ONE GIT CALL PER FINDING, NOT PER (finding, anchor) PAIR (#131). The pair loop asked
+    `merge-base --is-ancestor` once per anchor until one said yes, which on a checkout with 197
+    recorded Crawlers was 3,371 calls and 103 s of a 145 s `snapshot`. `for-each-ref --contains`
+    names every local branch holding the finding's tip in one call; the anchor chosen is still the
+    FIRST in `anchors` order that is in that set, so the answer is the pair loop's answer. The tip
+    is resolved exactly as before (the bare name); anchors are matched by exact branch name under
+    refs/heads/, never by prefix. An anchor deleted since `anchors` was built is simply not
+    listed, which is what the pair loop's failed query also concluded.
     """
     anchors = [f for f in findings
                if f.get("branch") and f.get("branch_exists")
                and (f.get("merged") or f.get("content_in_base") is True or f.get("landed_as")
                     or f.get("integrated_pr"))]
+    heads = "refs/heads/"
     for f in findings:
         if (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
                 or f.get("integrated_via") or f.get("integrated_pr")
                 or not f.get("branch_exists")):
             continue
+        if not any(a["branch"] != f.get("branch") for a in anchors):
+            continue
+        rc, out, _ = git(["for-each-ref", "--contains", f["branch"], "--format=%(refname)",
+                          heads], cwd=cfg.root)
+        if rc != 0:
+            continue
+        holding = {r[len(heads):] for r in (out or "").splitlines() if r.startswith(heads)}
         for a in anchors:
             if a["branch"] == f.get("branch"):
                 continue
-            rc, _, _ = git(["merge-base", "--is-ancestor", f["branch"], a["branch"]], cwd=cfg.root)
-            if rc == 0:
+            if a["branch"] in holding:
                 f["integrated_via"] = {"crawler": a.get("crawler"), "branch": a["branch"],
                                        "merged": bool(a.get("merged")),
                                        "landed_as": a.get("landed_as") or None,
