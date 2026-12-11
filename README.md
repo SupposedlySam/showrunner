@@ -1271,7 +1271,10 @@ Routing is config, and **conservative by default**: an unmatched leaf serializes
 The costs are not symmetric — a wrongly-headless leaf collides on a single-consumer resource hours in
 with nobody watching; a wrongly-serialized leaf just runs slower. Every decision is logged with the
 rule that produced it, so a wrong route is diagnosable after the fact rather than re-derived from
-behaviour.
+behaviour. A rule's `match` names `labels`, `title` and/or `paths` (regexes; every field it names
+must hit, and any pattern within a field may), so work is routed by the files it touches with a
+`paths` match — showrunner itself knows nothing about what a file contains. `add` prints the lane,
+resource and rule it routed each leaf to.
 
 ## What a Crawler actually gets
 
