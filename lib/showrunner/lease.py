@@ -1148,6 +1148,38 @@ def register_dispatch_guard(cfg, local=False):
 
 
 REACH_SHIM = os.path.join(".showrunner", "hooks", "reach-gate.sh")
+REACH_TOOLS = ("Write", "Edit", "NotebookEdit", "Bash", "TodoWrite", "Read")
+
+
+def _widen_matcher(cfg, paths, event, marker, tools, json, atomic_write_json):
+    """Add any of `tools` missing from OUR entry's matcher, in the file that holds it.
+
+    Returns a message when a file was rewritten, "" otherwise (not registered, already wide
+    enough, or unreadable — an unreadable file is left alone, as `_register_locked` does).
+    """
+    for path in paths:
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for entry in (data.get("hooks") or {}).get(event) or []:
+            if not isinstance(entry, dict):
+                continue
+            if not any(isinstance(h, dict) and marker in str(h.get("command") or "")
+                       for h in entry.get("hooks") or []):
+                continue
+            have = [t for t in str(entry.get("matcher") or "").split("|") if t]
+            missing = [t for t in tools if t not in have]
+            if not missing:
+                return ""
+            entry["matcher"] = "|".join(have + missing)
+            atomic_write_json(path, data)
+            return ("widened the %s matcher in %s to cover %s"
+                    % (marker, rel_or(path, cfg.root), ", ".join(missing)))
+    return ""
 
 
 def register_reach(cfg, local=False):
@@ -1168,14 +1200,24 @@ def register_reach(cfg, local=False):
     refuses, and it is silent unless it has something specific to say. An opt-out is removing the
     entry; an opt-in is knowing it exists, which is the thing being fixed.
 
-    ALL FIVE TOOLS, matching what the rules actually cover: a worktree by hand and a branch are
-    Bash, a memory write is Write/Edit/NotebookEdit, and a private work list is TodoWrite.
+    EVERY TOOL A RULE FIRES ON, matching what the rules actually cover: a worktree by hand and a
+    branch are Bash, a memory write is Write/Edit/NotebookEdit, a private work list is TodoWrite,
+    and a read inside another session's worktree is Read (or a Bash read).
+
+    AN EXISTING ENTRY IS WIDENED, not left alone. Registration is idempotent by returning early
+    when our entry is present, so a tool added to REACH_TOOLS after a repo registered would never
+    reach that repo: the rule ships and its hook is never called for it.
     """
     import json
     from .util import atomic_write_json, file_lock
 
     path = settings_target(cfg.root, local)
-    entry = {"matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite",
+    with file_lock(_register_lock(cfg)):
+        widened = _widen_matcher(cfg, settings_candidates(cfg.root), "PreToolUse", "reach-gate",
+                                 REACH_TOOLS, json, atomic_write_json)
+    if widened:
+        return True, widened
+    entry = {"matcher": "|".join(REACH_TOOLS),
              "hooks": [{"type": "command",
                         "command": "\"$CLAUDE_PROJECT_DIR\"/" + REACH_SHIM,
                         "timeout": 10,

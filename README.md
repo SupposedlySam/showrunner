@@ -626,6 +626,15 @@ The notice is silent otherwise, because a notice on every call is an alarm that 
 game_loop's `harden` stay quiet in repos without game_loop, and every verb a rule names is
 verified against the parser by the suite.
 
+One rule names no verb. A Read, or a Bash `cat`/`sed`/`head`/`tail`, of a file inside another
+session's tree under `worktree_root` loads that tree's CLAUDE.md and `.claude/rules/` into the
+reader's context, and they are re-sent at every compaction. When the tree carries either on the path
+to the file and the reader is not the Crawler that owns it, `reach` names the cheaper routes —
+`git -C <main checkout> show <branch>:<path>`, `git diff HEAD...<branch>`, or asking that Crawler in
+its room — once per tree per session, remembered in `.showrunner/reach-told.json`. A seat that
+cannot be resolved is told. For this rule the hook's matcher includes `Read`, and `worktree
+register` widens an existing registration that lacks it.
+
 **And `wake-gate` says, once, that long work is about to start with nothing able to wake you back
 to a goal.** With no mandate bound, `game_loop doorbell` answers "there is nothing to wake this
 run FOR", so a wake arriving mid-run drops an agent into a prompt with a hole where the goal goes

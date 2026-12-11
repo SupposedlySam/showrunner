@@ -39,6 +39,9 @@ import re
 #   verb    — the showrunner verb the message names, or "" when it names none. CHECKED.
 #   requires— path that must exist under the repo root for the rule to speak, a predicate
 #             `f(root) -> bool` asked only once the pattern matched, or "".
+#             A predicate marked `takes_call = True` is asked `f(root, call)` with the hook
+#             payload, for a rule that depends on where the session stands.
+#   message — the text, or `f(root, call) -> str` built after `requires` passed; "" is silent.
 
 
 def _no_waker_configured(root):
@@ -48,6 +51,217 @@ def _no_waker_configured(root):
         return waker.spec(config.load(start=root)) is None
     except Exception:                                           # noqa: BLE001
         return False
+
+
+# ------------------------------------------------------------ reading another session's tree
+# CLAUDE CODE LOADS A DIRECTORY'S INSTRUCTIONS THE FIRST TIME A SESSION READS A FILE BENEATH IT,
+# and then KEEPS them: measured across this machine's transcripts, most nested loads are not the
+# first read at all but the re-send after each compaction. So a lead that reads one file inside a
+# Crawler's worktree pays for that tree's CLAUDE.md (and any `.claude/rules/`) once now and again
+# at every compaction for the rest of the session, for content it did not want. The tools that
+# triggered a load there were Read and a Bash read (`sed -n`, `cat`) of a path under the tree;
+# Grep and Glob never appear in those transcripts, so nothing here claims they do or do not.
+#
+# `git show <branch>:<path>` reads the same bytes without the load, and `git diff` reads the
+# change. Advice, like every rule here: a lead with a reason to read the tree reads it.
+WORKTREE_READ_TOOLS = ("Read", "Bash")
+_READ_VERB = re.compile(r"(cat|sed|head|tail|less|more|nl|bat)\s")
+TOLD_NAME = "reach-told.json"
+TOLD_TTL = 7 * 24 * 3600
+
+
+def _tree_of(worktree_root, path):
+    """The worktree directory `path` lies in under `worktree_root`, or None. Both realpath'd."""
+    base = os.path.realpath(worktree_root)
+    full = os.path.realpath(path)
+    rel = os.path.relpath(full, base)
+    if rel == "." or rel.startswith(".." + os.sep) or rel == ".." or os.path.isabs(rel):
+        return None
+    return os.path.join(base, rel.split(os.sep)[0])
+
+
+def _read_paths(tool, tool_input, cwd):
+    """The files this call reads, absolute. Read's own path; a Bash read verb's file arguments."""
+    if tool == "Read":
+        fp = tool_input.get("file_path")
+        return [fp if os.path.isabs(fp) else os.path.join(cwd, fp)] if isinstance(fp, str) \
+            and fp else []
+    if tool != "Bash":
+        return []
+    out = []
+    for seg in _command_segments(tool_input.get("command")):
+        if not _READ_VERB.match(seg + " "):
+            continue
+        for tok in seg.split()[1:]:
+            if tok.startswith("-") or tok == '""':
+                continue
+            full = os.path.expanduser(tok)
+            full = full if os.path.isabs(full) else os.path.join(cwd, full)
+            # EXISTING FILES ONLY: `sed -n 12,40p f` has a script word, and a word that names no
+            # file is not a read of one.
+            if os.path.isfile(full):
+                out.append(full)
+    return out
+
+
+def _carries_instructions(tree, path):
+    """Is there a CLAUDE.md or a `.claude/rules/` on the way from `tree` down to `path`'s dir?
+
+    Nothing is loaded otherwise, so a tree without either costs nothing to read and draws no
+    advice. Each directory from the tree's root to the file's own is asked, because Claude Code
+    loads a nested one as well as the root's.
+    """
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        if (os.path.isfile(os.path.join(d, "CLAUDE.md"))
+                or os.path.isdir(os.path.join(d, ".claude", "rules"))):
+            return True
+        if d == tree or len(d) <= len(tree):
+            return False
+        d = os.path.dirname(d)
+
+
+def _reader_owns(tree, cwd):
+    """True when the session standing at `cwd` is the Crawler that `tree` belongs to.
+
+    The seat comes from where the session stands, the way whoami derives it (`roles.seat`): a
+    Crawler is a session in a linked worktree, or in the scratch dir its record names. A seat that
+    cannot be resolved answers False, so the advice is given: a missed notice costs a CLAUDE.md
+    per compaction, a spare one costs a paragraph.
+    """
+    if not cwd or not os.path.isdir(cwd):
+        return False
+    try:
+        from . import config, roles
+        rcfg = config.load(start=cwd)
+        seat, _why = roles.seat(rcfg)
+        if seat != roles.CRAWLER:
+            return False
+        own = rcfg.tree
+        if own == os.path.realpath(rcfg.root):
+            name = (roles.crawler_entry(rcfg) or {}).get("crawler")
+            own = os.path.join(rcfg.worktree_root, name) if name else None
+        return bool(own) and os.path.realpath(own) == tree
+    except (Exception, SystemExit):                             # noqa: BLE001
+        return False
+
+
+def _tree_branch(tree):
+    """The branch checked out in `tree`, read from its git files; None when it cannot be read."""
+    try:
+        with open(os.path.join(tree, ".git")) as fh:
+            gitdir = fh.read().strip()
+        if not gitdir.startswith("gitdir:"):
+            return None
+        gitdir = gitdir[len("gitdir:"):].strip()
+        gitdir = gitdir if os.path.isabs(gitdir) else os.path.join(tree, gitdir)
+        with open(os.path.join(gitdir, "HEAD")) as fh:
+            head = fh.read().strip()
+    except OSError:
+        return None
+    return head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else head or None
+
+
+def _told_path(root):
+    return os.path.join(root, ".showrunner", TOLD_NAME)
+
+
+def _already_told(root, key):
+    """Was this session told about this tree? An unreadable ledger means NOT told."""
+    try:
+        with open(_told_path(root)) as fh:
+            data = json.load(fh)
+        return key in (data.get("told") or {})
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _record_told(root, key):
+    """Remember it. Best-effort: bookkeeping never breaks advice. Pruned on write."""
+    path = _told_path(root)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        told = data.get("told") if isinstance(data, dict) and isinstance(
+            data.get("told"), dict) else {}
+        import time
+        now = int(time.time())
+        told = {k: t for k, t in told.items()
+                if isinstance(t, (int, float)) and now - t <= TOLD_TTL}
+        told[key] = now
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"told": told}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def worktree_read(root, call):
+    """The tree and file this call reads in ANOTHER session's worktree that carries instructions.
+
+    Returns {"tree", "path", "key"} or None. `call` is the hook payload: tool_name, tool_input,
+    cwd, session_id. The worktree root is read from config, the way spawn places trees. Said once
+    per tree per session: a session already told about this tree gets None.
+    """
+    tool = call.get("tool_name") or ""
+    tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
+    if tool not in WORKTREE_READ_TOOLS or not root:
+        return None
+    try:
+        from . import config
+        wt_root = config.load(start=root).worktree_root
+    except (Exception, SystemExit):                             # noqa: BLE001
+        return None
+    if not wt_root:
+        return None
+    cwd = call.get("cwd") or os.getcwd()
+    session = call.get("session_id") or ""
+    for path in _read_paths(tool, tool_input, cwd):
+        tree = _tree_of(wt_root, path)
+        if not tree or not os.path.isdir(tree):
+            continue
+        if not _carries_instructions(tree, path):
+            continue
+        key = "%s\t%s" % (session, tree) if session else ""
+        if key and _already_told(root, key):
+            continue
+        if _reader_owns(tree, cwd):
+            continue
+        return {"tree": tree, "path": os.path.realpath(path), "key": key}
+    return None
+
+
+def _worktree_read_requires(root, call):
+    hit = worktree_read(root, call or {})
+    if call is not None:
+        call["_worktree_read"] = hit
+    return hit is not None
+
+
+_worktree_read_requires.takes_call = True
+
+
+def _worktree_read_message(root, call):
+    """The advice, naming the tree's real branch and the file relative to the tree. Short: it is
+    itself injected on every hit, which is once per tree per session."""
+    hit = (call or {}).get("_worktree_read")
+    if not hit:
+        return ""
+    tree, path = hit["tree"], hit["path"]
+    branch = _tree_branch(tree) or "<its branch>"
+    rel = os.path.relpath(path, tree)
+    if hit.get("key"):
+        _record_told(root, hit["key"])
+    return ("You are reading inside %s, another session's worktree. Its CLAUDE.md/rules load "
+            "into your context now and again at every compaction. Cheaper: `git -C %s show "
+            "%s:%s`, `git -C %s diff HEAD...%s`, or ask its Crawler in its room. Once per tree "
+            "per session."
+            % (os.path.basename(tree), root, branch, rel, root, branch))
 
 
 RULES = [
@@ -143,6 +357,15 @@ RULES = [
      "you: add a `waker` section to .showrunner/config.local.json naming the repos and who to "
      "trust, and the registered Stop hook wakes this session on a new issue, PR, comment, "
      "review or merge. `showrunner waker --once` looks once and reports."),
+    # READING ANOTHER SESSION'S WORKTREE pulls that tree's CLAUDE.md into this context and keeps
+    # it there through every compaction (see `worktree_read`). The message is built per call,
+    # because the cheap route names the tree's real branch and the file's path inside it.
+    ("read-inside-a-worktree",
+     WORKTREE_READ_TOOLS,
+     r".",
+     "",
+     _worktree_read_requires,
+     _worktree_read_message),
 ]
 
 
@@ -251,19 +474,29 @@ def _searchable(tool, tool_input):
     return "\n".join(p for p in parts if p)
 
 
-def advise(tool, tool_input, root=None):
+def advise(tool, tool_input, root=None, call=None):
     """Every rule that fires, as a list of (name, message). Empty when none do.
 
     Returns a LIST rather than the first hit: two reaches in one command is an ordinary shape
     (`git checkout -b x && git worktree add ..`), and reporting one of them silently drops the
     other. The caller decides how many to render.
+
+    `call` is the whole hook payload (cwd, session_id), for the rules that depend on where the
+    session stands; without it they see a payload of just this tool and input.
     """
     text = _searchable(tool, tool_input)
     if not text:
         return []
+    call = dict(call or {}, tool_name=tool, tool_input=tool_input)
     segments = _command_segments((tool_input or {}).get("command")
                                  if isinstance(tool_input, dict) else "")
     out = []
+
+    def say(name, message):
+        said = message(root, call) if callable(message) else message
+        if said:
+            out.append((name, said))
+
     for name, tools, pattern, _verb, requires, message in RULES + (foreign_rules(root)
                                                                     if root else []):
         if tools and tool not in tools:
@@ -273,17 +506,19 @@ def advise(tool, tool_input, root=None):
             continue
         if callable(requires) and not re.search(pattern, text, re.I | re.M):
             continue
-        if callable(requires) and not (root and requires(root)):
+        if callable(requires) and not (root and (
+                requires(root, call) if getattr(requires, "takes_call", False)
+                else requires(root))):
             continue
         # A COMMAND RULE MUST MATCH AT A COMMAND BOUNDARY; a path rule matches its field
         # anywhere, because a path is not a sequence of commands and has no boundaries to
         # respect. Which one a rule is is decided by whether it fired on the command text.
         if segments and re.search(pattern, "\n".join(segments), re.I | re.M):
             if any(re.match(pattern, seg, re.I) for seg in segments):
-                out.append((name, message))
+                say(name, message)
             continue
         if re.search(pattern, text, re.I | re.M) and not segments:
-            out.append((name, message))
+            say(name, message)
     return out
 
 
