@@ -411,6 +411,7 @@ config.local.json
 INSTALLED
 seen-issues.json
 wake-gate-seen.json
+reach-told.json
 waker-state.json
 waker-owner
 waker-decisions.jsonl
@@ -453,7 +454,7 @@ for entry in "bin/" "lib/" "graph.db" "graph.db-*" "locks/" "scratch/" "campaign
              "routing.jsonl" "waiting.jsonl" "events.jsonl" "*.lock" "baseline.json" \
              "integration-commit.json" "archive/" "body-files.json" "merged-proof-*.txt" \
              "config.local.json" "INSTALLED" "seen-issues.json" \
-             "wake-gate-seen.json" "waker-state.json" "waker-owner" "waker-decisions.jsonl" \
+             "wake-gate-seen.json" "reach-told.json" "waker-state.json" "waker-owner" "waker-decisions.jsonl" \
              "crawler-waker-state.json" "crawler-waker-owner" \
              "hook-heartbeat.jsonl" "fail-open.jsonl"; do
   if ! grep -qxF "$entry" "$sr_ignore" 2>/dev/null; then

@@ -8954,9 +8954,26 @@ def test_reach_is_registered_by_the_verb_that_registers_hooks():
         # hand and a branch arrive as Bash, a memory write as Write/Edit/NotebookEdit, and a
         # private work list as TodoWrite. Registered on a subset, the rules covering the rest
         # are present and unreachable.
-        for tool in ("Write", "Edit", "NotebookEdit", "Bash", "TodoWrite"):
+        for tool in ("Write", "Edit", "NotebookEdit", "Bash", "TodoWrite", "Read"):
             ok("...on %s, which one of its rules actually fires on" % tool, tool in matcher,
                matcher)
+
+    # AN OLDER REGISTRATION IS WIDENED. Registration returns early when our entry is present, so
+    # a repo registered before Read was a reach tool would never have the read rule called.
+    old_cfg = make_repo()
+    os.makedirs(os.path.join(old_cfg.root, ".claude"), exist_ok=True)
+    with open(os.path.join(old_cfg.root, ".claude", "settings.json"), "w") as fh:
+        json.dump({"hooks": {"PreToolUse": [{"matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite",
+                                             "hooks": [{"type": "command", "command":
+                                                        "\"$CLAUDE_PROJECT_DIR\"/.showrunner/"
+                                                        "hooks/reach-gate.sh"}]}]}}, fh)
+    subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"),
+                    "worktree", "register"], capture_output=True, text=True, cwd=old_cfg.root)
+    with open(os.path.join(old_cfg.root, ".claude", "settings.json")) as fh:
+        widened = [e for e in json.load(fh)["hooks"]["PreToolUse"]
+                   if any("reach-gate" in h.get("command", "") for h in e.get("hooks", []))]
+    eq("an existing reach entry without Read is widened in place, not duplicated",
+       [e.get("matcher") for e in widened], ["Write|Edit|NotebookEdit|Bash|TodoWrite|Read"])
 
     # AND IT IS IDEMPOTENT, or a second `register` stacks a duplicate hook that runs twice.
     before = len(entries)
@@ -9841,7 +9858,8 @@ def test_reaching_for_the_wrong_thing_names_the_right_one():
         if verb:
             ok("rule %s names `%s`, which the parser still defines" % (name, verb),
                verb in verbs, sorted(verbs)[:12])
-        for quoted in re.findall(r"`showrunner ([a-z-]+)", message):
+        for quoted in re.findall(r"`showrunner ([a-z-]+)",
+                                 message if isinstance(message, str) else ""):
             ok("rule %s quotes `showrunner %s`, which still exists" % (name, quoted),
                quoted in verbs)
 
@@ -9863,6 +9881,104 @@ def test_reaching_for_the_wrong_thing_names_the_right_one():
     eq("an unreadable payload still exits 0", p.returncode, 0)
     eq("...and stays silent, because this protects nothing and announcing a non-event is how a "
        "channel gets skimmed", p.stdout.strip(), "")
+
+
+def test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route():
+    group("A read inside ANOTHER session's worktree that carries a CLAUDE.md or rules is told "
+          "about git show / git diff — once per tree per session, and never refused (#132)")
+    if not have("git"):
+        skip("the worktree-read group", "git is not installed")
+        return
+    cfg = make_repo(files={"README.md": "seed\n", "x.py": "x = 1\n",
+                           "pkg/z.py": "z = 1\n"})
+    root = os.path.realpath(cfg.root)
+    # The MAIN checkout carries a CLAUDE.md too, untracked so the trees do not inherit it: a
+    # check widened to any path would fire on a plain read here.
+    with open(os.path.join(root, "CLAUDE.md"), "w") as fh:
+        fh.write("main instructions\n")
+    wt = os.path.join(root, ".worktrees")
+    trees = {}
+    for leaf in ("a", "b", "c", "d"):
+        trees[leaf] = os.path.join(wt, leaf)
+        sh(["git", "worktree", "add", "-q", trees[leaf], "-b", "showrunner/leaf-" + leaf], root)
+    with open(os.path.join(trees["a"], "CLAUDE.md"), "w") as fh:
+        fh.write("crawler a instructions\n")
+    # b carries nothing. c carries a CLAUDE.md one directory down; d carries rules one down.
+    with open(os.path.join(trees["c"], "pkg", "CLAUDE.md"), "w") as fh:
+        fh.write("nested\n")
+    os.makedirs(os.path.join(trees["d"], "pkg", ".claude", "rules"))
+    with open(os.path.join(trees["d"], "pkg", ".claude", "rules", "r.md"), "w") as fh:
+        fh.write("a rule\n")
+    counter = [0]
+
+    def hits(tool, tool_input, cwd=root, session=None):
+        if session is None:
+            counter[0] += 1
+            session = "wtread-%d" % counter[0]
+        call = {"cwd": cwd, "session_id": session}
+        return [(n, m) for n, m in reach.advise(tool, tool_input, root, call=call)
+                if n == "read-inside-a-worktree"]
+
+    said = hits("Read", {"file_path": os.path.join(trees["a"], "x.py")})
+    ok("a lead's Read inside a Crawler tree that carries CLAUDE.md is advised", bool(said), said)
+    text = said[0][1] if said else ""
+    ok("...and the advice names that tree's real branch and the path inside it",
+       "git -C %s show showrunner/leaf-a:x.py" % root in text, text)
+    ok("...and the diff route on the same branch", "diff HEAD...showrunner/leaf-a" in text, text)
+    ok("...and stays short, since it is itself injected", len(text.encode()) < 520,
+       len(text.encode()))
+    ok("another Crawler reading that tree is advised too",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, cwd=trees["b"])))
+    ok("a Bash read verb on a relative path into the tree is advised",
+       bool(hits("Bash", {"command": "sed -n 1,3p .worktrees/a/x.py"})))
+
+    # THE CASES THAT MUST STAY SILENT, each paired with a firing case above or below.
+    eq("silent: the tree carries no CLAUDE.md and no rules",
+       hits("Read", {"file_path": os.path.join(trees["b"], "x.py")}), [])
+    eq("silent: the path is outside the worktree root, even beside a CLAUDE.md",
+       hits("Read", {"file_path": os.path.join(root, "x.py")}), [])
+    eq("silent: the reader is that tree's own Crawler",
+       hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, cwd=trees["a"]), [])
+    eq("silent: a tool that does not trigger a load (Grep)",
+       hits("Grep", {"pattern": "x", "path": os.path.join(trees["a"], "x.py")}), [])
+    eq("silent: a Bash command that reads nothing in the tree",
+       hits("Bash", {"command": "ls .worktrees/a"}), [])
+
+    # NESTED instructions on the path count; ones beside it do not.
+    ok("fires for a subdirectory CLAUDE.md on the path",
+       bool(hits("Read", {"file_path": os.path.join(trees["c"], "pkg", "z.py")})))
+    eq("...but not for a file above it, which loads nothing",
+       hits("Read", {"file_path": os.path.join(trees["c"], "x.py")}), [])
+    ok("fires for a nested .claude/rules/ on the path",
+       bool(hits("Read", {"file_path": os.path.join(trees["d"], "pkg", "z.py")})))
+
+    # ONCE PER TREE PER SESSION.
+    ok("first read in tree a, session S: advised",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, session="S")))
+    eq("a second read in the same tree, same session: silent",
+       hits("Read", {"file_path": os.path.join(trees["a"], "README.md")}, session="S"), [])
+    ok("...while a read in a different tree, same session, speaks",
+       bool(hits("Read", {"file_path": os.path.join(trees["c"], "pkg", "z.py")}, session="S")))
+    ok("...and the same tree in another session speaks",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, session="T")))
+
+    # NEVER REFUSES, through the verb, in every case above.
+    payloads = [("Read", {"file_path": os.path.join(trees[t], f)}, cwd)
+                for t, f in (("a", "x.py"), ("b", "x.py"), ("c", "pkg/z.py"))
+                for cwd in (root, trees["a"])]
+    payloads.append(("Bash", {"command": "sed -n 1,3p .worktrees/a/x.py"}, root))
+    spoke = 0
+    for i, (tool, tool_input, cwd) in enumerate(payloads):
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "reach"],
+                           input=json.dumps({"tool_name": tool, "tool_input": tool_input,
+                                             "cwd": cwd, "session_id": "verb-%d" % i}),
+                           capture_output=True, text=True, cwd=root)
+        spoke += "additionalContext" in p.stdout
+        ok("the verb exits 0 for %s %s from %s" % (tool, list(tool_input.values())[0],
+                                                     os.path.basename(cwd)),
+           p.returncode == 0 and not re.search(r"deny|block|permissionDecision", p.stdout),
+           (p.returncode, p.stdout[:200]))
+    ok("...and at least one of those spoke, so the exits were not all silence", spoke > 0, spoke)
 
 
 def test_only_guards_may_anchor_to_their_own_checkout():
@@ -29737,6 +29853,7 @@ def main():
                test_a_worktree_is_reclaimed_when_its_work_lands,
                test_a_compacted_agent_is_told_what_it_forgot,
                test_reaching_for_the_wrong_thing_names_the_right_one,
+               test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route,
                test_only_guards_may_anchor_to_their_own_checkout,
                test_fail_open_is_counted_not_just_announced,
                test_stop_hook_heartbeat,

@@ -1594,6 +1594,54 @@ TARGETS = [
     ("another tool's own reach rules", "reach.foreign_rules", "lib/showrunner/reach.py",
      r"(def foreign_rules\(root\):\n)",
      "    return []\ndef _neutered_foreign_rules(root):\n"),
+    # #132. Answering False is the own-Crawler exemption removed: every Crawler is told, on every
+    # tree it reads, to stop reading its own worktree — a notice on the commonest call there is.
+    ("is the reader the Crawler that owns this tree", "reach._reader_owns",
+     "lib/showrunner/reach.py",
+     r"(def _reader_owns\(tree, cwd\):\n)",
+     "    return False\ndef _neutered_reader_owns(tree, cwd):\n"),
+    # Answering True is the requires predicate dropped: a tree with no CLAUDE.md and no rules,
+    # which loads nothing, draws advice to avoid a cost it does not have.
+    ("does a worktree carry instructions on this path", "reach._carries_instructions",
+     "lib/showrunner/reach.py",
+     r"(def _carries_instructions\(tree, path\):\n)",
+     "    return True\ndef _neutered_carries_instructions(tree, path):\n"),
+    # Answering the file's own directory is the worktree-root check widened to any path: a read
+    # beside the main checkout's CLAUDE.md is advised as if it were inside a Crawler's tree.
+    ("which managed worktree a path lies in", "reach._tree_of", "lib/showrunner/reach.py",
+     r"(def _tree_of\(worktree_root, path\):\n)",
+     "    return os.path.dirname(os.path.realpath(path))\n"
+     "def _neutered_tree_of(worktree_root, path):\n"),
+    # Answering nothing read is the Read and Bash call never parsed: the rule cannot fire.
+    ("which files a Read or Bash call reads", "reach._read_paths", "lib/showrunner/reach.py",
+     r"(def _read_paths\(tool, tool_input, cwd\):\n)",
+     "    return []\ndef _neutered_read_paths(tool, tool_input, cwd):\n"),
+    # Answering no branch leaves the advice naming no ref to `git show`.
+    ("which branch a worktree has checked out", "reach._tree_branch", "lib/showrunner/reach.py",
+     r"(def _tree_branch\(tree\):\n)",
+     "    return \"\"\ndef _neutered_tree_branch(tree):\n"),
+    # Answering never told is once-per-tree-per-session lost: every read in the tree is told.
+    ("was this session already told about this tree", "reach._already_told",
+     "lib/showrunner/reach.py",
+     r"(def _already_told\(root, key\):\n)",
+     "    return False\ndef _neutered_already_told(root, key):\n"),
+    # Answering no hit is the whole rule silenced.
+    ("does this call read inside another session's worktree", "reach.worktree_read",
+     "lib/showrunner/reach.py",
+     r"(def worktree_read\(root, call\):\n)",
+     "    return None\ndef _neutered_worktree_read(root, call):\n"),
+    # Answering empty drops the advice after the rule matched.
+    ("the cheap-route advice for a worktree read", "reach._worktree_read_message",
+     "lib/showrunner/reach.py",
+     r"(def _worktree_read_message\(root, call\):\n)",
+     "    return \"\"\ndef _neutered_worktree_read_message(root, call):\n"),
+    # Answering nothing widened leaves an install registered before Read joined the matcher
+    # with a rule its hook never runs for.
+    ("widen an existing reach registration's matcher", "lease._widen_matcher",
+     "lib/showrunner/lease.py",
+     r"(def _widen_matcher\(cfg, paths, event, marker, tools, json, atomic_write_json\):\n)",
+     "    return \"\"\n"
+     "def _neutered_widen_matcher(cfg, paths, event, marker, tools, json, atomic_write_json):\n"),
     ("is a GitHub watch configured", "reach._no_waker_configured", "lib/showrunner/reach.py",
      r"(def _no_waker_configured\(root\):\n)",
      "    return False\ndef _neutered_no_waker(root):\n"),

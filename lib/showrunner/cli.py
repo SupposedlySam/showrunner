@@ -2948,7 +2948,7 @@ def cmd_reach(args):
         root, sr = cfg.root, brief.sr_bin(cfg)
     except Exception:                                           # noqa: BLE001
         root, sr = None, None
-    hits = reach.advise(tool, tool_input, root)
+    hits = reach.advise(tool, tool_input, root, call=payload)
     text = reach.render(hits, sr)
     if text:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
