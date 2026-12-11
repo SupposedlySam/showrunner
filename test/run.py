@@ -22594,6 +22594,155 @@ def test_resume_restarts_a_crawler_in_its_own_tree():
        "inventing one", q.returncode == 3 and "no recorded session" in q.stderr, q.stderr[-300:])
 
 
+def test_integrated_via_asks_git_once_per_finding():
+    group("_integrated_via_leaf asks git once per finding, with the pair loop's exact answer (#131)")
+    if not have("git"):
+        skip("the #131 via group", "git is not installed")
+        return
+
+    # THE OLD PAIR LOOP, kept HERE as the reference and never in the product: one
+    # `merge-base --is-ancestor` per (finding, anchor) until one says yes.
+    def pair_loop(cfg, findings):
+        anchors = [f for f in findings
+                   if f.get("branch") and f.get("branch_exists")
+                   and (f.get("merged") or f.get("content_in_base") is True
+                        or f.get("landed_as") or f.get("integrated_pr"))]
+        for f in findings:
+            if (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                    or f.get("integrated_via") or f.get("integrated_pr")
+                    or not f.get("branch_exists")):
+                continue
+            for a in anchors:
+                if a["branch"] == f.get("branch"):
+                    continue
+                rc, _, _ = campaign.git(["merge-base", "--is-ancestor", f["branch"], a["branch"]],
+                                        cwd=cfg.root)
+                if rc == 0:
+                    f["integrated_via"] = {"crawler": a.get("crawler"), "branch": a["branch"],
+                                           "merged": bool(a.get("merged")),
+                                           "landed_as": a.get("landed_as") or None,
+                                           "pr": a.get("integrated_pr")}
+                    break
+
+    def counting(fn, cfg, findings):
+        calls = []
+        real = campaign.git
+
+        def wrapped(args, *a, **kw):
+            calls.append(list(args))
+            return real(args, *a, **kw)
+        campaign.git = wrapped
+        try:
+            fn(cfg, findings)
+        finally:
+            campaign.git = real
+        return calls
+
+    cfg = make_repo()
+
+    def commit(msg):
+        sh(["git", "commit", "-q", "--allow-empty", "-m", msg], cfg.root)
+        return sh(["git", "rev-parse", "HEAD"], cfg.root).stdout.strip()
+
+    seed = sh(["git", "rev-parse", "HEAD"], cfg.root).stdout.strip()
+    # seed -> t (in both anchors) -> c1 (in the first anchor only) -> a1 ; t -> d (a2) ; seed -> x
+    sh(["git", "checkout", "-q", "-b", "showrunner/both"], cfg.root)
+    t = commit("t")
+    sh(["git", "checkout", "-q", "-b", "showrunner/one"], cfg.root)
+    commit("c1")
+    sh(["git", "checkout", "-q", "-b", "showrunner/a1"], cfg.root)
+    commit("a1")
+    sh(["git", "checkout", "-q", "-b", "showrunner/a2", t], cfg.root)
+    commit("d")
+    sh(["git", "checkout", "-q", "-b", "showrunner/none", seed], cfg.root)
+    commit("x")
+    # An ANCHOR whose name is a prefix of showrunner/a1, which holds tips it does not: matching a
+    # listed ref by prefix would take it for showrunner/a1.
+    sh(["git", "checkout", "-q", "-b", "showrunner/a", seed], cfg.root)
+    commit("prefix")
+    sh(["git", "checkout", "-q", "-b", "showrunner/gone", t], cfg.root)
+    commit("gone")
+    sh(["git", "checkout", "-q", "main"], cfg.root)
+
+    def world(order):
+        anchors = {"a1": {"crawler": "c-a1", "branch": "showrunner/a1", "branch_exists": True,
+                          "merged": True},
+                   "a2": {"crawler": "c-a2", "branch": "showrunner/a2", "branch_exists": True,
+                          "integrated_pr": {"number": 7}},
+                   "pfx": {"crawler": "c-pfx", "branch": "showrunner/a", "branch_exists": True,
+                           "merged": True}}
+        rest = [{"crawler": "c-both", "branch": "showrunner/both", "branch_exists": True},
+                {"crawler": "c-one", "branch": "showrunner/one", "branch_exists": True},
+                {"crawler": "c-none", "branch": "showrunner/none", "branch_exists": True},
+                # A SECOND record of an anchor's own branch, not itself proved: its own branch is
+                # an anchor, and the anchor must be skipped rather than vouch for itself.
+                {"crawler": "c-a2-old", "branch": "showrunner/a2", "branch_exists": True}]
+        return [anchors[k] for k in order] + rest
+
+    def via(findings):
+        return {f["crawler"]: (f.get("integrated_via") or {}).get("branch") for f in findings}
+
+    for order in (("pfx", "a1", "a2"), ("pfx", "a2", "a1")):
+        new, old = world(order), world(order)
+        campaign._integrated_via_leaf(cfg, new)
+        pair_loop(cfg, old)
+        eq("anchors in order %s: the same integrated_via records as the pair loop" % (order,),
+           [f.get("integrated_via") for f in new], [f.get("integrated_via") for f in old])
+        eq("...and the first anchor in order that contains the tip wins",
+           via(new)["c-both"], "showrunner/" + order[1])
+    got = world(("pfx", "a1", "a2"))
+    campaign._integrated_via_leaf(cfg, got)
+    eq("the leaf in one anchor only is marked through it", via(got)["c-one"], "showrunner/a1")
+    eq("a leaf in no anchor is not marked", via(got)["c-none"], None)
+    eq("an anchor whose name is a prefix of a branch holding the tip is not matched",
+       sorted(v for v in via(got).values() if v), ["showrunner/a1", "showrunner/a1"])
+    eq("a record of an anchor's own branch is not marked through itself", via(got)["c-a2-old"],
+       None)
+    eq("...nor through the other anchor, which does not contain it",
+       "integrated_via" in got[-1], False)
+
+    # A FAILED QUERY MARKS NOTHING, AND THE NEXT FINDING IS STILL JUDGED. The branch existed when
+    # the findings were built and is deleted before the query runs.
+    findings = [{"crawler": "c-a1", "branch": "showrunner/a1", "branch_exists": True,
+                 "merged": True},
+                {"crawler": "c-gone", "branch": "showrunner/gone", "branch_exists": True},
+                {"crawler": "c-both", "branch": "showrunner/both", "branch_exists": True}]
+    sh(["git", "branch", "-q", "-D", "showrunner/gone"], cfg.root)
+    calls = counting(campaign._integrated_via_leaf, cfg, findings)
+    eq("a finding whose ref vanished is not marked", "integrated_via" in findings[1], False)
+    eq("...and the finding after it is still judged", via(findings)["c-both"], "showrunner/a1")
+    eq("...one query was asked for each", len(calls), 2)
+    # AN ANCHOR THAT VANISHED answers no match through it, exactly as the pair loop's failed query.
+    findings = [{"crawler": "c-a1", "branch": "showrunner/no-such", "branch_exists": True,
+                 "merged": True},
+                {"crawler": "c-one", "branch": "showrunner/one", "branch_exists": True}]
+    campaign._integrated_via_leaf(cfg, findings)
+    eq("an anchor whose branch is gone matches nothing", "integrated_via" in findings[1], False)
+
+    # THE COST: N findings x M anchors is at most N calls, where the pair loop asked N x M.
+    for i in range(20):
+        sh(["git", "branch", "showrunner/anchor-%02d" % i, "showrunner/a2"], cfg.root)
+        sh(["git", "branch", "showrunner/leaf-%02d" % i,
+            "showrunner/none" if i % 2 else "showrunner/both"], cfg.root)
+
+    def big():
+        return ([{"crawler": "a%d" % i, "branch": "showrunner/anchor-%02d" % i,
+                  "branch_exists": True, "merged": True} for i in range(20)]
+                + [{"crawler": "l%d" % i, "branch": "showrunner/leaf-%02d" % i,
+                    "branch_exists": True} for i in range(20)])
+    new, old = big(), big()
+    new_calls = counting(campaign._integrated_via_leaf, cfg, new)
+    old_calls = counting(pair_loop, cfg, old)
+    print("  INFO  20 findings x 20 anchors: pair loop %d git calls, batched %d"
+          % (len(old_calls), len(new_calls)))
+    ok("20 findings x 20 anchors cost at most 20 git calls (pair loop: %d)" % len(old_calls),
+       len(new_calls) <= 20, len(new_calls))
+    eq("...with the pair loop's answer for every one",
+       [f.get("integrated_via") for f in new], [f.get("integrated_via") for f in old])
+    eq("...half of them marked, through the first anchor",
+       sorted(set(via(new).values()) - {None}), ["showrunner/anchor-00"])
+
+
 def test_gc_online_proves_a_squash_merged_pr_no_leaf_holds():
     group("`gc --online` reclaims the leaves of a squash-merged PR whose head no leaf holds, only on "
           "all three proofs, and fails closed saying why; offline it makes no call (#116)")
@@ -29531,7 +29680,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

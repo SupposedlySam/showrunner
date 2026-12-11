@@ -475,6 +475,25 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(                                       \"landed_as\": )a\.get\(\"landed_as\"\) or None,\n",
      "None,\n"),
+    # #131: one `for-each-ref --contains` per finding replaced a query per (finding, anchor). The
+    # three things the pair loop got right by construction and the batch must keep on purpose:
+    # the FIRST anchor in order wins, a failed query marks nothing, and a finding is never
+    # vouched for by its own branch.
+    ("the first anchor in order wins", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(        holding = \{r\[len\(heads\):\] for r in \(out or \"\"\)\.splitlines\(\) "
+     r"if r\.startswith\(heads\)\}\n)        for a in anchors:\n",
+     "        for a in reversed(anchors):\n"),
+    ("a failed containment query marks nothing", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(                          heads\], cwd=cfg\.root\)\n)        if rc != 0:\n"
+     r"            continue\n",
+     "        if rc != 0:\n            out = \"\\n\".join(heads + a[\"branch\"] for a in anchors)\n"),
+    ("a finding is not vouched for by its own branch", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(        for a in anchors:\n)            if a\[\"branch\"\] == f\.get\(\"branch\"\):\n"
+     r"                continue\n",
+     "            pass\n"),
     ("gc --online skips a landed_as leaf", "campaign._held_only_unintegrated",
      "lib/showrunner/campaign.py",
      r"(            and not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
