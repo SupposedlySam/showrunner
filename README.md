@@ -605,11 +605,12 @@ name, and releases any lock that Crawler held whose holder is proved dead, namin
 it is on and what verbs exist, and stop using the tool at all — doing the work by hand in a repo
 carrying a live campaign. `whoami`, which runs on SessionStart — compaction included — carries the
 campaign's *state* rather than the bare fact that one exists: how many leaves, how they split by
-status, and how many are READY right now. It prints `guide --index` for the session's seat, one
-line per verb, read off the argparse parser rather than a hand-written list that would go stale,
-because naming only the dispatch verbs answers "how do I dispatch" and nothing else. A Crawler gets
-the worker index, an orchestrator or solo session the lead index, and a seat that cannot be
-resolved gets every verb and is told so. When the binary the hook runs predates `--index`, the hook
+status, and how many are READY right now. It names the few verbs the session's seat uses most,
+one line each with the purpose read off the argparse parser, and then the `guide --index --role
+<role>` command that lists the rest: the worker index for a Crawler, the lead index for an
+orchestrator or solo session. The full index is not printed, because the greeting is cached into
+every request of every wired session. A seat that cannot be resolved gets every verb and is told
+so. A role note is printed as written, followed by its size in bytes and the file it came from. When the binary the hook runs predates `--index`, the hook
 says so and names the re-pin.
 
 **And `reach` names the mechanism at the moment of reach.** An agent that cannot remember a tool

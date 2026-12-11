@@ -5027,8 +5027,9 @@ def cmd_guide(args):
         if not entries:
             die("guide: no verb %r. `showrunner guide` lists every verb." % want, code=64)
     if args.json:
-        # `index: true` says this build has `guide --index` and that its `whoami` prints the
-        # index, so a host that prints its own copy for older builds can stop without parsing text.
+        # `index: true` says this build has `guide --index` and that its `whoami` hands the
+        # session the tools (its seat's short list and a pointer here), so a host that prints its
+        # own copy for older builds can stop without parsing text.
         print(json.dumps({"schema": GUIDE_SCHEMA, "version": pin.as_json().get("sha"),
                           "index": True, "verbs": entries}, indent=2))
         return 0
@@ -5867,7 +5868,7 @@ def build_parser():
                         "(true: this build has --index) and verbs")
     s.add_argument("--index", action="store_true",
                    help="one line per verb a person runs, hook-only verbs left out; `whoami` "
-                        "prints this at every session start and compaction")
+                        "points here after its seat's short list")
     s.add_argument("--role", choices=GUIDE_INDEX_ROLES,
                    help="only the verbs this reader uses: worker for a Crawler, lead for an "
                         "orchestrator or solo session")

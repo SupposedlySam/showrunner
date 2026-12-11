@@ -991,7 +991,9 @@ _SEAT_INDEX = {CRAWLER: "worker", ORCHESTRATOR: "lead", SOLO: "lead"}
 
 
 def tools_index(seat, sr="showrunner"):
-    """The `guide --index` lines for `seat`, as whoami prints them. Returns lines, never raises.
+    """The `guide --index` lines for `seat`. Returns lines, never raises.
+
+    whoami prints this only for a seat with no short list (`SEAT_NEXT_VERBS`), and after a crash.
 
     A seat that could not be resolved gets the unfiltered index and is told why, rather than a
     guess at which half it needs. A failure costs the index and says so; whoami's one forbidden
@@ -1008,6 +1010,60 @@ def tools_index(seat, sr="showrunner"):
         lines.insert(0, "The seat was not resolved, so this is every verb rather than the ones "
                         "for your seat.")
     return lines
+
+
+# THE FEW VERBS EACH SEAT REACHES FOR FIRST, which is what the greeting prints. The greeting is
+# printed at SessionStart and after every compaction, so it is cached into every request of every
+# wired session; the full index cost most of it and `guide` already carries it. Names only: each
+# line's purpose is read off the parser, the same text `guide` prints, so the two cannot disagree
+# about what a verb is for. Every name must be a verb in that seat's index (`_SEAT_INDEX`), which
+# the suite checks. A seat missing here gets the full index from `tools_index`.
+#
+# A Crawler's: `show` reads its leaf, `check` compares the suite against the base, `lock run` is
+# how its brief says to consume a serialized resource, `park` and `close` end a claim.
+SEAT_NEXT_VERBS = {
+    ORCHESTRATOR: ("status", "ready", "add", "spawn", "show", "integrate", "close"),
+    SOLO: ("status", "ready", "add", "spawn", "show", "integrate", "close"),
+    CRAWLER: ("show", "check", "lock run", "park", "close"),
+}
+
+
+def next_steps(seat, sr="showrunner"):
+    """The greeting's short verb list for `seat`, then where the rest is. Returns lines, never raises.
+
+    A seat with no short list (one that could not be resolved) gets `tools_index`, which is every
+    verb and says why. A listed name the parser does not have is printed as missing rather than
+    dropped, because a list that quietly shrinks reads as a tool with fewer verbs.
+    """
+    verbs = SEAT_NEXT_VERBS.get(seat)
+    role = _SEAT_INDEX.get(seat)
+    if not verbs or not role:
+        return tools_index(seat, sr)
+    try:
+        from .cli import _index_purpose, build_parser, guide_entries
+        purposes = {e["verb"]: e["purpose"] for e in guide_entries(build_parser())
+                    if not e["hook"] and role in e["roles"]}
+    except Exception as exc:                                    # noqa: BLE001
+        return ["showrunner: NO TOOLS LIST — the guide could not be read (%s: %s). `%s guide` "
+                "lists every verb." % (type(exc).__name__, exc, sr)]
+    width = max(len(v) for v in verbs)
+    out = ["showrunner tools — the ones this seat reaches for first:"]
+    for verb in verbs:
+        if verb in purposes:
+            out.append("  %-*s  %s" % (width, verb, _index_purpose(purposes[verb])))
+        else:
+            out.append("  %-*s  NOT A VERB IN THIS BUILD's %s index" % (width, verb, role))
+    out.append("everything else: `%s guide --index --role %s`, one line per verb; "
+               "`guide <verb>` says when to use one, with an example" % (sr, role))
+    return out
+
+
+def note_bytes(notes):
+    """The UTF-8 size of a role note as configured: a string as is, a list joined by newlines."""
+    if notes is None:
+        return 0
+    text = notes if isinstance(notes, str) else "\n".join(str(n) for n in notes)
+    return len(text.encode("utf-8"))
 
 
 def campaign_state(cfg):
@@ -1294,9 +1350,10 @@ def whoami(cfg, session=None):
     for line in _SEAT_MANIFEST.get(where, []):
         out.append("  " + line.replace("{sr}", sr))
 
-    # THE REST OF THE TOOL, so a compacted agent reaches for it instead of for what it already
-    # knows: one line per verb this seat uses, read off the parser by `guide --index`.
-    out.extend("  " + line for line in tools_index(where, sr))
+    # THE TOOL, so a compacted agent reaches for it instead of for what it already knows: the
+    # few verbs this seat uses most, read off the parser, and where every other verb is. The
+    # full index is one `guide` away and was most of this greeting's size, on every request.
+    out.extend("  " + line for line in next_steps(where, sr))
 
     if r["problems"]:
         out.append("  ROLE DEFINITIONS UNREADABLE: %s" % r["problems"][0])
@@ -1334,6 +1391,10 @@ def whoami(cfg, session=None):
             for line in ([r["notes"]] if isinstance(r["notes"], str) else r["notes"]):
                 out.append("      " + str(line))
             out.append("    ...which is prose your project wrote. Nothing checks it.")
+            # WHAT THE NOTE COSTS. Its text is the operator's call and is printed as written;
+            # its size is said so they can see it is paid on every request of every session.
+            out.append("    (the note is %d bytes, from %s, and is printed at every start and "
+                       "compaction)" % (note_bytes(r["notes"]), USER_PATH))
     else:
         out.append("  no roles are defined, so no dispatch policy is enforced for any seat.")
 

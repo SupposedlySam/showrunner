@@ -1401,10 +1401,14 @@ showrunner write-guard               # PreToolUse on Write|Edit|MultiEdit|Notebo
 campaign it is on is not helped by a label; the counts are the identity. It reports how many
 leaves exist, how they are split by status, and how many are READY to dispatch right now — and
 when the graph cannot be read it says so, because "no work" and "could not look" are opposite
-facts that both render as silence. It also prints the tools index for the session's seat (`guide
---index`, below), read off the argparse parser rather than a second list that would go stale.
-Naming only the dispatch verbs would answer "how do I dispatch" and nothing else, so an agent
-needing anything else would have no reason to think the tool could do it. When the binary
+facts that both render as silence. It also prints the few verbs the session's seat reaches for
+first, one line each with the purpose `guide` gives it, and the `guide --index --role <role>`
+command that lists every other verb. The names live in `roles.SEAT_NEXT_VERBS`, the purposes are read off the argparse
+parser, and a test fails when a name is not a verb in that seat's index. A seat that cannot be
+resolved gets every verb and is told so. The greeting is cached into every request of every wired
+session, so the full index stays one `guide` call away instead of in it. When the session has a
+role note, a line after it gives the note's size in bytes and the roles.json it came from; the
+note's text is the operator's and is printed as written. When the binary
 `whoami.sh` runs predates `guide --index`, the hook prints `NO TOOLS INDEX` with the re-pin
 command instead of printing nothing.
 
@@ -2163,8 +2167,10 @@ cannot disagree with `--help`. `when` and `example` are written next to each ver
 test fails when any verb lacks either or when an example does not parse. `guide` reads no config
 and writes nothing, so it answers outside an install and outside a repo.
 
-**The index** is what `whoami` prints at every SessionStart, compaction included: one line per
-verb, `verb  purpose`, with the purpose cut at its first clause. A verb only a hook runs has
+**The index** is one line per verb, `verb  purpose`, with the purpose cut at its first clause.
+`whoami` points at it rather than printing it: at every SessionStart, compaction included, it
+prints a short list of the verbs the session's seat uses most, in the same format, and then the
+`guide --index --role <role>` command for the rest. A verb only a hook runs has
 `hook: true` and is in no index. `roles` names the indexes a verb is in: the lead index lists every
 verb a person runs, and the worker index lists only the verbs marked for a Crawler where they are
 declared. The audience is the seat, not a roles.json role name, because role names are whatever
@@ -2178,7 +2184,8 @@ forms too. A test holds every index under a ceiling set in `cli.GUIDE_INDEX_CEIL
             "flags": [{"flag": "--holder", "help": null, "default": null}]}]}
 ```
 
-`index: true` says this build has `guide --index` and that its `whoami` prints the index. A host
+`index: true` says this build has `guide --index` and that its `whoami` hands the session the
+tools itself (the seat's short list and the pointer to this index). A host
 that prints its own index for an older install should ask the binary the hook actually runs, and
 stop once that binary reports it.
 
