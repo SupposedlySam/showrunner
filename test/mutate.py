@@ -2394,6 +2394,18 @@ TARGETS = [
     ("the cited-PR lines add and spawn print", "cli._cited_prs", "lib/showrunner/cli.py",
      r"(def _cited_prs\(cfg, body\):\n)",
      "    return None\ndef _neutered_cited_prs(cfg, body):\n"),
+    # The lane line printed only for an UNMATCHED leaf is the old behaviour exactly: a leaf a
+    # serialized rule caught queues for its resource and `add` says nothing about it.
+    ("add's lane line for a matched leaf", "cli._lane_line", "lib/showrunner/cli.py",
+     r"(def _lane_line\(d, leaf_id, has_paths\):\n)",
+     "    if d.get('matched'):\n        return ''\n"
+     "    return _neutered_lane_line(d, leaf_id, has_paths)\n"
+     "def _neutered_lane_line(d, leaf_id, has_paths):\n"),
+    # `--launch` dropped from resume's parser: the add_argument call is turned into a no-op and
+    # a differently named flag takes its place, so `resume --launch` is refused again.
+    ("resume accepts --launch", "cli.build_parser", "lib/showrunner/cli.py",
+     r"(    s\.add_argument\()(?=\"--launch\", action=\"store_true\",\n\s+help=\"accepted for symmetry)",
+     "\"--launch-dropped-by-mutant\", action=\"store_true\")\n    (lambda *a, **k: None)("),
     ("every cited issue's lookup", "citedprs.report", "lib/showrunner/citedprs.py",
      r"(def report\(cfg, body\):\n)",
      "    return []\ndef _neutered_report(cfg, body):\n"),
