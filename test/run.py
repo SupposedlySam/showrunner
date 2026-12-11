@@ -15166,6 +15166,178 @@ def test_whoami_short_list():
         R.USER_PATH = orig
 
 
+def test_whoami_compact():
+    group("After a compaction the greeting keeps what a compacted session needs — seat, campaign, "
+          "gates, verbs, the role note — and drops prose it already acted on; a role may send its "
+          "note to a pointer instead; an unknown source fails open to the startup greeting (#133)")
+    from showrunner import roles as R
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    home = tmpdir("compact-roles")
+    os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+    rp = os.path.join(home, "showrunner", "roles.json")
+    note = ["COMPACT-NOTE-MARKER: the project's rules,", "line — two of them"]
+
+    def write(**extra):
+        role = {"acquire": "claim", "writes": {"allow": ["**"]}, "notes": note}
+        role.update(extra)
+        with open(rp, "w") as fh:
+            json.dump({"roles": {R.FALLBACK: role}}, fh)
+
+    solo_cfg = make_repo()
+    g = new_graph(solo_cfg)
+    g.add("work", leaf_id="k1", labels=["backend"])
+    rec = worktree.spawn(solo_cfg, g.show("k1"), actor="crawler-k")
+    campaign.record_spawn(solo_cfg, rec, pid=os.getpid())
+    orch_cfg = config.load(start=solo_cfg.root)
+    crawl_cfg = config.load(start=rec["worktree"])
+    # SOLO here is a second repo, since the first now has a campaign.
+    solo_cfg = make_repo()
+    seats = {R.SOLO: solo_cfg, R.ORCHESTRATOR: orch_cfg, R.CRAWLER: crawl_cfg}
+
+    orig = R.USER_PATH
+    R.USER_PATH = rp
+    try:
+        write()
+        for seat_, cfg in seats.items():
+            start = R.whoami(cfg, "sess-c")
+            comp = R.whoami(cfg, "sess-c", source="compact")
+            st, ct = "\n".join(start), "\n".join(comp)
+            ok("the %s greeting is that seat on both sources" % seat_,
+               seat_.upper() in start[0] and comp[0] == start[0], (start[0], comp[0]))
+            if seat_ != R.SOLO:
+                ok("...the compact one keeps the campaign and its counts (%s)" % seat_,
+                   "campaign work:" in ct
+                   and [ln for ln in start if re.match(r"  campaign( work)?: ", ln)]
+                   == [ln for ln in comp if re.match(r"  campaign( work)?: ", ln)], ct[:600])
+            ok("...and the role line (%s)" % seat_,
+               [ln for ln in start if ln.startswith("  role: ")]
+               == [ln for ln in comp if ln.startswith("  role: ")] != [], ct[-900:])
+            gates = [ln for ln in start if re.match(r"    (ENFORCED|PUBLISHED) ", ln)
+                     and "PUBLISHED means" not in ln]
+            ok("...and every ENFORCED/PUBLISHED gate line, unchanged (%s)" % seat_,
+               gates and all(ln in comp for ln in gates), gates)
+            ok("...and what PUBLISHED means, in one line where startup took three (%s)" % seat_,
+               len([ln for ln in comp if "PUBLISHED means" in ln]) == 1
+               and "own write guard does both" in st and "own write guard does both" not in ct,
+               ct[-900:])
+            from showrunner.brief import sr_bin
+            verbs = R.next_steps(seat_, sr_bin(cfg))
+            ok("...and the short verb list and the guide pointer, unchanged (%s)" % seat_,
+               all(("  " + ln) in comp for ln in verbs) and "everything else:" in ct, ct[-900:])
+            ok("...and the role note in full, by default, on both (%s)" % seat_,
+               all(n in st and n in ct for n in note), ct[-600:])
+            ok("...and the compact greeting is SHORTER than the startup one (%s: %d < %d)"
+               % (seat_, len(ct), len(st)), len(ct) < len(st), (len(ct), len(st)))
+            ok("...because it drops prose the session acted on at startup, not a gate (%s)"
+               % seat_, "42 times in one real run" not in ct
+               and "and it must cover Bash or a heredoc" not in ct, ct[:900])
+            for src in (None, "startup", "resume", "clear", "no-such-source", ""):
+                eq("source %r gets the startup greeting, so an unknown one fails open (%s)"
+                   % (src, seat_), R.whoami(cfg, "sess-c", source=src), start)
+
+        # THE OPT-OUT: the note at startup only, and a pointer that names a command that prints it.
+        write(note_on_compact=False)
+        for seat_, cfg in seats.items():
+            st = "\n".join(R.whoami(cfg, "sess-c"))
+            ct = "\n".join(R.whoami(cfg, "sess-c", source="compact"))
+            ok("with note_on_compact false, startup still prints the note (%s)" % seat_,
+               all(n in st for n in note), st[-600:])
+            ok("...and the compact greeting does not (%s)" % seat_,
+               not any(n in ct for n in note), ct[-600:])
+            ptr = [ln for ln in ct.split("\n") if "whoami --note" in ln]
+            ok("...it prints ONE line in its place, naming the file and `whoami --note` (%s)"
+               % seat_, len(ptr) == 1 and rp in ptr[0] and "note_on_compact" in ptr[0], ptr)
+            for src in (None, "resume", "no-such-source"):
+                ok("...and source %r still prints the note in full (%s)" % (src, seat_),
+                   all(n in "\n".join(R.whoami(cfg, "sess-c", source=src)) for n in note))
+        # A non-bool value is an error doctor reports, and is read as the default (re-print).
+        write(note_on_compact="false")
+        ok("note_on_compact as a STRING is an error in the shape check",
+           any(lvl == "error" and "note_on_compact" in msg
+               for lvl, msg in R.validate(R._read(rp)[0])), R.validate(R._read(rp)[0]))
+        ok("...and reads as the default, so the note is re-printed rather than lost",
+           all(n in "\n".join(R.whoami(solo_cfg, "sess-c", source="compact")) for n in note))
+        write(note_on_compact=False)
+        ok("note_on_compact is a field the shape check knows, so it is not warned as unread",
+           not any("note_on_compact" in msg for _l, msg in R.validate(R._read(rp)[0])),
+           R.validate(R._read(rp)[0]))
+    finally:
+        R.USER_PATH = orig
+
+    # THROUGH THE CLI, as the hook calls it.
+    env = dict(os.environ, XDG_CONFIG_HOME=home, NO_COLOR="1")
+    env.pop("SHOWRUNNER_CAMPAIGN", None)
+
+    def cli(*argv):
+        p = subprocess.run([sys.executable, exe] + list(argv), cwd=solo_cfg.root,
+                           capture_output=True, text=True, env=env)
+        return p.returncode, p.stdout
+
+    rc, said = cli("whoami", "--note")
+    ok("`whoami --note`, the pointer's command, exists and prints the note as written",
+       rc == 0 and all(n in said for n in note) and rp in said, (rc, said[:400]))
+    rc, start = cli("whoami")
+    rc2, comp = cli("whoami", "--source", "compact")
+    ok("`whoami --source compact` prints the compact greeting, shorter and without the note",
+       rc == rc2 == 0 and len(comp) < len(start) and note[0] not in comp
+       and "whoami --note" in comp, comp[-500:])
+    rc3, odd = cli("whoami", "--source", "no-such-source")
+    eq("`whoami --source <unknown>` prints exactly the startup greeting", (rc3, odd), (0, start))
+    with open(rp, "w") as fh:
+        json.dump({"roles": {R.FALLBACK: {"acquire": "claim"}}}, fh)
+    rc, said = cli("whoami", "--note")
+    ok("...and with no note it SAYS there is none, rather than printing nothing",
+       rc == 0 and "has no note" in said, said)
+
+    # THE HOOK passes SessionStart's source through, and a binary too old for the flag costs the
+    # compact shape, never the announcement.
+    def hook_with(binary_body, source):
+        d = tmpdir("compact-hook")
+        sh(["git", "init", "-q", "-b", "main"], d)
+        os.makedirs(os.path.join(d, ".showrunner", "hooks"))
+        os.makedirs(os.path.join(d, "bin"))
+        shim = os.path.join(d, ".showrunner", "hooks", "whoami.sh")
+        shutil.copy(os.path.join(ROOT, ".showrunner", "hooks", "whoami.sh"), shim)
+        b = os.path.join(d, "bin", "showrunner")
+        with open(b, "w") as fh:
+            fh.write(binary_body)
+        os.chmod(b, 0o755)
+        payload = {"session_id": "S-COMPACT", "transcript_path": "", "cwd": d,
+                   "hook_event_name": "SessionStart", "source": source}
+        p_ = subprocess.run(["bash", shim], input=json.dumps(payload), capture_output=True,
+                            text=True, cwd=d, env=dict(env, CLAUDE_PROJECT_DIR=d))
+        try:
+            return json.loads(p_.stdout)["hookSpecificOutput"]["additionalContext"]
+        except Exception:                                        # noqa: BLE001
+            return "UNPARSEABLE: %r %r" % (p_.stdout[:300], p_.stderr[:300])
+
+    echo = ('#!/usr/bin/env bash\n'
+            'case "$1" in whoami) echo "GREETED WITH: $*" ;; *) exit 0 ;; esac\n')
+    for source in ("compact", "startup"):
+        ctx = hook_with(echo, source)
+        ok("the hook passes `--source %s` to whoami" % source,
+           "--source %s" % source in ctx, ctx[:300])
+    old = ('#!/usr/bin/env bash\n'
+           'case "$1" in\n'
+           '  whoami) for a in "$@"; do [ "$a" = --source ] && '
+           '{ echo "error: unrecognized arguments: --source" >&2; exit 2; }; done\n'
+           '          echo "OLD GREETING" ;;\n'
+           '  *) exit 0 ;;\n'
+           'esac\n')
+    ctx = hook_with(old, "compact")
+    ok("a binary too old for `--source` still greets, with the startup greeting",
+       "OLD GREETING" in ctx and "COULD NOT SAY" not in ctx, ctx[:300])
+
+    # THE DOCS state both shapes and the key, in both front-door files.
+    for doc in ("README.md", "llms.txt"):
+        with open(os.path.join(ROOT, doc)) as fh:
+            body = re.sub(r"\s+", " ", fh.read())
+        ok("%s names `note_on_compact` and `whoami --note`" % doc,
+           "note_on_compact" in body and "whoami --note" in body, doc)
+        ok("...and says what the compact greeting keeps", "compact greeting" in body, doc)
+
+
 def test_guide_index():
     group("`guide --index` is the one-line-per-verb list `whoami` points every session at, at start "
           "and after compaction: filtered by seat, hook verbs hidden on a field, under its ceiling, "
@@ -29756,7 +29928,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_whoami_short_list, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
+               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001

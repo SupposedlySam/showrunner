@@ -613,6 +613,17 @@ every request of every wired session. A seat that cannot be resolved gets every 
 so. A role note is printed as written, followed by its size in bytes and the file it came from. When the binary the hook runs predates `--index`, the hook
 says so and names the re-pin.
 
+**Two shapes: startup and compact.** `whoami.sh` passes SessionStart's `source` as `whoami
+--source`. On `compact` it prints the compact greeting: the same seat, campaign and ready-count,
+ENFORCED/PUBLISHED lines, short verb list, guide pointer and role note, with the explanatory
+prose the session read at startup said in one line each. Every other source (startup, resume,
+clear, an unknown value or none) gets the startup greeting, so an unrecognized source fails open
+to the longer one. The role note is re-printed after a compaction because it is the project's
+rules and the session has just lost them; a role in `roles.json` that sets `"note_on_compact":
+false` gets one line in its place naming the file and `showrunner whoami --note`, which prints
+the note as written. A binary older than `--source` refuses the flag, and the hook then asks
+again without it and gets the startup greeting.
+
 **And `reach` names the mechanism at the moment of reach.** An agent that cannot remember a tool
 does not stop working; it reaches for what it knows — `git worktree add`, a private todo list, a
 note in a memory file — and each of those produces a plausible result, which is why nothing ever
@@ -1047,7 +1058,7 @@ cannot satisfy "all green", so that version of the gate gets switched off on con
 **showrunner greets its own sessions.** A guard that reads only showrunner's own state sees a
 session that never registered as holding no lease and being no Crawler, and correctly exits 0
 while it works — so a repo can have showrunner installed, wired and carrying a campaign while every
-worker session goes around it. `showrunner whoami` fires on **SessionStart**, whose `compact` source re-announces it after every
+worker session goes around it. `showrunner whoami` fires on **SessionStart**, whose `compact` source re-announces it, in the compact shape, after every
 compaction, and says what this session IS. The compaction is the point: a rule that survives only
 until the next compaction is a rule for the first hour.
 

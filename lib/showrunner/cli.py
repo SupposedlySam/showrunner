@@ -2341,7 +2341,9 @@ def cmd_whoami(args):
         if getattr(args, "porcelain", False):
             print(json.dumps(roles.resolution(cfg, session), indent=2, sort_keys=True))
             return 0
-        lines = roles.whoami(cfg, session)
+        if getattr(args, "note", False):
+            return _whoami_note(cfg, session)
+        lines = roles.whoami(cfg, session, source=getattr(args, "source", None))
     except Exception as exc:                                    # noqa: BLE001 — see docstring
         if getattr(args, "porcelain", False):
             # A PARSER MUST NOT READ A CRASH AS A PERMISSIVE ANSWER. The prose path prints and
@@ -2360,6 +2362,27 @@ def cmd_whoami(args):
         return 0
     for line in lines:
         print(line)
+    return 0
+
+
+def _whoami_note(cfg, session):
+    """`whoami --note`: this seat's role note as written, and where it came from (#133).
+
+    The pointer the compact greeting prints in place of a note with `note_on_compact: false`
+    names this, so it has to print the same text the startup greeting does, and say so when
+    there is none rather than print nothing.
+    """
+    r = roles.resolution(cfg, session)
+    if r["problems"]:
+        print("showrunner: no role note can be read — ROLE DEFINITIONS UNREADABLE: %s"
+              % r["problems"][0])
+        return 1
+    if not r["notes"]:
+        print("showrunner: role %s has no note in %s." % (r["role"] or "(none)", roles.USER_PATH))
+        return 0
+    print("showrunner: the note for role %s, from %s:" % (r["role"], roles.USER_PATH))
+    for line in ([r["notes"]] if isinstance(r["notes"], str) else r["notes"]):
+        print("  " + str(line))
     return 0
 
 
@@ -5556,6 +5579,15 @@ def build_parser():
                         "this instead of keeping a copy of the resolver — a copy is a second "
                         "statement of one policy and it will disagree. Branch on `enforced`; "
                         "exits non-zero if it could not resolve, so a parser can fail closed")
+    s.add_argument("--source",
+                   help="SessionStart's `source`, which whoami.sh passes. `compact` prints the "
+                        "compact greeting: the same seat, campaign, gates, verbs and role note, "
+                        "with the startup prose in one line each. Any other value, or none, "
+                        "prints the startup greeting")
+    s.add_argument("--note", action="store_true",
+                   help="print this seat's role note as written, and the file it came from — "
+                        "what a compact greeting points at when the role sets "
+                        "note_on_compact: false")
     s.set_defaults(func=cmd_whoami)
 
     s = sub.add_parser("campaign", help="bind THIS session to a campaign, so its hooks resolve "
