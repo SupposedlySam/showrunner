@@ -1295,17 +1295,37 @@ def cmd_add(args):
     # device lane. But `plan` may never run before `spawn`, and `add` is where the human still
     # has the context to fix it -- a label typo discovered at plan time is a leaf you have
     # already reasoned about twice.
-    _d = lanes.route(cfg, g.show(leaf_id))
-    if not _d.get("matched"):
-        eprint("note: %s matches no lane rule, so it defaults to %s%s. An unmatched leaf is a "
-               "missing rule, not a neutral outcome. Fix it in place with "
-               "`showrunner edit %s --label <label>` — no need to close and re-create."
-               % (leaf_id, _d.get("lane"),
-                  (", which owns resource %r — this leaf will queue for it" % _d.get("resource"))
-                  if _d.get("resource") else "", leaf_id))
+    _leaf = g.show(leaf_id)
+    eprint(_lane_line(lanes.route(cfg, _leaf), leaf_id, bool(_leaf.paths_list)))
     _cited_prs(cfg, body)
     print(leaf_id)
     return 0
+
+
+def _lane_line(d, leaf_id, has_paths):
+    """The one line `add` prints about where the leaf routed: lane, resource, and why.
+
+    EVERY ADD, matched or not. Only the unmatched case used to speak, so a leaf a serialized rule
+    caught queued for the resource with nothing said, and the first a human heard of it was a
+    wave that would not start. On stderr, so stdout stays the bare leaf id a caller captures.
+
+    No "pure logic" path is known here, and none must be: routing by path is
+    a config rule with a `paths` match, so a serialized leaf that HAS paths is told that, and
+    nothing here guesses at what its files are.
+    """
+    lane, res = d.get("lane"), d.get("resource")
+    queue = (", which owns resource %r — this leaf will queue for it" % res) if res else ""
+    if d.get("matched"):
+        line = "lane: %s → %s%s (%s)." % (leaf_id, lane, queue, d.get("why"))
+    else:
+        line = ("note: %s matches no lane rule, so it defaults to %s%s. An unmatched leaf is a "
+                "missing rule, not a neutral outcome. Fix it in place with "
+                "`showrunner edit %s --label <label>` — no need to close and re-create."
+                % (leaf_id, lane, queue, leaf_id))
+    if lane == lanes.SERIALIZED and has_paths:
+        line += (" To route it by its paths instead, add a \"paths\" match to a headless rule in "
+                 "`lanes` (.showrunner/config.json).")
+    return line
 
 
 def _cited_prs(cfg, body):
@@ -4106,6 +4126,9 @@ def _first_turn_verdict(g, leaf, out, park=True):
 
 def cmd_resume(args):
     """Restart a stopped Crawler's recorded session in its existing worktree (#97)."""
+    if getattr(args, "launch", False):
+        eprint("note: resume starts the Crawler by default, so --launch is not needed; "
+               "it changes nothing here.")
     cfg = _cfg(args, lead=True)
     g = _graph(cfg)
     crawlers = campaign.load(cfg).get("crawlers", [])
@@ -5634,6 +5657,9 @@ def build_parser():
     s.add_argument("--prompt", help="what to tell it; defaults to 'continue, read git status'")
     s.add_argument("--session", help="the calling session, for the may-dispatch check")
     s.add_argument("--dry-run", action="store_true", help="show the command and start nothing")
+    s.add_argument("--launch", action="store_true",
+                   help="accepted for symmetry with `spawn --launch`; resume starts the Crawler "
+                        "by default, so this changes nothing")
     s.set_defaults(func=cmd_resume)
 
     s = sub.add_parser("waker",
@@ -6109,6 +6135,31 @@ def _split_trailing_command(parser, argv):
     return argv[:cut], argv[cut:]
 
 
+def _verb_parser(parser, args):
+    """The deepest subparser `args` selected: `lease status` resolves to status's parser."""
+    while True:
+        acts = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+        if not acts:
+            return parser
+        chosen = getattr(args, acts[0].dest, None)
+        if chosen is None or chosen not in acts[0].choices:
+            return parser
+        parser = acts[0].choices[chosen]
+
+
+def _parse_or_verb_usage(parser, argv):
+    """`parse_args`, except an unknown flag is reported by the VERB that was given it.
+
+    argparse hands a subcommand's leftover arguments back to the root parser, which then errors
+    with its own usage: the list of every verb, and nothing about the one the caller typed. The
+    same error from the verb's parser prints that verb's usage line. Exit code unchanged (2).
+    """
+    args, extras = parser.parse_known_args(argv)
+    if extras:
+        _verb_parser(parser, args).error("unrecognized arguments: %s" % " ".join(extras))
+    return args
+
+
 def parse(argv):
     """(parser, args) for `argv`, by the same path `main` takes, and nothing executed.
 
@@ -6121,7 +6172,7 @@ def parse(argv):
     argv, trailing = _split_trailing_command(parser, list(argv))
     # `--version` is top-level only, so a line carrying it is a version query in either order.
     parser._sr_argv = argv if "--version" in argv else ()
-    args = parser.parse_args(argv)
+    args = _parse_or_verb_usage(parser, argv)
     if trailing is not None:
         args.command = list(getattr(args, "command", None) or []) + trailing
     _resolve_prose(parser, args)

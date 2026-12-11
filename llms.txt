@@ -264,7 +264,10 @@ can be slow for reasons no code change fixes (security software intercepting eve
 ```
 showrunner ready                     # unblocked AND unclaimed leaves — the only discovery entrypoint
 showrunner plan                      # group them into waves whose estimated file sets do not overlap
-showrunner route                     # which lane each leaf takes, and the rule that decided
+showrunner route                     # which lane each leaf takes, and the rule that decided.
+                                     # A `lanes` rule's `match` names labels, title and/or paths
+                                     # (regexes; every field named must hit). `add` prints the
+                                     # lane, resource and rule for each leaf on stderr.
 showrunner spawn <leaf> --actor <name> [--base <ref>] [--finding "<already checked>"]
                                      # REFUSES (exit 3) when a graph dependency's branch is not in
                                      # the base, BEFORE creating anything. --despite-base <leaf>
