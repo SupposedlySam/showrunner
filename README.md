@@ -1330,8 +1330,8 @@ resource and rule it routed each leaf to.
   campaign's own GitHub remote, or holds a grant game_loop's `gh_standing_policy` rejects (that
   check is game_loop's own, asked of it). `doctor` names the allowance, or the refusal. With none
   declared the tree's file is unchanged. The tree check excuses `gh_standing_writes` only when it
-  equals the declared allowance. Posting in the Crawler's own room is not covered: game_loop grants
-  `mcp__llm_chat__say` per tool, which would be every room, so nothing is seeded for it. A long close
+  equals the declared allowance. Posting in the Crawler's own room needs no seeding: game_loop allows
+  `mcp__llm_chat__say` in every project as a built-in standing write, in every room. A long close
   reason still goes on
   stdin instead (`--reason-file -`), so no file needs writing at all. Two Crawlers reaching for
   `commitmsg.txt` in one shared temp dir means one can commit the other's commit message onto its
