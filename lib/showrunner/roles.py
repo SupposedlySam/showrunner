@@ -72,7 +72,20 @@ FALLBACK = "unassigned"
 ACQUIRE = ("claim", "assign")
 
 # The shape of a role, and the whole vocabulary showrunner has for one.
-FIELDS = ("acquire", "capacity", "reports_to", "may_create", "writes", "notes", "lead_for")
+FIELDS = ("acquire", "capacity", "reports_to", "may_create", "writes", "notes", "lead_for",
+          "note_on_compact")
+
+# THE SessionStart `source` THAT GETS THE COMPACT GREETING (#133). Claude Code runs SessionStart
+# hooks again after a compaction with `source: "compact"`; startup, resume and clear begin a
+# context with nothing in it from this session, so they get the full greeting. So does a source
+# this does not know, or none: an unrecognized value fails OPEN to the longer greeting, because a
+# session told too much pays bytes and a session told too little does the work by hand.
+COMPACT_SOURCE = "compact"
+
+
+def is_compact(source):
+    """True only for the one source whose context still holds what startup already said."""
+    return source == COMPACT_SOURCE
 
 # `lead_for` entries. "*" is the default lead, for every repo no other role names; a path is a
 # repo (every campaign in it); "<path>#<campaign>" is one campaign there, and "<path>#" is the
@@ -244,6 +257,11 @@ def validate(roles):
                 out.append(("error", "role %r has lead_for but acquire=%r — a lead role is the one "
                                      "a session is told to CLAIM, so it must be acquire=claim"
                             % (name, acq)))
+        noc = d.get("note_on_compact")
+        if noc is not None and not isinstance(noc, bool):
+            out.append(("error", "role %r has note_on_compact=%r; it must be true or false — "
+                                 "anything else is read as true, so the note is re-printed"
+                        % (name, noc)))
         for key in d:
             if key not in FIELDS:
                 out.append(("warn", "role %r carries %r, which showrunner does not check or act "
@@ -1128,6 +1146,29 @@ _SEAT_MANIFEST = {
 }
 
 
+# THE SAME MANIFEST, AFTER A COMPACTION (#133). The session acted on the long form at startup; what
+# it loses in a compaction is the instruction, not the argument for it. So each keeps its commands
+# and says its reason in one line. A seat missing here (UNKNOWN) gets the startup form: it is a
+# failure state, and that is said in full every time.
+_SEAT_MANIFEST_COMPACT = {
+    ORCHESTRATOR: [
+        "You dispatch through the tool, never around it:",
+        "    {sr} spawn <leaf> --actor <name> --launch",
+        "A raw `claude -p` gets no worktree, lease, claim, leaf stop gate or room.",
+        "`{sr} ready` is the only discovery surface; `{sr} plan` says what may run together.",
+    ],
+    CRAWLER: [
+        "You work ONE leaf, in THIS tree, and close through the gate:",
+        "    {sr} close <leaf> --proof <path> --premise holds|partial|refuted|unverifiable",
+        "Verify the premise against the real source first; refuted is a successful outcome.",
+    ],
+    SOLO: [
+        "No campaign has been started in this checkout.",
+        "    {sr} add <title>     then     {sr} spawn <leaf> --launch",
+    ],
+}
+
+
 def reseat_after_reload(cfg, session):
     """A seat whose SESSION still matches but whose PID is gone: rebind it. Returns a note or "".
 
@@ -1235,6 +1276,9 @@ def resolution(cfg, session=None):
         "policy": {"writes": d.get("writes"), "may_create": d.get("may_create") or [],
                    "reports_to": d.get("reports_to"), "acquire": d.get("acquire")},
         "notes": d.get("notes"),
+        # False only when the role says so: the note is the project's rules, and a compaction is
+        # exactly when the session lost them, so the default re-prints it (#133).
+        "note_on_compact": d.get("note_on_compact") is not False,
         "problems": list(problems),
         "ignored_seat_mappings": seat_roles(cfg)[1],
         "ignored_project_grants": ignored_project_grants(cfg),
@@ -1245,14 +1289,23 @@ def resolution(cfg, session=None):
     }
 
 
-def whoami(cfg, session=None):
+def whoami(cfg, session=None, source=None):
     """What this session is, what it may do, and what it may not. Returns a list of lines.
 
     Printed at SessionStart, whose `compact` source is where the last one was lost:
     every compaction refreshed the harness that owned those seams and eroded the tool that did
     not. A rule that survives only until the next compaction is a rule for the first hour.
+
+    TWO SHAPES (#133). `source` is SessionStart's: on `compact` (`is_compact`) the greeting keeps
+    every line a compacted session needs to keep working through the tool — seat, campaign and
+    its counts, the gates, the short verb list, the role note — and says the prose it already
+    acted on at startup in one line each. Every other source, unknown or absent included, gets
+    the startup greeting. A role with `note_on_compact: false` gets a one-line pointer to
+    `whoami --note` in place of its note after a compaction.
     """
     from .brief import sr_bin
+
+    compact = is_compact(source)
 
     sr = sr_bin(cfg)
     # BEFORE RESOLVING, because a reload's whole symptom is that resolution answers `fallback`
@@ -1343,11 +1396,17 @@ def whoami(cfg, session=None):
                           for k, n in sorted(state["by_status"].items(), key=lambda kv: -kv[1]))
         out.append("  campaign work: %d leaf/leaves — %s; %d READY to dispatch now."
                    % (state["total"], parts, state["ready"]))
-        if not state["ready"]:
+        if not state["ready"] and compact:
+            out.append("  Nothing is ready: `%s status` says whether it is finished or claimed."
+                       % sr)
+        elif not state["ready"]:
             out.append("  Nothing is ready: either the graph is finished or every ready leaf is "
                        "claimed. `%s ready` and `%s status` say which." % (sr, sr))
 
-    for line in _SEAT_MANIFEST.get(where, []):
+    manifest = (_SEAT_MANIFEST_COMPACT if compact else _SEAT_MANIFEST).get(where)
+    if manifest is None:
+        manifest = _SEAT_MANIFEST.get(where, [])
+    for line in manifest:
         out.append("  " + line.replace("{sr}", sr))
 
     # THE TOOL, so a compacted agent reaches for it instead of for what it already knows: the
@@ -1371,7 +1430,12 @@ def whoami(cfg, session=None):
         _wg = write_guard_enforces(cfg)
         for label, line in enforced_lines(r["policy"], write_guard=_wg):
             out.append("    %-9s %s" % (label, line))
-        if any(label == "PUBLISHED" for label, _ in enforced_lines(r["policy"], write_guard=_wg)):
+        _published = any(label == "PUBLISHED"
+                         for label, _ in enforced_lines(r["policy"], write_guard=_wg))
+        if _published and compact:
+            out.append("    PUBLISHED means stated, not enforced: a hook of yours must cover Bash "
+                       "too (`showrunner doctor` checks).")
+        elif _published:
             # SAID EVERY TIME, beside the line it qualifies. showrunner has no write guard: it
             # publishes `writes` and a hook of YOURS enforces it. The reporter's was registered
             # for Write|Edit|NotebookEdit and not Bash, so every heredoc, `sed -i`, `tee` and
@@ -1383,7 +1447,13 @@ def whoami(cfg, session=None):
             out.append("    showrunner's own write guard does both: `showrunner worktree "
                        "register --write-guard` wires it (opt-in), and this line then reads "
                        "ENFORCED.")
-        if r["notes"]:
+        if r["notes"] and compact and not r["note_on_compact"]:
+            # THE ROLE OPTED OUT of the re-print. Where the note is and how to read it, in its
+            # place: a note the session cannot find again is a rule it no longer has.
+            out.append("    note: %d bytes, not re-printed after a compaction (note_on_compact is "
+                       "false in %s) — `%s whoami --note` prints it."
+                       % (note_bytes(r["notes"]), USER_PATH, sr))
+        elif r["notes"]:
             # `%s` on a list prints a Python repr on one line, so a multi-line note arrives as an
             # unreadable wall — and an announcement nobody can read is one that did not happen.
             # A string stays one line; a list becomes lines.
@@ -1393,8 +1463,16 @@ def whoami(cfg, session=None):
             out.append("    ...which is prose your project wrote. Nothing checks it.")
             # WHAT THE NOTE COSTS. Its text is the operator's call and is printed as written;
             # its size is said so they can see it is paid on every request of every session.
-            out.append("    (the note is %d bytes, from %s, and is printed at every start and "
-                       "compaction)" % (note_bytes(r["notes"]), USER_PATH))
+            if compact:
+                _when = "re-printed after each compaction"
+            elif r["note_on_compact"]:
+                _when = ("printed at every start and compaction; `\"note_on_compact\": false` "
+                         "replaces it with a pointer after a compaction")
+            else:
+                _when = ("printed at start; after a compaction a pointer to `whoami --note` "
+                         "replaces it")
+            out.append("    (the note is %d bytes, from %s, and is %s)"
+                       % (note_bytes(r["notes"]), USER_PATH, _when))
     else:
         out.append("  no roles are defined, so no dispatch policy is enforced for any seat.")
 

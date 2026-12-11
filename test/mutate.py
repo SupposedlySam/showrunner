@@ -2481,6 +2481,23 @@ TARGETS = [
     ("the role note's size in the greeting", "roles.note_bytes", "lib/showrunner/roles.py",
      r"(def note_bytes\(notes\):\n)",
      "    return 0\ndef _neutered_note_bytes(notes):\n"),
+    # #133. The compact greeting is the startup one: the reported cost, every compaction.
+    ("the compact greeting", "roles.is_compact", "lib/showrunner/roles.py",
+     r"(def is_compact\(source\):\n)",
+     "    return False\ndef _neutered_is_compact(source):\n"),
+    # An unknown source read as compact: a session whose host sends a new source is told less.
+    ("an unknown source failing open", "roles.is_compact", "lib/showrunner/roles.py",
+     r"(def is_compact\(source\):\n)",
+     "    return source not in ('startup', 'resume', 'clear')\n"
+     "def _unknown_is_compact(source):\n"),
+    # note_on_compact ignored: the role's opt-out read as the default, so the note is re-printed.
+    ("note_on_compact read from the role", "roles.resolution", "lib/showrunner/roles.py",
+     r"(        \"note_on_compact\": )",
+     "True or "),
+    # `whoami --note` printing nothing: the pointer names a command that tells the session nothing.
+    ("the note the compact pointer names", "cli._whoami_note", "lib/showrunner/cli.py",
+     r"(def _whoami_note\(cfg, session\):\n)",
+     "    return 0\ndef _neutered_whoami_note(cfg, session):\n"),
     # "" is an index line with the verb and no purpose.
     ("an index line's purpose", "cli._index_purpose", "lib/showrunner/cli.py",
      r"(def _index_purpose\(purpose\):\n)",
