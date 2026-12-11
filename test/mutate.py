@@ -2398,6 +2398,17 @@ TARGETS = [
     ("the index whoami prints", "roles.tools_index", "lib/showrunner/roles.py",
      r"(def tools_index\(seat, sr=\"showrunner\"\):\n)",
      "    return []\ndef _neutered_tools_index(seat, sr='showrunner'):\n"),
+    # #130. The greeting printing the full index again is the reported cost exactly: every verb
+    # into every request of every wired session, with `guide` one call away.
+    ("the greeting's short verb list", "roles.next_steps", "lib/showrunner/roles.py",
+     r"(def next_steps\(seat, sr=\"showrunner\"\):\n)",
+     "    return tools_index(seat, sr)\ndef _neutered_next_steps(seat, sr='showrunner'):\n"),
+    # A short list naming a verb the parser does not have: a renamed or removed verb the greeting
+    # still tells every session to reach for.
+    ("a short list naming a verb that does not exist", "roles.SEAT_NEXT_VERBS",
+     "lib/showrunner/roles.py",
+     r"(    CRAWLER: \(\"show\", )",
+     "\"no-such-verb\", "),
     # "" is an index line with the verb and no purpose.
     ("an index line's purpose", "cli._index_purpose", "lib/showrunner/cli.py",
      r"(def _index_purpose\(purpose\):\n)",

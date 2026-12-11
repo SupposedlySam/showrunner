@@ -9639,8 +9639,9 @@ def test_a_worktree_is_reclaimed_when_its_work_lands():
 
 
 def test_a_compacted_agent_is_told_what_it_forgot():
-    group("What a compacted agent gets back: the campaign's STATE and the whole verb list — "
+    group("What a compacted agent gets back: the campaign's STATE and the way to every verb — "
           "an agent that cannot remember the tool reaches for what it already knows")
+    from showrunner import cli
     if not have("git"):
         skip("the re-injection group", "git is not installed")
         return
@@ -9673,8 +9674,16 @@ def test_a_compacted_agent_is_told_what_it_forgot():
     ok("the verb inventory is derived from the parser and is not a stub", len(verbs) > 20, verbs)
     for expected in ("spawn", "ready", "close", "doctor", "reach"):
         ok("...and contains %s, so the list is the real one" % expected, expected in verbs)
-    ok("whoami prints the whole inventory, not a chosen few",
-       all(v in text for v in ("integrate", "reconcile", "overlap")), text[-500:])
+    # A CHOSEN FEW AND THE WAY TO THE REST (#130). The whole inventory in the greeting was most
+    # of its size on every request; the pointer is what keeps the rest one call away, so it is
+    # the pointer that is asserted, and the command it names is run.
+    ok("whoami names its seat's most-used verbs and points at the index for the rest",
+       "  integrate" in text and "everything else:" in text
+       and "guide --index --role lead" in text, text[-500:])
+    every_verb = "\n".join(cli.guide_index("lead"))
+    ok("...and that index carries the whole inventory, not a chosen few",
+       all("  %s " % v in every_verb for v in ("integrate", "reconcile", "overlap")),
+       every_verb[:300])
 
     # DERIVED, NEVER LISTED. A second copy of the verbs is one that goes stale the first time a
     # verb is added, and a stale inventory teaches that a real verb does not exist.
@@ -15055,9 +15064,111 @@ def test_guide():
 
 
 
+def test_whoami_short_list():
+    group("The greeting names the few verbs its seat uses most and points at `guide` for the "
+          "rest, instead of printing the whole index into every request (#130)")
+    from showrunner import cli
+    from showrunner import roles as R
+
+    entries = [e for e in cli.guide_entries(cli.build_parser()) if not e["hook"]]
+    every = {e["verb"] for e in entries}
+    index = {role: [e["verb"] for e in entries if role in e["roles"]]
+             for role in cli.GUIDE_INDEX_ROLES}
+
+    # THE DATA, so a renamed or removed verb fails here rather than as a quiet gap in a greeting.
+    seats = (R.ORCHESTRATOR, R.SOLO, R.CRAWLER)
+    eq("every resolved seat has a short list", sorted(s for s in seats if R.SEAT_NEXT_VERBS.get(s)),
+       sorted(seats))
+    for seat_ in seats:
+        role = R._SEAT_INDEX[seat_]
+        eq("every verb in the %s list is a verb the parser has" % seat_,
+           [v for v in R.SEAT_NEXT_VERBS[seat_] if v not in every], [])
+        eq("...and is in that seat's full (%s) index" % role,
+           [v for v in R.SEAT_NEXT_VERBS[seat_] if v not in index[role]], [])
+        ok("...and is shorter than that index, so it is a choice and not a copy",
+           0 < len(R.SEAT_NEXT_VERBS[seat_]) < len(index[role]), R.SEAT_NEXT_VERBS[seat_])
+
+    # THE THREE SEATS, each reached the way a session reaches it rather than by patching the seat.
+    home = tmpdir("short-list-roles")
+    os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+    rp = os.path.join(home, "showrunner", "roles.json")
+    note = "a role note — with a multibyte dash, so bytes and characters differ"
+    solo_cfg = make_repo()
+    solo_said = R.whoami(solo_cfg)
+    g = new_graph(solo_cfg)
+    g.add("work", leaf_id="w1", labels=["backend"])
+    rec = worktree.spawn(solo_cfg, g.show("w1"), actor="crawler-w")
+    campaign.record_spawn(solo_cfg, rec, pid=os.getpid())
+    orch_cfg = config.load(start=solo_cfg.root)
+    crawl_cfg = config.load(start=rec["worktree"])
+    said = {R.SOLO: solo_said, R.ORCHESTRATOR: R.whoami(orch_cfg),
+            R.CRAWLER: R.whoami(crawl_cfg)}
+    for seat_, lines in said.items():
+        text = "\n".join(lines)
+        role = R._SEAT_INDEX[seat_]
+        ok("the %s greeting names its seat" % seat_, seat_.upper() in lines[0], lines[0])
+        if seat_ != R.SOLO:
+            ok("...and its campaign's state", "campaign work:" in text, text[:600])
+        verb_lines = [ln.strip().split("  ")[0] for ln in lines if ln.startswith("    ")]
+        missing = [v for v in R.SEAT_NEXT_VERBS[seat_] if v not in verb_lines]
+        eq("...and lists every verb in its short list, one line each", missing, [])
+        ok("...each with the purpose `guide` prints for it",
+           all("  %s" % cli._index_purpose(e["purpose"]) in text for e in entries
+               if e["verb"] in R.SEAT_NEXT_VERBS[seat_]), text[-900:])
+        ok("...and points at `guide --index --role %s` for everything else" % role,
+           "everything else:" in text and "guide --index --role %s" % role in text, text[-900:])
+        # A VERB FROM THE DATA, not a hard-coded name: one in the seat's index and not its list.
+        absent = [v for v in index[role] if v not in R.SEAT_NEXT_VERBS[seat_]]
+        ok("...and does NOT print the rest of its index (%s, for one)" % absent[0],
+           not any(v in verb_lines for v in absent), [v for v in absent if v in verb_lines])
+        # WHAT THE GREETING SAVES, measured from the data rather than a fixed byte count: the
+        # block it prints for the tool is shorter than the index it replaced, under the same sr.
+        from showrunner.brief import sr_bin
+        sr = sr_bin({R.SOLO: solo_cfg, R.ORCHESTRATOR: orch_cfg, R.CRAWLER: crawl_cfg}[seat_])
+        block = "\n".join("  " + ln for ln in R.next_steps(seat_, sr))
+        full = "\n".join("  " + ln for ln in cli.guide_index(role, sr))
+        ok("...and the tools block it prints is the short list, shorter than the %s index"
+           % role, block in text and len(block) < len(full), (len(block), len(full)))
+        ok("...so the greeting is shorter than the same greeting with the full index",
+           len(text) < len(text) - len(block) + len(full), (len(text), len(block), len(full)))
+        full = "\n".join(cli.guide_index(role))
+        ok("...which `guide --index --role %s` still prints in full" % role,
+           all(("  " + v + " ") in full for v in index[role]), full[:300])
+        flat = re.sub(r"\s+", " ", text)
+        ok("...and says nothing about a note when there is none", "the note is" not in flat,
+           text[-400:])
+
+    # THE NOTE'S SIZE, said beside the note and equal to its bytes; absent without a note.
+    orig = R.USER_PATH
+    R.USER_PATH = rp
+    try:
+        for notes, want in ((note, len(note.encode("utf-8"))),
+                            (["line one", "line — two"], len("line one\nline — two".encode()))):
+            with open(rp, "w") as fh:
+                json.dump({"roles": {R.FALLBACK: {"acquire": "claim", "notes": notes}}}, fh)
+            text = "\n".join(R.whoami(solo_cfg))
+            m = re.search(r"\(the note is (\d+) bytes, from (\S+),", text)
+            ok("with a role note (%s), the greeting says its size" % type(notes).__name__,
+               m is not None, text[-500:])
+            if m:
+                eq("...as the note's UTF-8 byte length", int(m.group(1)), want)
+                eq("...and names the file it came from", m.group(2), rp)
+            ok("...after the note itself, whose text is unchanged",
+               text.find("the note is") > text.find("Nothing checks it") > 0
+               and all(n in text for n in ([notes] if isinstance(notes, str) else notes)),
+               text[-500:])
+        with open(rp, "w") as fh:
+            json.dump({"roles": {R.FALLBACK: {"acquire": "claim"}}}, fh)
+        flat = re.sub(r"\s+", " ", "\n".join(R.whoami(solo_cfg)))
+        ok("with roles but no note, there is no size line", "the note is" not in flat
+           and "ENFORCED" in flat, flat[-400:])
+    finally:
+        R.USER_PATH = orig
+
+
 def test_guide_index():
-    group("`guide --index` is the one-line-per-verb list `whoami` hands every session at start and "
-          "after compaction: filtered by seat, hook verbs hidden on a field, under its ceiling, "
+    group("`guide --index` is the one-line-per-verb list `whoami` points every session at, at start "
+          "and after compaction: filtered by seat, hook verbs hidden on a field, under its ceiling, "
           "and a binary too old to have it is named rather than left silent")
     from showrunner import cli
     from showrunner import roles as R
@@ -15163,7 +15274,7 @@ def test_guide_index():
        for s in (R.CRAWLER, R.ORCHESTRATOR, R.SOLO)))
     cfg = make_repo()
     said = "\n".join(R.whoami(cfg))
-    ok("`whoami` prints the index as part of its announcement",
+    ok("`whoami` prints the seat's short verb list as part of its announcement",
        "showrunner tools —" in said and "  integrate" in said, said[-600:])
     ok("...in place of the bare verb list, so the verbs are not printed twice",
        "all %d verbs" % len(R.verb_inventory()) not in said, said[-600:])
@@ -29496,7 +29607,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
+               test_guide, test_whoami_short_list, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001
