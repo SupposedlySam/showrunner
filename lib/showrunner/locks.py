@@ -175,12 +175,20 @@ class Lock:
         # `extra` exists so a CALLER can record why its pid means what it does, without this
         # module growing a vocabulary for every kind of holder. The worktree lease needs it:
         # its pid comes from walking a hook's ancestry, which can fail, and a lease whose
-        # liveness rests on a weaker fact has to say so where the reader stands. Written LAST
-        # and never read by anything here — the four states above are computed from pid and
-        # boot alone, so a caller cannot widen or weaken the liveness rule by passing a field.
+        # liveness rests on a weaker fact has to say so where the reader stands. Written just
+        # before the pid and never read by anything here — the four states above are computed
+        # from pid and boot alone, so a caller cannot widen or weaken the liveness rule by
+        # passing a field.
         for key, val in list(extra.items() if extra else []):
             if key not in dict(fields):
                 fields.append((key, val))
+        # PID LAST. The files are written one at a time, so a reader can land between any two.
+        # A slot without a readable pid is UNREADABLE, which every acting reader already looks
+        # at again (`settled_state`). A slot WITH a pid is HELD and read as complete, so the pid
+        # must not appear before the fields that describe it. Written first, a waiter could read
+        # the new pid with a missing `holder` and announce "held by ?" for a holder
+        # change that was still landing.
+        fields.append(fields.pop(0))
         for key, val in fields:
             with open(os.path.join(self.dir, key), "w") as fh:
                 fh.write("%s\n" % val)

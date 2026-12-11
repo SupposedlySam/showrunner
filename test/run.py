@@ -20334,22 +20334,42 @@ def test_suite_lock():
         held = ls.pool("suite").acquire(p6.pid, "first-holder")
         lines = []
 
+        # THE CHANGE LANDS THE WAY A REAL ONE DOES: the first holder releases, and the second
+        # takes the slot with the product's own acquire, which writes its files one at a time in
+        # the product's order. The release and the take are one step to the waiter, so it cannot
+        # take the slot in the gap between them. Whether a waiter reading mid-write names the
+        # holder is pinned below, deterministically, rather than left to the poll timing here.
+        gate = threading.RLock()
+        real_state = locks.Lock.state
+
+        def gated_state(self):
+            with gate:
+                return real_state(self)
+        second = []
+
         def swap_then_release():
             # A slot handed back but never taken has no directory to write into.
             if held is None or not os.path.isdir(held.dir):
                 return
             time.sleep(0.5)
-            with open(os.path.join(held.dir, "pid"), "w") as fh:
-                fh.write("%d\n" % p7.pid)
-            with open(os.path.join(held.dir, "holder"), "w") as fh:
-                fh.write("second-holder\n")
+            kept = {k: v for k, v in (held.holder() or {}).items()
+                    if k not in locks.Lock._OWN and k != "who"}
+            with gate:
+                held.release(force=True)
+                again = locks.Lock(held.root, held.name)
+                if again.acquire(p7.pid, "second-holder", extra=kept or None):
+                    second.append(again)
             time.sleep(0.5)
-            held.release(force=True)
-        t = threading.Thread(target=swap_then_release)
-        t.start()
-        got = ls.pool("suite").acquire(os.getpid(), "waiter", wait=30, poll=0.05,
-                                       announce=lines.append)
-        t.join()
+            free(*second)
+        locks.Lock.state = gated_state
+        try:
+            t = threading.Thread(target=swap_then_release)
+            t.start()
+            got = ls.pool("suite").acquire(os.getpid(), "waiter", wait=30, poll=0.05,
+                                           announce=lines.append)
+            t.join()
+        finally:
+            locks.Lock.state = real_state
         eq("a wait prints THREE lines across ~20 polls: start, holder change, acquired",
            len(lines), 3)
         ok("the first names the holder, its pid and its repo",
@@ -20368,6 +20388,41 @@ def test_suite_lock():
         q = ls.pool("suite").acquire(os.getpid(), "fast", announce=quiet.append)
         eq("an acquire that did not wait prints nothing", quiet, [])
         free(q)
+
+        # A WAITER THAT LANDS MID-WRITE. The slot's files are written one at a time, so a
+        # waiter can read between any two. Each write is intercepted and the slot is read, as a
+        # waiter would read it, just before that file lands: every point a reader can see,
+        # with no sleep standing in for the ordering. Whenever the pid is already readable, the
+        # slot must already name its holder, or the wait line says "held by ?".
+        torn_pool = locks.Pool(tmpdir("torn-slot"), "torn")
+        torn = torn_pool.slots[0]
+        mid = []
+
+        def spying_open(path, mode="r", *a, **kw):
+            if "w" in mode and os.path.dirname(path) == torn.dir:
+                state, h = torn.state()
+                line = torn_pool._holder_line([(torn, state, h)]) if state == locks.HELD else None
+                mid.append((os.path.basename(path), state, line))
+            return open(path, mode, *a, **kw)
+        locks.open = spying_open
+        try:
+            took_torn = torn_pool.acquire(os.getpid(), "torn-holder", session="s",
+                                          extra={"repo": "r"})
+        finally:
+            del locks.open
+        ok("a slot is read before EACH of its field writes, so every mid-write view was seen",
+           took_torn is not None and len(mid) >= 6 and mid[0][1] == locks.UNREADABLE, mid)
+        torn_lines = [line for _, state, line in mid if state == locks.HELD]
+        ok("...and none of them shows a readable pid without its holder: pid is written last",
+           all(line.startswith("torn-holder (pid %d" % os.getpid()) for line in torn_lines)
+           and [name for name, _, _ in mid][-1] == "pid", mid)
+        done_state, done_h = torn.state()
+        ok("...while the same view of the FINISHED slot is HELD and names it, so the check above "
+           "is not passing on a view that never reads anything",
+           done_state == locks.HELD and torn_pool._holder_line(
+               [(torn, done_state, done_h)]).startswith("torn-holder (pid %d, r," % os.getpid()),
+           (done_state, done_h))
+        free(took_torn)
 
         # NOT A COLLISION RESOURCE. One configured resource routes unmatched work to it; a
         # built-in that joined the configured list would make that "two" and route to none.
