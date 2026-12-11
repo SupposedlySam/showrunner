@@ -395,9 +395,10 @@ def provision_scratch_root(worktree_path, scratch, main_root=None):
 # policy, which is the sidestep the gate exists to stop. So a HUMAN declares the allowance in the
 # project's .showrunner/config.json and spawn copies it into the tree's gitignored layer.
 #
-# WHAT IT CANNOT COVER: posting in the Crawler's own room. game_loop's MCP door grants per tool, so
-# `mcp__llm_chat__say` would cover every room, and its Bash door does not gate `llm_chat say` at
-# all. Neither can be held to one room with what game_loop ships, so nothing is seeded for it.
+# WHAT IT DOES NOT SEED: posting in the Crawler's own room. game_loop's MCP door allows
+# `mcp__llm_chat__say` in every project as a built-in standing write, every room, and its Bash door
+# does not gate `llm_chat say` at all. Neither can be held to one room with what game_loop ships,
+# and neither needs a grant, so nothing is seeded for it.
 STANDING_KEY = "crawler_standing_writes"
 GH_STANDING_KEY = "gh_standing_writes"
 
