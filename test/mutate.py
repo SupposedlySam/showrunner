@@ -1874,6 +1874,19 @@ TARGETS = [
     ("relabelling a held lock in place", "locks.Lock.relabel", "lib/showrunner/locks.py",
      r"(    def relabel\(self, who\):\n)",
      "        return True\n"),
+    # PID FIRST AGAIN, the order the slot was written in before. Every field still lands and
+    # every finished slot reads identically, so only a reader that looks BETWEEN two writes can
+    # tell: it sees a live pid with no holder, and a waiter announces "held by ?".
+    ("a slot's pid written after the fields it describes", "locks.Lock._write_owner",
+     "lib/showrunner/locks.py",
+     r"(    def _write_owner\(self, pid, who, session, extra=None\):\n)",
+     "        for key, val in [('pid', pid), ('boot', boot_token()), ('holder', who),\n"
+     "                         ('session', session or ''), ('ts', now())] + [\n"
+     "                (k, v) for k, v in (extra or {}).items()\n"
+     "                if k not in ('pid', 'boot', 'holder', 'session', 'ts')]:\n"
+     "            with open(os.path.join(self.dir, key), 'w') as fh:\n"
+     "                fh.write('%s\\n' % val)\n"
+     "        return\n"),
     # THE REFUSAL HAS TO BE AUDIBLE. Returning [] here is the shape a silent drop takes: the
     # project's roles are still correctly ignored, so nothing is granted and no escalation is
     # possible — the security property survives this mutant intact. What dies is the operator's
