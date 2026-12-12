@@ -554,7 +554,6 @@ def shadowed_seat(cfg, session):
     """
     if getattr(cfg, "campaign_source", None) != "config" or not session:
         return None
-    from . import config as _config
     root = os.path.join(cfg.root, ".showrunner", "campaigns")
     others = [None]
     try:
@@ -567,7 +566,10 @@ def shadowed_seat(cfg, session):
         try:
             # "" not None: None means "unspecified" and would re-read the very config default
             # this function exists to look past.
-            probe = _config.load(cfg.root, campaign=(other or ""))
+            # NOT `config.load`, which costs two git subprocesses per campaign directory. The root
+            # and the caller's tree are already on `cfg`, and with thousands of directories the
+            # per-campaign load made `whoami` outlast the SessionStart hook's timeout.
+            probe = cfg.for_campaign(other or "")
         except Exception:                                           # noqa: BLE001
             continue
         for entry in roster(probe):
