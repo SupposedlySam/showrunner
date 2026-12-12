@@ -603,6 +603,24 @@ TARGETS = [
     ("how big a tree actually is", "campaign.tree_bytes", "lib/showrunner/campaign.py",
      r"(def tree_bytes\([^)]*\):\n)",
      "    return None\ndef _neutered_tree_bytes(path):\n"),
+    # #136: THE BUDGET CHECK REMOVED. The deadline is dropped before the walk, so a size probe
+    # walks the whole tree again — the doctor that never finished on 150 monorepo trees.
+    ("#136 the tree size budget check", "campaign.measure_tree", "lib/showrunner/campaign.py",
+     r"(    for root, _dirs, files in os\.walk\(path, onerror=failed\.append\):\n)",
+     "        deadline = None\n"),
+    # #136: THE FLUSH REMOVED. Doctor's stdout stays block-buffered into a pipe, so a doctor
+    # killed partway shows nothing of the sections it finished.
+    ("#136 doctor's line-buffered stdout", "cli.cmd_doctor", "lib/showrunner/cli.py",
+     r"(    _reconfigure = getattr\(sys\.stdout, \"reconfigure\", None\)\n)",
+     "    _reconfigure = None\n"),
+    # #136: gc's shared size deadline dropped: every tree it would remove is walked in full.
+    ("#136 gc's size deadline", "campaign.reclaimable", "lib/showrunner/campaign.py",
+     r"(    for row in take:\n)",
+     "        deadline = None\n"),
+    # #136: doctor's classify deadline ignored: git is asked about every tree, however many.
+    ("#136 doctor's idle-classify deadline", "idle.classify", "lib/showrunner/idle.py",
+     r"(    idle, kept = \[\], \[\]\n)",
+     "    deadline = None\n"),
     # Answering [] is the SAFE-looking direction: every call still proceeds, nothing errors, and
     # the tool returns to exactly the state that was reported — an agent reaching for what it
     # already knows and nothing naming the mechanism. A producer whose death restores the
@@ -1254,8 +1272,10 @@ TARGETS = [
      "    return []\ndef _neutered_registered(cfg):\n"),
     ("which trees are idle, and why the rest are kept", "idle.classify",
      "lib/showrunner/idle.py",
-     r"(def classify\(cfg, graph, idle_seconds, keep=\(\), cwds=None, clock=None\):\n)",
-     "    return [], [], []\ndef _neutered_classify(cfg, graph, idle_seconds, keep=(), cwds=None, clock=None):\n"),
+     # Anchored on the name and the leading parameters, not the whole signature: #136 added
+     # `deadline=` and the full-signature anchor silently stopped matching.
+     r"(def classify\(cfg, graph, idle_seconds, [^\n]*\):\n)",
+     "    return [], [], []\ndef _neutered_classify(*_a, **_k):\n"),
     ("a tree's last sign of use", "idle.last_active", "lib/showrunner/idle.py",
      r"(def last_active\(path\):\n)",
      "    return 0\ndef _neutered_last_active(path):\n"),
