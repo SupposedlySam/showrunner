@@ -9981,6 +9981,42 @@ def test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route():
     ok("...and at least one of those spoke, so the exits were not all silence", spoke > 0, spoke)
 
 
+def test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner():
+    group("reach.render swaps the binary in for the showrunner VERB, and leaves a path or name "
+          "that merely ends in 'showrunner' as written")
+    sr = "/home/me/dev/showrunner/.showrunner_self/bin/showrunner"
+    # THE REPORTED CASE, built by the real producer: the main checkout is itself named
+    # showrunner, so its path is followed by " show" inside the git -C argument.
+    root = "/home/me/dev/showrunner"
+    msg = reach._worktree_read_message(root, {"_worktree_read": {
+        "tree": root + "/.worktrees/zz-probe", "path": root + "/.worktrees/zz-probe/README.md"}})
+    ok("the worktree-read message really does put the checkout path before ' show'",
+       "git -C %s show " % root in msg, msg)
+    text = reach.render([("read-inside-a-worktree", msg)], sr)
+    ok("...and render leaves that git -C path unchanged",
+       "`git -C %s show <its branch>:README.md`" % root in text, text)
+    ok("...with no binary path inside the git -C argument", ".showrunner_self" not in text, text)
+    for name in ("/home/me/dev/my_showrunner", "/home/me/dev/my-showrunner", "~/showrunner"):
+        eq("a path ending in %r is not a verb" % name.rsplit("/", 1)[-1],
+           reach.render([("x", "run `git -C %s show HEAD`" % name)], sr).split("▸ ", 1)[1],
+           "run `git -C %s show HEAD`" % name)
+    # THE PAIRED POSITIVE: a real verb still renders as the full binary path, pinned exactly.
+    rule = dict((r[0], r[5]) for r in reach.RULES)
+    eq("branch-for-parallel-work still renders its verb as the binary",
+       reach.render([("branch-for-parallel-work", rule["branch-for-parallel-work"])], sr)
+       .split("▸ ", 1)[1].split(" makes the branch", 1)[0],
+       "If this branch is for a parallel Crawler, `%s spawn`" % sr)
+    eq("merge-a-crawler-branch still renders its verb as the binary",
+       reach.render([("merge-a-crawler-branch", rule["merge-a-crawler-branch"])], sr)
+       .split("▸ ", 1)[1].split(" merges closed", 1)[0],
+       "You are merging a Crawler's branch by hand. `%s integrate`" % sr)
+    eq("a verb at the very start of a message renders too",
+       reach.render([("x", "showrunner ready lists it")], sr).split("▸ ", 1)[1],
+       "%s ready lists it" % sr)
+    eq("without a binary, the message is untouched",
+       reach.render([("x", "`showrunner ready`")], None).split("▸ ", 1)[1], "`showrunner ready`")
+
+
 def test_only_guards_may_anchor_to_their_own_checkout():
     group("the own-location fallback is GUARD-ONLY — every other verb must refuse rather than "
           "guess which repo it meant (#74)")
@@ -29854,6 +29890,7 @@ def main():
                test_a_compacted_agent_is_told_what_it_forgot,
                test_reaching_for_the_wrong_thing_names_the_right_one,
                test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route,
+               test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner,
                test_only_guards_may_anchor_to_their_own_checkout,
                test_fail_open_is_counted_not_just_announced,
                test_stop_hook_heartbeat,

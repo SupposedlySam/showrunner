@@ -621,6 +621,15 @@ TARGETS = [
     ("the advice text a reach renders", "reach.render", "lib/showrunner/reach.py",
      r"(def render\([^)]*\):\n)",
      "    return \"\"\ndef _neutered_render(hits, sr=None):\n"),
+    # Restoring the blind replace rewrites a path ENDING in showrunner as well as the verb: the
+    # worktree-read advice's `git -C /…/dev/showrunner show` came out with the binary path spliced
+    # into the middle of the checkout path. Every verb-only message still renders right, so only
+    # a message carrying such a path can tell the two apart.
+    ("render substitutes the verb, not the substring", "reach._render_verb",
+     "lib/showrunner/reach.py",
+     r"(def _render_verb\([^)]*\):\n)",
+     "    return message.replace(\"showrunner \", \"%s \" % sr) if sr else message\n"
+     "def _neutered_render_verb(message, sr):\n"),
     ("the mechanism for what a call reached for", "reach.advise", "lib/showrunner/reach.py",
      r"(def advise\([^)]*\):\n)",
      "    return []\ndef _neutered_advise(tool, tool_input, root=None):\n"),
