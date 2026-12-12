@@ -1762,6 +1762,17 @@ TARGETS = [
     ("fork linking .showrunner/bin", "lease.fork", "lib/showrunner/lease.py",
      r"(    )provisioned = list\(provisioned\) \+ W\.provision_bin\(cfg, path\)\n",
      "provisioned = list(provisioned)\n"),
+    # #135: the boot token dropped from the call that records a NEW pid. The record keeps the
+    # spawn's token, so a Crawler resumed or launched in a later boot reads as dead to `live`.
+    # `**{},` drops the keyword and leaves the call valid, so the kill is behavioural, not syntax.
+    ("resume recording this boot token", "dispatch.resume", "lib/showrunner/dispatch.py",
+     r"(campaign\.set_state\(cfg, entry\[\"crawler\"\], \"running\", pid=proc\.pid, )"
+     r"boot=boot_token\(\),",
+     "**{},"),
+    ("launch recording this boot token", "dispatch.launch", "lib/showrunner/dispatch.py",
+     r"(campaign\.set_state\(cfg, record\[\"crawler\"\], \"running\", pid=proc\.pid, )"
+     r"boot=boot_token\(\),",
+     "**{},"),
     ("resume linking .showrunner/bin", "dispatch.resume", "lib/showrunner/dispatch.py",
      r"(    )provisioned = _wt\.provision_bin\(cfg, wt\)\n",
      "provisioned = []\n"),
