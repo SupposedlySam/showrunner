@@ -147,8 +147,8 @@ TARGETS = [
     # some five months old — and nothing errored the whole time.
     ("does the base already carry these bytes", "campaign.content_in_base",
      "lib/showrunner/campaign.py",
-     r"(def content_in_base\(cfg, branch, base, known=None\):\n)",
-     "    return None\ndef _neutered_content_in_base(cfg, branch, base, known=None):\n"),
+     r"(def content_in_base\(cfg, branch, base, known=None, mbs=None\):\n)",
+     "    return None\ndef _neutered_content_in_base(cfg, branch, base, known=None, mbs=None):\n"),
     # Answering False always is the reported state restored EXACTLY: the verb exists, the CLI
     # accepts it, and every removal reports "nothing removed" while the edge stays. An operator
     # who mistyped nothing at all is told their correct command found no such dependency — and
@@ -362,14 +362,14 @@ TARGETS = [
     # branch squash-merged and then edited again on main reads unintegrated, and `gc` holds it
     # forever (16 of 24 trees in the measured checkout).
     ("did the branch land as one commit", "campaign.landed_as", "lib/showrunner/campaign.py",
-     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None\):\n)",
-     "    return None\ndef _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None):\n"),
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None, mbs=None\):\n)",
+     "    return None\ndef _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None, mbs=None):\n"),
     # NOT A STUB — the detector that fires on everything. Only the held controls (a squash edited
     # at merge time, a branch that never landed, a missing branch) can kill it.
     ("landed_as matching every branch", "campaign.landed_as", "lib/showrunner/campaign.py",
-     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None\):\n)",
+     r"(def landed_as\(cfg, branch, base, known=None, cache=None, store=None, mbs=None\):\n)",
      "    return {'sha': '0' * 40, 'subject': 'mutant'}\n"
-     "def _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None):\n"),
+     "def _neutered_landed_as(cfg, branch, base, known=None, cache=None, store=None, mbs=None):\n"),
     # "could not tell" folded into "no": a missing branch reads as checked-and-unmatched.
     ("landed_as: a missing branch reads False", "campaign.landed_as",
      "lib/showrunner/campaign.py",
@@ -494,6 +494,49 @@ TARGETS = [
      r"(        for a in anchors:\n)            if a\[\"branch\"\] == f\.get\(\"branch\"\):\n"
      r"                continue\n",
      "            pass\n"),
+    # #134: `merged` and `empty` for every Crawler come from ONE ancestry walk. For each check,
+    # the two ways a batch goes quietly wrong: it drops a branch (which falls back to a
+    # per-record call -- the cost test sees it), and a failed batch marks everything.
+    #
+    # The two "drops" mutants are ACCEPTED AS THIN, declared rather than inflated: a dropped pair
+    # is answered by the per-record fallback, which gives the same answer by design, so the
+    # findings cannot differ and only the cost assertion can see the extra call.
+    ("ancestry drops a merged branch", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(        _anc = ancestry\(cfg, _pairs, _shas\) or \{\}\n)",
+     "        _anc.pop(next((k for k in _anc if k[1] == base), None), None)\n"),
+    ("ancestry drops an empty branch", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(        _anc = ancestry\(cfg, _pairs, _shas\) or \{\}\n)",
+     "        _anc.pop(next((k for k in _anc if k[1] != base), None), None)\n"),
+    ("a failed walk marks every branch merged", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r"(        _anc = ancestry\(cfg, _pairs, _shas\) or \{\}\n)",
+     "        _anc = _anc or {p: True for p in _pairs if p[1] == base}\n"),
+    ("a failed walk marks every branch empty", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r"(        _anc = ancestry\(cfg, _pairs, _shas\) or \{\}\n)",
+     "        _anc = _anc or {p: True for p in _pairs if p[1] != base}\n"),
+    ("a failed rev-list walk answers every pair", "campaign.ancestry",
+     "lib/showrunner/campaign.py",
+     r"(                     input=\"\"\.join\(\"%s\\n\" % x for x in starts\) "
+     r"\+ \"\^%s\\n\" % m\)\n)    if rc != 0:\n        return None\n",
+     "    if rc != 0:\n        return {p: True for p in pairs}\n"),
+    ("the walk's boundary base is no tip's descendant", "campaign.ancestry",
+     "lib/showrunner/campaign.py",
+     r"(        elif base not in parents:\n)            ans\[\(t, b\)\] = False\n",
+     "            ans[(t, b)] = True\n"),
+    ("a tip outside the walk is every base's ancestor", "campaign.ancestry",
+     "lib/showrunner/campaign.py",
+     r"(        if tip not in parents:\n)            ans\[\(t, b\)\] = True\n",
+     "            ans[(t, b)] = False\n"),
+    # These two are also ACCEPTED AS THIN, for the same reason: without the memo or the seed, git
+    # is asked again and answers the same, so only the cost assertions can tell.
+    ("one merge-base per branch per pass", "campaign._merge_base", "lib/showrunner/campaign.py",
+     r"(    key = \(base, branch\)\n)    if memo is not None and key in memo:\n",
+     "    if False:\n"),
+    ("the walk's resolutions seed landed_as", "campaign.LandedStore.seed",
+     "lib/showrunner/campaign.py",
+     r"(            if _is_sha\(sha\):\n)                self\._bases\.setdefault\(ref, sha\)\n",
+     "                pass\n"),
     ("gc --online skips a landed_as leaf", "campaign._held_only_unintegrated",
      "lib/showrunner/campaign.py",
      r"(            and not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
