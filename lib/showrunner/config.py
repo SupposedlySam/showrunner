@@ -370,6 +370,20 @@ class Config:
         else:
             self._campaign, self._campaign_source = None, None
 
+    def for_campaign(self, campaign):
+        """This same checkout, configured for another campaign, without loading it again.
+
+        Gives the answer `load(self.root, campaign=campaign)` gives, because `load` reads the same
+        files for every campaign and only the campaign changes. What it skips is the work: a load
+        runs two git subprocesses to find the root and the caller's tree, and these are already
+        known. `roles.shadowed_seat` loaded once per campaign directory; with 2477 directories
+        `whoami` took 65 to 105 seconds and the SessionStart hook timed out with no greeting.
+
+        `campaign` follows `load`: "" names the repo-wide campaign and None means "look it up".
+        """
+        return Config(self.data, self.root, self.path, campaign=campaign, tree=self.tree,
+                      user_path=self.user_path, here=self.here)
+
     # -- accessors ---------------------------------------------------------
     def get(self, key, default=None):
         return self.data.get(key, DEFAULTS.get(key, default))

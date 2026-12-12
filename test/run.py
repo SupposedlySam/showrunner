@@ -148,16 +148,6 @@ for _leaky in (_HB_ROOT, _CFG_HOME):
     atexit.register(_shutil.rmtree, _leaky, True)
 atexit.register(shutil.rmtree, _CFG_HOME, True)
 
-# THE TWO CAMPAIGNS THE RESEAT GROUP MUST CREATE IN THE REAL CHECKOUT, registered for removal
-# HERE — at import — and not only at the end of that group. A cleanup that runs on the happy
-# path is not a cleanup: `mutate.py` exists to make groups fail, so the line at the end of that
-# group is exactly the line a sweep skips, and every sweep left two more directories behind in
-# the live campaign list. The group still removes them and asserts it, because the assertion is
-# what keeps the intent visible; this is the net under it.
-for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
-           "reseat-rename-%d" % os.getpid()):
-    atexit.register(_shutil.rmtree, os.path.join(ROOT, ".showrunner", "campaigns", _c), True)
-
 from fake_github import answer as _fake_answer, served as _served  # noqa: E402
 
 
@@ -170,6 +160,17 @@ def _fake_gh_stub(world_file):
 
 from showrunner import brief, campaign, collide, config, dispatch, gates, graph as G, harness, lanes, lease, locks, pin, reach, roles, util, worktree  # noqa: E402
 from showrunner.util import Refused, boot_token as boot_token_for_test  # noqa: E402
+
+# WHERE SHOWRUNNER WRITES CAMPAIGNS when it runs from this tree: the MAIN checkout, found through
+# the git common dir, which is not ROOT when the suite runs from a worktree or from mutate's copy
+# of one. The reseat group now runs entirely in a scratch repo and asserts that nothing of its own
+# appears here. The net below catches what a failing group leaves (mutate.py exists to make
+# groups fail), and it removes the path showrunner actually wrote, which the old one, joined to
+# ROOT, never did.
+_REAL_CAMPAIGNS = os.path.join(util.main_checkout(ROOT) or ROOT, ".showrunner", "campaigns")
+for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
+           "reseat-rename-%d" % os.getpid()):
+    atexit.register(_shutil.rmtree, os.path.join(_REAL_CAMPAIGNS, _c), True)
 
 VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
 PASS, FAIL, SKIP = [], [], []
@@ -9075,13 +9076,13 @@ def test_a_seat_survives_a_window_reload():
     # re-seat could never rebind. Requiring the flag would have been documenting a footgun for a
     # mechanism whose whole point is that nobody should have to think about it.
     plain = subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot"],
-                           capture_output=True, text=True, cwd=ROOT,
+                           capture_output=True, text=True, cwd=cfg.root,
                            env=dict(os.environ, XDG_CONFIG_HOME=home,
                                     SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                     CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
     eq("a plain `role claim` succeeds", plain.returncode, 0)
     rost = subprocess.run([sys.executable, sr, "role", "roster"], capture_output=True, text=True,
-                          cwd=ROOT,
+                          cwd=cfg.root,
                           env=dict(os.environ, XDG_CONFIG_HOME=home,
                                    SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                    CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
@@ -9099,30 +9100,38 @@ def test_a_seat_survives_a_window_reload():
     # `--session`, and the rule that an EMPTY session matches nothing then made the whole feature
     # unreachable from the one channel a reloaded session is guaranteed to read. Built and
     # unfired — caught here rather than by an operator reloading and seeing nothing happen.
-    # THE HOOK RESOLVES THROUGH CLAUDE_PROJECT_DIR, so the seat has to be claimed in the SAME
-    # place the hook will look. Claiming it in the scratch repo while the hook read the real one
-    # made this fail for a reason that had nothing to do with the feature — a fixture mismatch
-    # wearing a defect's clothes. The roles file and the campaign are still isolated, so this
-    # writes only throwaway campaign state.
+    # THE HOOK FINDS THE REPO FROM ITS WORKING DIRECTORY (git's common dir), so the seat has to
+    # be claimed in the repo the hook runs in. That used to be the REAL checkout, and every run
+    # left its campaigns there: showrunner resolves the root through the git common dir, so from
+    # a worktree, or from mutate's copy of one, they landed in the MAIN checkout while the
+    # cleanup removed the worktree's path and deleted nothing. 2476 had piled up, and
+    # `roles.shadowed_seat` scanned every one, so `whoami` outlasted the SessionStart hook.
+    # So the hook runs in the scratch repo, with a binary that execs this tree's showrunner: the
+    # real shim and the real verb are exercised, and nothing is written outside the scratch repo.
     # A UNIQUE CAMPAIGN PER RUN, because this assertion CHANGES the state it reads. The first
     # run rebinds the dead seat to a LIVE pid — that is the feature working — so a second run in
-    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED. It
-    # passed alone and failed under `verify`, which is the order-dependence a suite must not
-    # have: the second answer was right and the fixture was wrong.
+    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED.
     shim = os.path.join(ROOT, ".showrunner", "hooks", "whoami.sh")
+    # `.showrunner_self/` because the shim looks there first: the fixture's own copy under
+    # `.showrunner/bin/` is the bare script without its library, and it cannot run.
+    pinned = os.path.join(cfg.root, ".showrunner_self", "bin", "showrunner")
+    os.makedirs(os.path.dirname(pinned), exist_ok=True)
+    with open(pinned, "w") as fh:
+        fh.write("#!/bin/sh\nexec '%s' '%s' \"$@\"\n" % (sys.executable, sr))
+    os.chmod(pinned, 0o755)
     hook_campaign = "reseat-hook-%d" % os.getpid()
     subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot",
                     "--session", "S-HOOK", "--pid", "999993"],
-                   capture_output=True, text=True, cwd=ROOT,
+                   capture_output=True, text=True, cwd=cfg.root,
                    env=dict(os.environ, XDG_CONFIG_HOME=home,
                             SHOWRUNNER_CAMPAIGN=hook_campaign))
     hp = subprocess.run(["bash", shim],
                         input=json.dumps({"session_id": "S-HOOK",
                                           "hook_event_name": "SessionStart"}),
-                        capture_output=True, text=True, cwd=ROOT,
+                        capture_output=True, text=True, cwd=cfg.root,
                         env=dict(os.environ, XDG_CONFIG_HOME=home,
                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
-                                 CLAUDE_PROJECT_DIR=ROOT))
+                                 CLAUDE_PROJECT_DIR=cfg.root))
     try:
         ctx = json.loads(hp.stdout)["hookSpecificOutput"]["additionalContext"]
     except Exception:                                            # noqa: BLE001
@@ -9133,15 +9142,17 @@ def test_a_seat_survives_a_window_reload():
     # AND IT MUST STILL ANNOUNCE WITH NO PAYLOAD AT ALL. The hook's one forbidden outcome is
     # silence, and reading stdin is new — an empty or unparseable payload must cost the session
     # id and nothing else.
-    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=ROOT,
+    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and an EMPTY payload still produces an announcement rather than silence",
        bool(hp2.stdout.strip()), hp2.stdout[:200])
     hp3 = subprocess.run(["bash", shim], input="not json at all", capture_output=True,
-                         text=True, cwd=ROOT,
+                         text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and so does an UNPARSEABLE one", bool(hp3.stdout.strip()), hp3.stdout[:200])
 
     # A DIFFERENT SESSION IS A STRANGER. Same dead pid, different id: no rebind, because the
@@ -9154,20 +9165,20 @@ def test_a_seat_survives_a_window_reload():
     ok("...it gets the fallback, and the seat stays where it was for its owner to reclaim",
        "unassigned" in said, said[:300])
 
-    # AND THE SUITE PUTS THE REAL CHECKOUT BACK. Two of the campaigns above are created in the
-    # REAL `.showrunner/campaigns/` on purpose — the hook resolves through CLAUDE_PROJECT_DIR,
-    # so the seat has to be claimed where the hook will look — and the comment above called
-    # that "throwaway campaign state". Nothing ever threw it away: 71 of them had piled up
-    # beside real campaigns, two per run, in the one directory an operator reads to find their
-    # own work. A test that cannot be sandboxed must clean up after itself instead, and must
-    # SAY SO with an assertion, or the cleanup is a line of code nobody notices rotting.
-    campdir = os.path.join(ROOT, ".showrunner", "campaigns")
-    for _c in ("reseat-discover-%d" % os.getpid(), hook_campaign):
-        shutil.rmtree(os.path.join(campdir, _c), ignore_errors=True)
-    leftover = [d for d in (os.listdir(campdir) if os.path.isdir(campdir) else [])
-                if d in ("reseat-discover-%d" % os.getpid(), hook_campaign)]
-    ok("...and the group removes the campaigns it had to create in the REAL checkout, so a "
-       "suite run does not leave residue in the live campaign list", not leftover, leftover)
+    # AND THE REAL CHECKOUT IS LEFT ALONE. Checked where showrunner WRITES, which is the main
+    # checkout found through the git common dir, not ROOT: from a worktree, or from mutate's
+    # copy of one, those differ, and the old check looked at ROOT and passed while 2476
+    # directories piled up in the main checkout. The positive half says the campaigns were made
+    # at all, in the scratch repo, so an empty real directory is not just a group that ran nothing.
+    mine = ("reseat-discover-%d" % os.getpid(), hook_campaign)
+    scratch_camps = os.path.join(cfg.root, ".showrunner", "campaigns")
+    eq("the group's campaigns are created in the scratch repo",
+       sorted(d for d in mine if os.path.isdir(os.path.join(scratch_camps, d))), sorted(mine))
+    real_camps = _REAL_CAMPAIGNS
+    leftover = [d for d in (os.listdir(real_camps) if os.path.isdir(real_camps) else [])
+                if d in mine]
+    ok("...and none in the checkout showrunner resolves from this tree (%s), so a suite run "
+       "leaves nothing in the live campaign list" % real_camps, not leftover, leftover)
 
     # A RENAMED MACHINE MUST NOT COST THE SEAT EITHER. This is the SECOND cause of the reported
     # "the bot loses its campaign seat", and fixing the reload did not end it — which is why it
@@ -9207,8 +9218,6 @@ def test_a_seat_survives_a_window_reload():
     ok("a seat whose machine RENAMED itself still resolves — the boot uuid is the identity, and "
        "a hostname flip is not a reboot",
        "role: lead" in said, said[:400])
-    shutil.rmtree(os.path.join(ROOT, ".showrunner", "campaigns", seat_campaign),
-                  ignore_errors=True)
 
 
 def test_a_seat_that_may_not_dispatch_is_refused_at_the_sanctioned_path():
@@ -18958,6 +18967,40 @@ def test_a_campaign_seat_is_visible_to_a_hook():
     ok("`doctor` reports the shadowed seat too, so it is visible at the moment somebody stops to "
        "look and not only at the moment it bites",
        "this checkout's config names campaign" in doc, doc[-700:])
+
+    # THE SCAN MUST NOT COST A PROCESS PER CAMPAIGN. It loaded the config once per campaign
+    # directory, two git subprocesses each, and with 2477 directories in one checkout `whoami`
+    # took 65 to 105 seconds: the SessionStart hook timed out and every session started with no
+    # greeting. 200 directories here, and a held seat in the LAST one, so the scan visits them all
+    # and the answer shows the shortcut did not change what it finds.
+    camps = os.path.join(cfg2.root, ".showrunner", "campaigns")
+    for i in range(200):
+        os.makedirs(os.path.join(camps, "filler-%03d" % i, "roles"), exist_ok=True)
+    subprocess.run([sys.executable, sr, "role", "claim", "campaign-lead", "--who", "me",
+                    "--session", "S-DEEP", "--pid", str(os.getpid())], cwd=cfg2.root,
+                   capture_output=True, text=True,
+                   env=dict(env2, SHOWRUNNER_CAMPAIGN="zz-last"))
+    loaded = config.load(cfg2.root)
+    spawned = []
+    _real_popen = subprocess.Popen
+
+    class _CountingPopen(_real_popen):
+        def __init__(self, *a, **kw):
+            spawned.append(a[0] if a else kw.get("args"))
+            super().__init__(*a, **kw)
+
+    subprocess.Popen = _CountingPopen
+    try:
+        deep = _R.shadowed_seat(loaded, "S-DEEP")
+        nobody = _R.shadowed_seat(loaded, "S-NOBODY")
+    finally:
+        subprocess.Popen = _real_popen
+    ok("a seat held in the last of 200 campaigns is still found, with its campaign and role",
+       deep is not None and deep[0] == "zz-last" and str(deep[1]).startswith("campaign-lead"),
+       deep)
+    eq("...and a session holding nothing anywhere is told nothing", nobody, None)
+    ok("...and scanning 200 campaigns twice starts at most 10 processes, not two git calls per "
+       "campaign (%d started)" % len(spawned), len(spawned) <= 10, spawned[:5])
 
 
 def test_many_agents_one_monorepo():

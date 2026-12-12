@@ -117,6 +117,13 @@ TARGETS = [
     ("a config default shadowing a held seat", "roles.shadowed_seat", "lib/showrunner/roles.py",
      r"(def shadowed_seat\(cfg, session\):\n)",
      "    return None\ndef _neutered_shadowed_seat(cfg, session):\n"),
+    # THE COST, not the answer. Loading the config once per campaign directory gives the same
+    # answers and starts two git processes per directory; with 2477 directories `whoami` took
+    # over a minute and the SessionStart hook timed out with no greeting.
+    ("the shadowed-seat scan, per campaign", "roles.shadowed_seat", "lib/showrunner/roles.py",
+     r"(            probe = cfg\.for_campaign\(other or \"\"\)\n)",
+     "            from . import config as _config\n"
+     "            probe = _config.load(cfg.root, campaign=(other or \"\"))\n"),
     # Answering None restores the reported failure exactly, and it is invisible from the one
     # place anybody looks: the operator's terminal still resolves the seat, because their shell
     # has the variable. Only the hooks — which are spawned with the session's environment —
