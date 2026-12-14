@@ -10,18 +10,34 @@ the offline hint below. With it, a tree counts as integrated only when ALL THREE
   (a) the PR is merged;
   (b) its merge commit is reachable from the base gc judged against — GitHub saying "merged" is
       a claim about GitHub, and this makes it a fact about this clone;
-  (c) the leaf's tip is an ancestor of the PR's head, fetched from `refs/pull/<n>/head` when the
-      deleted branch took the local copy with it.
+  (c) the leaf's work is on the PR's head, fetched from `refs/pull/<n>/head` when the deleted
+      branch took the local copy with it.
+
+(c) is either of two EXACT tests (#139), and the finding records which one proved it:
+      ancestor — the leaf's tip is an ancestor of the PR's head (it was pushed, or merged in);
+      patch-id — every commit in merge-base..tip has a patch-id-equal commit on the head (`git
+                 cherry <head> <tip>` prints no `+` line), which is a cherry-pick or a rebase.
+  A leaf whose own range holds a merge commit passes only the first: no patch-id covers what a
+  merge resolved. Containment of the leaf's diff in some bigger diff is NOT a ground, because
+  identical small edits fool it and this path licenses deleting a worktree.
 
 FAIL CLOSED, AND SAY WHICH. No gh, gh failing, a remote that is not GitHub, a head that cannot be
 fetched, an ancestry check that fails: each leaves the tree HELD with that reason. "Could not
 look" must never read as "not merged" — the first is fixable by the operator, the second is a
 fact about the work, and a row that conflates them sends someone to redo landed work.
 
-ONE CALL PER HEAD REF, which is one per PR branch: every leaf that pushed to the same branch
-shares it. The ref is the branch's configured upstream (`branch.<b>.merge`) when it has one, and
-its own name otherwise. A leaf pushed to a differently named branch WITHOUT an upstream is not
-found; it stays HELD, which is the safe side.
+WHICH BRANCHES ARE ASKED ABOUT (#139). A leaf carried onto a differently named ticket branch, its
+own branch never pushed, has no PR under its own name. So each finding is looked up under:
+  - its own branch;
+  - the branch `showrunner carry <leaf> --into <branch>` recorded (`carried_into`);
+  - every OTHER local branch that carries it by one of the two exact tests above, found without
+    the network (`discover`).
+Each of those is asked about under its configured upstream (`branch.<b>.merge`) when it has one,
+and under its own name otherwise. A leaf on a branch that is in none of those is not found; it
+stays HELD, which is the safe side.
+
+ONE CALL PER HEAD REF, which is one per PR branch: every leaf that reaches the same branch shares
+it, however it got there.
 """
 
 import json
@@ -116,6 +132,91 @@ def _pulls(gh, owner, repo, ref):
     return prs, None
 
 
+def carried(cfg, tip, onto, label=None):
+    """(how, None) when every commit of `tip` is on `onto` by an EXACT test, else (None, why).
+
+    `how` is "ancestor" (tip is an ancestor of onto) or "patch-id" (every commit in
+    merge-base..tip has a patch-id-equal commit on onto: `git cherry onto tip` prints no `+`).
+    Every check that fails answers None with its own reason; nothing here is a guess. `label`
+    names `onto` in those reasons.
+    """
+    label = label or onto
+    rc = git(["merge-base", "--is-ancestor", tip, onto], cwd=cfg.root)[0]
+    if rc == 0:
+        return "ancestor", None
+    if rc != 1:
+        return None, "the ancestry check against %s failed" % label
+    # A MERGE IN THE LEAF'S OWN RANGE has no patch-id, and `git cherry` skips it, so what it
+    # resolved would be judged by nobody. Only the ancestry test can carry such a leaf.
+    rc, out, _ = git(["rev-list", "--merges", "--count", "%s..%s" % (onto, tip)], cwd=cfg.root)
+    if rc != 0 or not (out or "").strip().isdigit():
+        return None, "its commits missing from %s could not be listed" % label
+    if int(out.strip()):
+        return None, ("it is not an ancestor of %s, and its own commits include %s merge(s), "
+                      "which no patch-id covers" % (label, out.strip()))
+    rc, out, err = git(["cherry", onto, tip], cwd=cfg.root)
+    if rc != 0:
+        first = ((err or out or "").strip().splitlines() or ["no output"])[0]
+        return None, "`git cherry` against %s failed (%s)" % (label, first[:120])
+    lines = [ln for ln in (out or "").splitlines() if ln.strip()]
+    if not lines or any(ln[:2] not in ("+ ", "- ") for ln in lines):
+        return None, ("`git cherry` against %s listed none of its commits in a form this reads, "
+                      "so no exact test applies" % label)
+    plus = [ln for ln in lines if ln.startswith("+ ")]
+    if plus:
+        return None, ("its tip %s is not an ancestor of %s, and %d of its %d commit(s) have no "
+                      "patch-id-equal commit on it" % (tip[:12], label, len(plus), len(lines)))
+    return "patch-id", None
+
+
+def discover(cfg, findings, base):
+    """{index in findings: ([local branch, ...], why or None)}: the OTHER local branches that
+    carry each finding by an exact test, found with no network (#139).
+
+    A branch is asked the exact question (`carried`) only when every patch-id in the finding's
+    own base..tip is among that branch's base..branch, which every branch that passes either
+    test satisfies: a merged-in leaf's commits are that branch's commits, and a cherry-picked or
+    rebased one's are patch-id-equal to some. One `git log -p` per branch, once per pass. A
+    finding with no commit of its own to match is not searched. A read that fails leaves that
+    finding with what was found so far and a reason, never with a guess.
+    """
+    from .campaign import _range_ids
+    heads = "refs/heads/"
+    rc, out, _ = git(["for-each-ref", "--format=%(refname)", heads], cwd=cfg.root)
+    if rc != 0:
+        return {i: ([], "local branches could not be listed to find one carrying it")
+                for i in range(len(findings))}
+    names = [r[len(heads):] for r in (out or "").splitlines() if r.startswith(heads)]
+    branch_ids, result = {}, {}
+    for i, f in enumerate(findings):
+        own, found, why = f["branch"], [], None
+        mine = _range_ids(cfg, base, heads + own)
+        if mine is None:
+            result[i] = ([], "its own patch-ids could not be read to find a branch carrying it")
+            continue
+        want = set(mine[0])
+        for name in names:
+            if name == own or not want:
+                continue
+            if name not in branch_ids:
+                got = _range_ids(cfg, base, heads + name)
+                branch_ids[name] = set(got[0]) if got is not None else None
+            have = branch_ids[name]
+            if have is None:
+                why = "branch %s could not be read to see whether it carries it" % name
+                continue
+            if want <= have and carried(cfg, heads + own, heads + name)[0]:
+                found.append(name)
+        result[i] = (found, why)
+    return result
+
+
+def _ref_for(cfg, branch, remote):
+    """The head ref a PR from `branch` would name: its upstream on `remote`, else its own name."""
+    up_remote, up_ref, _gone = upstream(cfg, branch)
+    return up_ref if up_ref and up_remote == remote else branch
+
+
 def prove(cfg, findings, base):
     """Mark each candidate finding PR-proved (`integrated_pr`) or record why not (`pr_why`).
 
@@ -140,25 +241,45 @@ def prove(cfg, findings, base):
         return all_why("gh is not installed (or SHOWRUNNER_GH names nothing executable), so "
                        "GitHub could not be asked — not the same as not merged")
 
+    # Each finding's candidate refs, in order: its own, the recorded carry, then what discovery
+    # found. `via` is the carrying branch, None for the leaf's own.
+    found = discover(cfg, findings, base)
+    asks, notes = [], []
+    for i, f in enumerate(findings):
+        mine, seen = [], set()
+        carriers = ([f["carried_into"]] if f.get("carried_into") else []) + found[i][0]
+        for branch, via in [(f["branch"], None)] + [(c, c) for c in carriers]:
+            ref = _ref_for(cfg, branch, remote)
+            if ref not in seen:
+                seen.add(ref)
+                mine.append((ref, via))
+        asks.append(mine)
+        notes.append(found[i][1])
     # Group by head ref so leaves sharing one PR branch share one call.
-    by_ref = {}
-    for f in findings:
-        up_remote, up_ref, _gone = upstream(cfg, f["branch"])
-        ref = up_ref if up_ref and up_remote == remote else f["branch"]
-        by_ref.setdefault(ref, []).append(f)
+    refs = sorted({ref for mine in asks for ref, _via in mine})
+    answers = {ref: _pulls(gh, owner, repo, ref) for ref in refs}
     fetched = {}
-    for ref, group in sorted(by_ref.items()):
-        prs, why = _pulls(gh, owner, repo, ref)
-        if why:
-            for f in group:
-                f["pr_why"] = "%s, so whether %s's PR merged is UNKNOWN" % (why, ref)
+    for f, mine, note in zip(findings, asks, notes):
+        reasons = []
+        for ref, via in mine:
+            prs, why = answers[ref]
+            if why:
+                reasons.append("%s, so whether %s's PR merged is UNKNOWN" % (why, ref))
+                continue
+            merged = [p for p in prs if isinstance(p, dict) and p.get("merged_at")]
+            why = _judge(cfg, f, ref, prs, merged, base, remote, fetched, via)
+            if why is None:
+                break
+            reasons.append(why if via is None else "carried via %s: %s" % (via, why))
+        else:
+            if note:
+                reasons.append(note)
+            f["pr_why"] = "; ".join(reasons)
             continue
-        merged = [p for p in prs if isinstance(p, dict) and p.get("merged_at")]
-        for f in group:
-            f["pr_why"] = _judge(cfg, f, ref, prs, merged, base, remote, fetched)
+        f["pr_why"] = None
 
 
-def _judge(cfg, f, ref, prs, merged, base, remote, fetched):
+def _judge(cfg, f, ref, prs, merged, base, remote, fetched, via=None):
     """None when a PR proves `f` integrated (and marks it), else the reason it stays HELD."""
     if not prs:
         return "no closed PR has head %s" % ref
@@ -186,10 +307,10 @@ def _judge(cfg, f, ref, prs, merged, base, remote, fetched):
             reasons.append("PR #%s's head %s could not be fetched from refs/pull/%s/head"
                            % (n, head[:12], n))
             continue
-        rc = git(["merge-base", "--is-ancestor", tip, head], cwd=cfg.root)[0]
-        if rc == 0:
-            f["integrated_pr"] = {"number": n, "head": head, "merge": merge, "tip": tip}
+        how, why = carried(cfg, tip, head, "PR #%s's head %s" % (n, head[:12]))
+        if how:
+            f["integrated_pr"] = {"number": n, "head": head, "merge": merge, "tip": tip,
+                                  "how": how, "via": via}
             return None
-        reasons.append("its tip %s is not an ancestor of PR #%s's head %s%s"
-                       % (tip[:12], n, head[:12], "" if rc == 1 else " (ancestry check failed)"))
+        reasons.append(why)
     return "; ".join(reasons)

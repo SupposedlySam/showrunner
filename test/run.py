@@ -24587,6 +24587,253 @@ def test_gc_online_proves_a_squash_merged_pr_no_leaf_holds():
         campaign._held_only_unintegrated(cfg, found.get(u["crawler"]) or {})), True)
 
 
+def test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch():
+    group("`gc --online` proves a leaf merged, cherry-picked or rebased onto a differently named "
+          "ticket branch, through that branch's squash-merged PR — by `carry` or found locally, "
+          "on exact tests only, and HELD without either (#139)")
+    if not have("git"):
+        skip("the #139 carried-leaf group", "git is not installed")
+        return
+    from showrunner import prproof
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    url = "https://github.com/acme/widget.git"
+
+    def commit(tree, name, text, msg):
+        with open(os.path.join(tree, name), "w") as fh:
+            fh.write(text)
+        sh(["git", "add", "-A"], tree)
+        sh(["git", "commit", "-qm", msg], tree)
+
+    def rev(tree, ref):
+        return sh(["git", "rev-parse", ref], tree).stdout.strip()
+
+    cfg = make_repo()
+    bare = os.path.join(tmpdir("carry-bare"), "widget.git")
+    sh(["git", "init", "-q", "--bare", bare], cfg.root)
+    sh(["git", "config", "url.%s.insteadOf" % bare, url], cfg.root)
+    sh(["git", "remote", "add", "origin", url], cfg.root)
+    sh(["git", "push", "-q", "-u", "origin", "main"], cfg.root)
+    sh(["git", "remote", "set-head", "origin", "main"], cfg.root)
+    g = new_graph(cfg)
+
+    def leaf(lid):
+        rec = worktree.spawn(cfg, g.show(g.add("leaf " + lid, leaf_id=lid)), actor=lid)
+        campaign.record_spawn(cfg, rec)
+        return rec, cfg.abspath(rec["worktree"])
+
+    # Three leaves reach one ticket branch three ways; none of their own branches is pushed.
+    m, m_wt = leaf("cm1")                       # (a) merged in
+    commit(m_wt, "m.txt", "m1\n", "m")
+    c, c_wt = leaf("cc1")                       # (b) cherry-picked
+    commit(c_wt, "c.txt", "c1\n", "c")
+    r, r_wt = leaf("cr1")                       # (c) rebased, two commits
+    commit(r_wt, "r.txt", "r1\n", "r one")
+    commit(r_wt, "r2.txt", "r2\n", "r two")
+    pt, pt_wt = leaf("cp1")                     # only ONE of its two commits reaches the ticket
+    commit(pt_wt, "p.txt", "p1\n", "p one")
+    commit(pt_wt, "p2.txt", "p2\n", "p two")
+    u, u_wt = leaf("cu1")                       # unrelated, nowhere
+    commit(u_wt, "u.txt", "u\n", "u")
+    g.add("never spawned", leaf_id="cn1")
+    lead = os.path.join(tmpdir("carry-lead"), "t")
+    sh(["git", "worktree", "add", "-q", "-b", "ticket-7", lead, "origin/main"], cfg.root)
+    sh(["git", "merge", "-q", "--no-ff", "-m", "merge m", m["branch"]], lead)
+    sh(["git", "cherry-pick", c["branch"]], lead)
+    sh(["git", "cherry-pick", pt["branch"] + "~1"], lead)
+    sh(["git", "checkout", "-q", "-b", "tmp-r", r["branch"]], lead)
+    sh(["git", "rebase", "-q", "ticket-7"], lead)
+    sh(["git", "checkout", "-q", "ticket-7"], lead)
+    sh(["git", "merge", "-q", "--ff-only", "tmp-r"], lead)
+    sh(["git", "branch", "-q", "-D", "tmp-r"], lead)
+    commit(lead, "t.txt", "ticket's own\n", "ticket's own")
+    sh(["git", "push", "-q", "-u", "origin", "ticket-7"], lead)
+    ticket = rev(lead, "HEAD")
+    sh(["git", "worktree", "remove", lead], cfg.root)
+    # GitHub keeps refs/pull/7/head, squash-merges, deletes the branch; main then edits every
+    # leaf's file again, so content_in_base no longer carries any of them.
+    other = os.path.join(tmpdir("carry-other"), "w")
+    sh(["git", "clone", "-q", bare, other], cfg.root)
+    sh(["git", "config", "user.email", "t@t"], other)
+    sh(["git", "config", "user.name", "t"], other)
+    sh(["git", "push", "-q", "origin", "origin/ticket-7:refs/pull/7/head"], other)
+    sh(["git", "merge", "--squash", "-q", "origin/ticket-7"], other)
+    sh(["git", "commit", "-qm", "ticket 7 (squash)"], other)
+    merge = rev(other, "HEAD")
+    for name in ("m.txt", "c.txt", "r.txt", "r2.txt", "p.txt"):
+        with open(os.path.join(other, name), "a") as fh:
+            fh.write("edited on main later\n")
+    sh(["git", "add", "-A"], other)
+    sh(["git", "commit", "-qm", "main edits them again"], other)
+    sh(["git", "push", "-q", "origin", "main", ":ticket-7"], other)
+    sh(["git", "fetch", "-q", "--prune", "origin"], cfg.root)
+
+    stub_dir = tmpdir("carry-gh")
+    log = os.path.join(stub_dir, "calls")
+    answer = os.path.join(stub_dir, "answer.json")
+    stub = os.path.join(stub_dir, "gh")
+    with open(answer, "w") as fh:
+        json.dump([{"number": 7, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": merge,
+                    "head": {"ref": "ticket-7", "sha": ticket}}], fh)
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\necho \"$*\" >> '%s'\n"
+                 "case \"$*\" in *head=acme:ticket-7*) cat '%s' ;; *) echo '[]' ;; esac\n"
+                 % (log, answer))
+    os.chmod(stub, 0o755)
+    every = (m, c, r, pt, u)
+
+    def gc(*extra):
+        if os.path.exists(log):
+            os.remove(log)
+        p = subprocess.run([sys.executable, sr, "gc"] + list(extra), capture_output=True,
+                           text=True, cwd=cfg.root, env=dict(os.environ, SHOWRUNNER_GH=stub),
+                           stdin=subprocess.DEVNULL)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        rows = {}
+        for line in (p.stdout + p.stderr).splitlines():
+            for x in every:
+                if x["crawler"] in line:
+                    rows[x["crawler"]] = line
+        return p, rows, calls
+
+    def held(rows, x):
+        return "HELD" in rows.get(x["crawler"], "")
+
+    def taken(rows, x):
+        return "would remove" in rows.get(x["crawler"], "")
+
+    def carry(lid, into):
+        return subprocess.run([sys.executable, sr, "carry", lid, "--into", into],
+                              capture_output=True, text=True, cwd=cfg.root,
+                              stdin=subprocess.DEVNULL)
+
+    def recorded(x):
+        return [e.get("carried_into") for e in campaign.load(cfg)["crawlers"]
+                if e.get("crawler") == x["crawler"]]
+
+    # ---- TODAY'S SHAPE: no carry recorded, no local ticket branch. Every one is HELD.
+    sh(["git", "branch", "-q", "-D", "ticket-7"], cfg.root)
+    found = {f["crawler"]: f for f in campaign.reconcile(cfg, g, "origin/main")}
+    ok("the premise: none of the three reads merged, content_in_base or landed_as offline",
+       all(not (found[x["crawler"]].get("merged") or found[x["crawler"]].get("content_in_base")
+                or found[x["crawler"]].get("landed_as")) for x in (m, c, r)),
+       {x["crawler"]: (found[x["crawler"]].get("merged"),
+                       found[x["crawler"]].get("content_in_base"),
+                       found[x["crawler"]].get("landed_as")) for x in (m, c, r)})
+    p, rows, calls = gc("--online")
+    ok("WITHOUT a carry and without the ticket branch, the merged, cherry-picked and rebased "
+       "leaves all stay HELD, each saying no PR has its own branch as head",
+       all(held(rows, x) and "no closed PR has head %s" % x["branch"] in rows[x["crawler"]]
+           for x in (m, c, r)), rows)
+    eq("...and nothing asked about ticket-7, since nothing named it",
+       [x for x in calls if "ticket-7" in x], [])
+
+    # ---- FOUND LOCALLY: the ticket branch is still here (no upstream any more), no record.
+    sh(["git", "branch", "-q", "ticket-7", ticket], cfg.root)
+    p, rows, calls = gc("--online")
+    ok("a LOCAL ticket branch carrying them proves all three through its PR, with no carry "
+       "recorded", all(taken(rows, x) and "carried via ticket-7 (PR #7" in rows[x["crawler"]]
+                       for x in (m, c, r)), (rows, p.stderr[-600:]))
+    ok("...the merged leaf by ancestry", "its tip %s is an ancestor of that head"
+       % rev(cfg.root, m["branch"])[:12] in rows.get(m["crawler"], ""), rows.get(m["crawler"]))
+    ok("...the cherry-picked and rebased leaves by patch-id, each commit",
+       all("patch-id-equal commit on that head" in rows.get(x["crawler"], "") for x in (c, r)),
+       rows)
+    eq("ONE call for ticket-7, however many leaves it carries",
+       len([x for x in calls if "head=acme:ticket-7" in x]), 1)
+    ok("a leaf with only ONE of its two commits on the ticket is not found there and stays HELD",
+       held(rows, pt) and "ticket-7" not in rows[pt["crawler"]], rows.get(pt["crawler"]))
+    ok("...and the unrelated leaf stays HELD", held(rows, u), rows.get(u["crawler"]))
+
+    # ---- `carry`: refusals first, each plain, each recording nothing.
+    q = carry("cn1", "ticket-7")
+    ok("carry REFUSES a leaf with no branch, saying so",
+       q.returncode != 0 and "has no branch" in q.stderr, q.stdout + q.stderr)
+    q = carry("cm1", "no-such-branch")
+    ok("carry REFUSES a target branch that does not exist",
+       q.returncode != 0 and "no-such-branch is not a local branch" in q.stderr,
+       q.stdout + q.stderr)
+    # A revision that RESOLVES to the carrying commit is still not a branch: no PR names
+    # `ticket-7~0` as its head, so recording it would ask GitHub a question with no answer.
+    q = carry("cm1", "ticket-7~0")
+    ok("carry REFUSES a revision expression even when it resolves to the carrying commit",
+       q.returncode != 0 and "ticket-7~0 is not a local branch" in q.stderr,
+       q.stdout + q.stderr)
+    q = carry("cu1", "ticket-7")
+    ok("carry REFUSES a leaf whose work is not on the target",
+       q.returncode != 0 and "not on ticket-7 by either exact test" in q.stderr,
+       q.stdout + q.stderr)
+    q = carry("cp1", "ticket-7")
+    ok("carry REFUSES a leaf with only some commits on the target, counting the missing one",
+       q.returncode != 0 and "1 of its 2 commit(s) have no patch-id-equal commit" in q.stderr,
+       q.stdout + q.stderr)
+    q = carry("cm1", m["branch"])
+    ok("carry REFUSES the leaf's own branch as its carrier",
+       q.returncode != 0 and "own branch; carrying names the OTHER" in q.stderr, q.stdout + q.stderr)
+    eq("...and no refusal recorded anything", [recorded(x) for x in (m, u, pt)],
+       [[None], [None], [None]])
+    for x, lid, how in ((m, "cm1", "ancestor of it"), (c, "cc1", "patch-id-equal"),
+                        (r, "cr1", "patch-id-equal")):
+        q = carry(lid, "ticket-7")
+        ok("carry RECORDS %s into ticket-7 and says which exact test held" % lid,
+           q.returncode == 0 and how in q.stdout and recorded(x) == ["ticket-7"],
+           (q.stdout + q.stderr, recorded(x)))
+
+    # ---- RECORDED: the ticket branch is gone locally too; only the record names it.
+    sh(["git", "branch", "-q", "-D", "ticket-7"], cfg.root)
+    p, rows, calls = gc("--online")
+    ok("with the local branch GONE, the recorded carry alone proves all three through PR #7",
+       all(taken(rows, x) and "carried via ticket-7 (PR #7" in rows[x["crawler"]]
+           for x in (m, c, r)), (rows, p.stderr[-600:]))
+    # COMPANION: the same world with ONE record removed holds that leaf.
+    data = campaign.load(cfg)
+    for e in data["crawlers"]:
+        if e.get("crawler") == c["crawler"]:
+            e.pop("carried_into", None)
+    campaign.save(cfg, data)
+    p, rows, calls = gc("--online")
+    ok("...and the same world WITHOUT the cherry-picked leaf's record holds it, while the other "
+       "two still reclaim", held(rows, c) and "no closed PR has head %s" % c["branch"]
+       in rows[c["crawler"]] and taken(rows, m) and taken(rows, r), rows)
+    # A RECORD IS NOT A PROOF: hand-written onto the partial leaf, the PR head still decides.
+    data = campaign.load(cfg)
+    for e in data["crawlers"]:
+        if e.get("crawler") == pt["crawler"]:
+            e["carried_into"] = "ticket-7"
+    campaign.save(cfg, data)
+    p, rows, calls = gc("--online")
+    ok("a carry record on a leaf whose commits are NOT all on the PR head stays HELD, naming "
+       "the missing commit", held(rows, pt) and "carried via ticket-7" in rows[pt["crawler"]]
+       and "1 of its 2 commit(s) have no patch-id-equal commit on it" in rows[pt["crawler"]],
+       rows.get(pt["crawler"]))
+    # A MERGE IN THE LEAF'S OWN RANGE: patch-id cannot vouch for it, only ancestry can.
+    how, why = prproof.carried(cfg, "refs/heads/" + m["branch"], ticket)
+    eq("prproof.carried: the merged leaf passes by ancestry", (how, why), ("ancestor", None))
+    how, why = prproof.carried(cfg, "refs/heads/" + c["branch"], ticket)
+    eq("prproof.carried: the cherry-picked leaf passes by patch-id", (how, why),
+       ("patch-id", None))
+    how, why = prproof.carried(cfg, "refs/heads/" + u["branch"], ticket)
+    ok("prproof.carried: the unrelated leaf passes neither, and says why", how is None
+       and "1 of its 1 commit(s)" in (why or ""), why)
+    sh(["git", "checkout", "-q", "-b", "with-merge", c["branch"]], c_wt)
+    sh(["git", "merge", "-q", "--no-ff", "-m", "merge u", u["branch"]], c_wt)
+    how, why = prproof.carried(cfg, "refs/heads/with-merge", ticket)
+    ok("prproof.carried: a range holding a MERGE is not vouched for by patch-id",
+       how is None and "merge(s), which no patch-id covers" in (why or ""), why)
+    # ...and where ONLY that check refuses: every non-merge commit in the range is on the
+    # ticket (the cherry-picked one patch-id-equal, the merged leaf's by ancestry), so
+    # `git cherry` alone would list no `+` and vouch for a merge nobody judged.
+    sh(["git", "checkout", "-q", "-b", "merge-of-carried", c["branch"]], c_wt)
+    sh(["git", "merge", "-q", "--no-ff", "-m", "merge m", m["branch"]], c_wt)
+    cp = sh(["git", "cherry", ticket, "refs/heads/merge-of-carried"], cfg.root, check=False)
+    rc, out = cp.returncode, cp.stdout
+    how, why = prproof.carried(cfg, "refs/heads/merge-of-carried", ticket)
+    ok("prproof.carried: a merge whose every other commit IS on the head is still refused — "
+       "`git cherry` lists no `+`, so only the merge check stands between it and a proof",
+       rc == 0 and "+ " not in out and how is None
+       and "include 1 merge(s), which no patch-id covers" in (why or ""), (out, how, why))
+    sh(["git", "checkout", "-q", c["branch"]], c_wt)
+
+
 def test_gc_judges_where_work_lands():
     group("`gc` judges against the remote's default branch, counts the early commits of a squashed "
           "PR, and excuses the statusLine the harness installer wrote (#116)")
@@ -31302,7 +31549,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

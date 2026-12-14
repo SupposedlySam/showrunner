@@ -545,15 +545,31 @@ and its subject. Without `--online`, `gc` reads no PR state and makes no network
 holds whose branch's upstream git has pruned as `[gone]` says "possibly squash-merged; re-run with
 --online". `[gone]` appears only after a fetch with `--prune`, so a clone that never prunes shows no
 hint. `gc --online` adds one more ground for a tree held only for not being integrated: a merged
-GitHub PR. It looks the PR up by head ref, which is the branch's upstream branch when one is
-configured and its own name otherwise. That is one `gh` call per head ref, shared by every leaf that
-pushed to it. The tree counts as integrated only when the PR is merged, its merge commit is
-reachable from the base, and the tip is an ancestor of the PR's head. The head is fetched from
-`refs/pull/<n>/head` when the deleted branch left no local copy. The owner and repo come from the
-base remote's configured URL. If any step cannot be done, the tree stays held and its reason says
-which step: `gh` is missing or fails, the remote is not on GitHub, the head cannot be fetched, or
-the ancestry check fails. A PR-proved leaf also anchors the via ground, so a leaf stacked under it
-reclaims through it. The reclaim line names the PR and its head and merge SHAs. A tree spawned
+GitHub PR. It looks the PR up by head ref under three kinds of branch: the leaf's own branch, the
+branch `showrunner carry` recorded for it, and any other local branch that carries the leaf by one
+of the two exact tests below, found without the network. Each is asked about under its upstream
+branch when one is configured and under its own name otherwise. That is one `gh` call per head ref,
+shared by every leaf that reaches it. The tree counts as integrated only when the PR is merged, its
+merge commit is reachable from the base, and the leaf's work is on the PR's head by an exact test:
+its tip is an ancestor of the head (pushed, or merged in), or every commit in `merge-base..tip` has
+a patch-id-equal commit on the head (`git cherry` prints no `+`: cherry-picked or rebased). A leaf
+whose own commits include a merge passes only the ancestry test. Containment of a leaf's diff in a
+larger diff is not a ground. The head is fetched from `refs/pull/<n>/head` when the deleted branch
+left no local copy. The owner and repo come from the base remote's configured URL. If any step
+cannot be done, the tree stays held and its reason says which step: `gh` is missing or fails, the
+remote is not on GitHub, the head cannot be fetched, local branches could not be searched, or a git
+check fails. A PR-proved leaf also anchors the via ground, so a leaf stacked under it reclaims
+through it. The reclaim line names the PR, its head and merge SHAs and which test held; a leaf
+proved through another branch reads "carried via <branch> (PR #n, ...)".
+
+**Carrying a leaf onto a ticket branch.** When a lead merges, cherry-picks or rebases several leaves
+onto one differently named branch and opens one PR from it, `showrunner carry <leaf> --into
+<branch>` records that branch on the leaf's entry in the campaign record. It makes no network call.
+It refuses, recording nothing, when no Crawler entry names the leaf with a branch, when the leaf's
+branch or `<branch>` is not a local branch, when `<branch>` is the leaf's own, or when the leaf's
+work is on `<branch>` by neither exact test. A record is not a proof: `gc --online` still judges
+the leaf against that branch's merged PR head. While the carrying branch still exists locally, `gc
+--online` finds it without a record. A tree spawned
 before fingerprints existed is checked structurally. Its `.claude/settings.json` is compared as
 parsed JSON, so whitespace and a lost trailing newline are not changes. It may add only hook
 commands registered in the main checkout's `settings.json` or `settings.local.json`, plus a

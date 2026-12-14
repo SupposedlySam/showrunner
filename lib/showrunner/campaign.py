@@ -1448,6 +1448,58 @@ def _integrated_via_leaf(cfg, findings):
                 break
 
 
+def carry(cfg, leaf, into):
+    """Record that `leaf`'s work was moved onto local branch `into` (#139). Returns the line to
+    print; refuses (Refused) when it cannot be shown exactly. No network.
+
+    THE TICKET-BRANCH SHAPE. A lead merges, cherry-picks or rebases several leaves onto one ticket
+    branch and opens one PR from it; the leaves' own branches are never pushed. `gc --online` looks
+    a leaf's PR up under the branch recorded here as well as its own (prproof.py), and still
+    proves it only on that PR's merged head, by the same exact tests checked here.
+
+    REFUSED, never recorded on a guess, when: no Crawler entry names the leaf with a branch; that
+    branch or `into` is not a local branch; or the leaf's work is on `into` by neither exact test
+    (its tip an ancestor, or every commit patch-id-equal).
+    """
+    from .util import Refused
+    from . import prproof
+    heads = "refs/heads/"
+    with _exclusive(cfg):
+        data = load(cfg)
+        entry = latest_by_leaf(data.get("crawlers") or []).get(leaf)
+        branch = (entry or {}).get("branch")
+        if not branch:
+            raise Refused("carry: leaf %s has no branch — no Crawler entry in this campaign's "
+                          "record names it with one, so there is no work to carry" % leaf)
+        leaf_ok = git(["rev-parse", "--verify", "--quiet", heads + branch + "^{commit}"],
+                      cwd=cfg.root)[0] == 0
+        if not leaf_ok:
+            raise Refused("carry: leaf %s's branch %s does not exist locally, so whether its work "
+                          "is on %s cannot be checked" % (leaf, branch, into))
+        into_ok = (git(["check-ref-format", "--branch", into], cwd=cfg.root)[0] == 0
+                   and git(["rev-parse", "--verify", "--quiet", heads + into + "^{commit}"],
+                           cwd=cfg.root)[0] == 0)
+        if not into_ok:
+            raise Refused("carry: %s is not a local branch here. Name the branch the leaf was "
+                          "moved onto as `git branch` lists it" % into)
+        own = into == branch
+        if own:
+            raise Refused("carry: %s is leaf %s's own branch; carrying names the OTHER branch its "
+                          "work was moved onto" % (into, leaf))
+        how, why = prproof.carried(cfg, heads + branch, heads + into, into)
+        if not how:
+            raise Refused("carry: leaf %s's work is not on %s by either exact test — %s. Nothing "
+                          "was recorded" % (leaf, into, why))
+        for c in data.get("crawlers") or []:
+            if c.get("leaf") == leaf and c.get("branch") == branch:
+                c["carried_into"] = into
+        save(cfg, data)
+    return ("carried %s (branch %s) into %s — %s. `gc --online` now also asks for %s's PR"
+            % (leaf, branch, into,
+               "its tip is an ancestor of it" if how == "ancestor" else
+               "every one of its commits has a patch-id-equal commit on it", into))
+
+
 def _held_only_unintegrated(cfg, f):
     """Would `reclaimable` hold this finding for no reason but not being integrated?"""
     return (f.get("worktree_exists") and not f.get("alive") and not f.get("orphans")
@@ -1463,8 +1515,14 @@ def _landed_line(landed, base):
 
 
 def _pr_line(pr, base):
-    return ("squash-merged as PR #%s (head %s, merge %s in %s), and its tip %s is an ancestor of "
-            "that head" % (pr["number"], pr["head"][:12], pr["merge"][:12], base, pr["tip"][:12]))
+    how = ("every one of its commits has a patch-id-equal commit on that head"
+           if pr.get("how") == "patch-id" else
+           "its tip %s is an ancestor of that head" % pr["tip"][:12])
+    if pr.get("via"):
+        return ("carried via %s (PR #%s, squash-merged: head %s, merge %s in %s), and %s"
+                % (pr["via"], pr["number"], pr["head"][:12], pr["merge"][:12], base, how))
+    return ("squash-merged as PR #%s (head %s, merge %s in %s), and %s"
+            % (pr["number"], pr["head"][:12], pr["merge"][:12], base, how))
 
 
 def _gone_hint(cfg, branch):
@@ -1710,6 +1768,8 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
             "alive": live(entry),
             "branch_exists": branch_exists(cfg, entry.get("branch") or "", known),
             "worktree_exists": bool(wt and os.path.isdir(wt)),
+            # The branch `carry` recorded this leaf's work as moved onto (#139), or None.
+            "carried_into": entry.get("carried_into"),
         }
         if not deep:
             # SHALLOW STOPS HERE. Everything below asks git about a tree or a branch's history,

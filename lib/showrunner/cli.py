@@ -4288,6 +4288,14 @@ def cmd_edit(args):
     return 0
 
 
+def cmd_carry(args):
+    """`showrunner carry <leaf> --into <branch>`: record the branch a leaf's work was moved onto
+    (#139), so `gc --online` looks for that branch's PR too. No network; refuses unless exact."""
+    cfg = _cfg(args, lead=True)
+    print(campaign.carry(cfg, args.id, args.into))
+    return 0
+
+
 def cmd_brief(args):
     cfg = _cfg(args)
     g = _graph(cfg)
@@ -5185,6 +5193,17 @@ def build_parser():
                      help="clear --no-integrate: the branch is integrated after all")
     s.set_defaults(func=cmd_edit)
 
+    s = sub.add_parser("carry", help="record the branch a leaf's work was merged, cherry-picked or "
+                                     "rebased onto, so `gc --online` finds that branch's PR")
+    _guide(s, "Use after moving a leaf's commits onto a differently named ticket branch whose PR "
+              "will land instead of the leaf's own branch; refused unless the work is on it exactly.",
+              "showrunner carry login-redirect --into ticket-412")
+    s.add_argument("id", help="the leaf whose work was moved")
+    s.add_argument("--into", required=True, metavar="BRANCH",
+                   help="the local branch now carrying it: its tip an ancestor of BRANCH, or every "
+                        "commit patch-id-equal to one on BRANCH")
+    s.set_defaults(func=cmd_carry)
+
     s = sub.add_parser("show", help="show one leaf")
     _guide(s, "Use to read a leaf in full, including the base its worktree was actually cut from "
               "once it has been spawned.",
@@ -5841,9 +5860,11 @@ def build_parser():
                                    "remote's default branch (origin/HEAD), else HEAD, and says which")
     s.add_argument("--apply", action="store_true", help="actually remove them")
     s.add_argument("--online", action="store_true",
-                   help="also ask GitHub (via gh) whether a held tree's branch was a merged PR: "
-                        "reclaimed only when the PR merged, its merge commit is in the base, and "
-                        "the tip is an ancestor of its head; without this gc makes no network call")
+                   help="also ask GitHub (via gh) whether a held tree's branch, its `carry` "
+                        "branch or a local branch carrying it was a merged PR: reclaimed only when "
+                        "the PR merged, its merge commit is in the base, and the tip is an "
+                        "ancestor of its head or every commit is patch-id-equal to one on it; "
+                        "without this gc makes no network call")
     s.add_argument("--idle", metavar="DURATION",
                    help="instead: EVERY registered worktree unused for this long (90m, 24h, 2d), "
                         "campaign or not — archived (patch, untracked files, pinned HEAD) before "
