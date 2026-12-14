@@ -603,6 +603,8 @@ unintegrated. A null means "could not tell", never "no":
   `HEAD`, `gc` on `origin/main`) do not evict each other. `snapshot` saves it too: it is derived local state, not the
   campaign record. The answer is the same with or without the cache.
 - `branch_exists`: the recorded branch still exists locally.
+- `carried_into`: the branch `showrunner carry <leaf> --into <branch>` recorded as now carrying
+  this leaf's work, or null. Only `gc --online` reads it, to find that branch's PR.
 - `integrated_via`: `{crawler, branch, merged, landed_as, pr}` of a leaf integrated on its own
   evidence whose branch carries this one's tip (the early commits of a squashed PR), else null.
   The same offline ancestry rule `gc` uses.
