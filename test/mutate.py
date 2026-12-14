@@ -544,6 +544,51 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(            if _is_sha\(sha\):\n)                self\._bases\.setdefault\(ref, sha\)\n",
      "                pass\n"),
+    # #134: content_in_base for every unmerged branch from ONE cat-file, its name lists on disk,
+    # and the reclaim verbs skip a live tree's status. The first three restore the per-record
+    # path and are ACCEPTED AS THIN: the answers are the same by design, so only the cost
+    # assertions see them. The rest change an answer or what the batch leaves out.
+    ("content_in_base is asked per record", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(        # \(#134\)\. A branch it leaves out is asked the per-record way below\.\n)"
+     r"        _cib = content_in_base_batch\(\n",
+     "        _cib = {} if True else content_in_base_batch(\n"),
+    ("the name lists are not read from disk", "campaign.content_in_base_batch",
+     "lib/showrunner/campaign.py",
+     r"(            continue\n)        files = store\.changed\(mb, tip\) if _is_sha\(mb\) else None\n",
+     "        files = None\n"),
+    ("a live tree's status is read anyway", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(\n)        if f\[\"worktree_exists\"\] and not live_status and f\[\"alive\"\]:\n",
+     "        if False:\n"),
+    ("a store only written to is never saved", "campaign.LandedStore.put_changed",
+     "lib/showrunner/campaign.py",
+     r"(    def put_changed\(self, mb, tip, paths\):\n)        self\.load\(\) [^\n]*\n",
+     "        pass\n"),
+    ("the store reads no config", "campaign.LandedStore.config", "lib/showrunner/campaign.py",
+     r"(                return None\n)            self\._conf = sorted\(\(conf or \"\"\)\.splitlines\(\)\)\n",
+     "            self._conf = []\n"),
+    ("the batch ignores the mode", "campaign.content_in_base_batch",
+     "lib/showrunner/campaign.py",
+     r"(                and parts\[1\]\.isdigit\(\) and parts\[2\] in \(\"blob\", \"tree\", "
+     r"\"commit\"\)\):\n)            return tuple\(parts\)\n",
+     "            return (parts[0], parts[2])\n"),
+    ("a failed cat-file answers every branch", "campaign.content_in_base_batch",
+     "lib/showrunner/campaign.py",
+     r"(    if rc != 0 or len\(got\) < len\(lines\):\n)        return ans\n",
+     "        return dict(ans, **{b: True for b in want})\n"),
+    ("a differing tree or gitlink is batched", "campaign.content_in_base_batch",
+     "lib/showrunner/campaign.py",
+     r"(                if \"tree\" in a \+ b or \"commit\" in a \+ b:\n)                    "
+     r"verdict = None\n",
+     "                    verdict = False\n"),
+    ("a globbing path is batched", "campaign._literal", "lib/showrunner/campaign.py",
+     r"(    return \(bool\(path\) and path\[0\] not in '\":' and path == path\.strip\(\)\n)"
+     r"            and not \(set\(path\) & _PATHSPEC_SPECIAL\)\)\n",
+     "            )\n"),
+    ("diff config does not gate the batch", "campaign.content_in_base_batch",
+     "lib/showrunner/campaign.py",
+     r"(    if \(not _is_sha\(base_sha\) or conf is None or os\.environ\.get\(\"GIT_EXTERNAL_DIFF\"\)\n)"
+     r"            or any\(_CIB_CONFIG_RE\.match\(line\) for line in conf\)\):\n",
+     "            ):\n"),
     ("gc --online skips a landed_as leaf", "campaign._held_only_unintegrated",
      "lib/showrunner/campaign.py",
      r"(            and not \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"

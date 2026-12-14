@@ -4543,7 +4543,7 @@ def cmd_snapshot(args):
     g = _graph(cfg, readonly=True)
     ready = g.ready()
     in_prog = [x for x in g.list(status=G.IN_PROGRESS) if not x.is_epic]
-    findings = campaign.reconcile(cfg, g, base=args.base, record=False)
+    findings = campaign.reconcile(cfg, g, base=args.base, record=False, live_status=False)
     # THE SAME OFFLINE RULE `gc` USES, so a leaf whose work landed through a later leaf's branch
     # reads as integrated here too. Ancestry reads only: one `merge-base --is-ancestor` per pair
     # of (finding not yet integrated, finding integrated on its own evidence). A merged PR no
