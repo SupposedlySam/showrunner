@@ -148,16 +148,6 @@ for _leaky in (_HB_ROOT, _CFG_HOME):
     atexit.register(_shutil.rmtree, _leaky, True)
 atexit.register(shutil.rmtree, _CFG_HOME, True)
 
-# THE TWO CAMPAIGNS THE RESEAT GROUP MUST CREATE IN THE REAL CHECKOUT, registered for removal
-# HERE — at import — and not only at the end of that group. A cleanup that runs on the happy
-# path is not a cleanup: `mutate.py` exists to make groups fail, so the line at the end of that
-# group is exactly the line a sweep skips, and every sweep left two more directories behind in
-# the live campaign list. The group still removes them and asserts it, because the assertion is
-# what keeps the intent visible; this is the net under it.
-for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
-           "reseat-rename-%d" % os.getpid()):
-    atexit.register(_shutil.rmtree, os.path.join(ROOT, ".showrunner", "campaigns", _c), True)
-
 from fake_github import answer as _fake_answer, served as _served  # noqa: E402
 
 
@@ -170,6 +160,17 @@ def _fake_gh_stub(world_file):
 
 from showrunner import brief, campaign, collide, config, dispatch, gates, graph as G, harness, lanes, lease, locks, pin, reach, roles, util, worktree  # noqa: E402
 from showrunner.util import Refused, boot_token as boot_token_for_test  # noqa: E402
+
+# WHERE SHOWRUNNER WRITES CAMPAIGNS when it runs from this tree: the MAIN checkout, found through
+# the git common dir, which is not ROOT when the suite runs from a worktree or from mutate's copy
+# of one. The reseat group now runs entirely in a scratch repo and asserts that nothing of its own
+# appears here. The net below catches what a failing group leaves (mutate.py exists to make
+# groups fail), and it removes the path showrunner actually wrote, which the old one, joined to
+# ROOT, never did.
+_REAL_CAMPAIGNS = os.path.join(util.main_checkout(ROOT) or ROOT, ".showrunner", "campaigns")
+for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
+           "reseat-rename-%d" % os.getpid()):
+    atexit.register(_shutil.rmtree, os.path.join(_REAL_CAMPAIGNS, _c), True)
 
 VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
 PASS, FAIL, SKIP = [], [], []
@@ -9075,13 +9076,13 @@ def test_a_seat_survives_a_window_reload():
     # re-seat could never rebind. Requiring the flag would have been documenting a footgun for a
     # mechanism whose whole point is that nobody should have to think about it.
     plain = subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot"],
-                           capture_output=True, text=True, cwd=ROOT,
+                           capture_output=True, text=True, cwd=cfg.root,
                            env=dict(os.environ, XDG_CONFIG_HOME=home,
                                     SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                     CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
     eq("a plain `role claim` succeeds", plain.returncode, 0)
     rost = subprocess.run([sys.executable, sr, "role", "roster"], capture_output=True, text=True,
-                          cwd=ROOT,
+                          cwd=cfg.root,
                           env=dict(os.environ, XDG_CONFIG_HOME=home,
                                    SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                    CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
@@ -9099,30 +9100,38 @@ def test_a_seat_survives_a_window_reload():
     # `--session`, and the rule that an EMPTY session matches nothing then made the whole feature
     # unreachable from the one channel a reloaded session is guaranteed to read. Built and
     # unfired — caught here rather than by an operator reloading and seeing nothing happen.
-    # THE HOOK RESOLVES THROUGH CLAUDE_PROJECT_DIR, so the seat has to be claimed in the SAME
-    # place the hook will look. Claiming it in the scratch repo while the hook read the real one
-    # made this fail for a reason that had nothing to do with the feature — a fixture mismatch
-    # wearing a defect's clothes. The roles file and the campaign are still isolated, so this
-    # writes only throwaway campaign state.
+    # THE HOOK FINDS THE REPO FROM ITS WORKING DIRECTORY (git's common dir), so the seat has to
+    # be claimed in the repo the hook runs in. That used to be the REAL checkout, and every run
+    # left its campaigns there: showrunner resolves the root through the git common dir, so from
+    # a worktree, or from mutate's copy of one, they landed in the MAIN checkout while the
+    # cleanup removed the worktree's path and deleted nothing. 2476 had piled up, and
+    # `roles.shadowed_seat` scanned every one, so `whoami` outlasted the SessionStart hook.
+    # So the hook runs in the scratch repo, with a binary that execs this tree's showrunner: the
+    # real shim and the real verb are exercised, and nothing is written outside the scratch repo.
     # A UNIQUE CAMPAIGN PER RUN, because this assertion CHANGES the state it reads. The first
     # run rebinds the dead seat to a LIVE pid — that is the feature working — so a second run in
-    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED. It
-    # passed alone and failed under `verify`, which is the order-dependence a suite must not
-    # have: the second answer was right and the fixture was wrong.
+    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED.
     shim = os.path.join(ROOT, ".showrunner", "hooks", "whoami.sh")
+    # `.showrunner_self/` because the shim looks there first: the fixture's own copy under
+    # `.showrunner/bin/` is the bare script without its library, and it cannot run.
+    pinned = os.path.join(cfg.root, ".showrunner_self", "bin", "showrunner")
+    os.makedirs(os.path.dirname(pinned), exist_ok=True)
+    with open(pinned, "w") as fh:
+        fh.write("#!/bin/sh\nexec '%s' '%s' \"$@\"\n" % (sys.executable, sr))
+    os.chmod(pinned, 0o755)
     hook_campaign = "reseat-hook-%d" % os.getpid()
     subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot",
                     "--session", "S-HOOK", "--pid", "999993"],
-                   capture_output=True, text=True, cwd=ROOT,
+                   capture_output=True, text=True, cwd=cfg.root,
                    env=dict(os.environ, XDG_CONFIG_HOME=home,
                             SHOWRUNNER_CAMPAIGN=hook_campaign))
     hp = subprocess.run(["bash", shim],
                         input=json.dumps({"session_id": "S-HOOK",
                                           "hook_event_name": "SessionStart"}),
-                        capture_output=True, text=True, cwd=ROOT,
+                        capture_output=True, text=True, cwd=cfg.root,
                         env=dict(os.environ, XDG_CONFIG_HOME=home,
                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
-                                 CLAUDE_PROJECT_DIR=ROOT))
+                                 CLAUDE_PROJECT_DIR=cfg.root))
     try:
         ctx = json.loads(hp.stdout)["hookSpecificOutput"]["additionalContext"]
     except Exception:                                            # noqa: BLE001
@@ -9133,15 +9142,17 @@ def test_a_seat_survives_a_window_reload():
     # AND IT MUST STILL ANNOUNCE WITH NO PAYLOAD AT ALL. The hook's one forbidden outcome is
     # silence, and reading stdin is new — an empty or unparseable payload must cost the session
     # id and nothing else.
-    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=ROOT,
+    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and an EMPTY payload still produces an announcement rather than silence",
        bool(hp2.stdout.strip()), hp2.stdout[:200])
     hp3 = subprocess.run(["bash", shim], input="not json at all", capture_output=True,
-                         text=True, cwd=ROOT,
+                         text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and so does an UNPARSEABLE one", bool(hp3.stdout.strip()), hp3.stdout[:200])
 
     # A DIFFERENT SESSION IS A STRANGER. Same dead pid, different id: no rebind, because the
@@ -9154,20 +9165,20 @@ def test_a_seat_survives_a_window_reload():
     ok("...it gets the fallback, and the seat stays where it was for its owner to reclaim",
        "unassigned" in said, said[:300])
 
-    # AND THE SUITE PUTS THE REAL CHECKOUT BACK. Two of the campaigns above are created in the
-    # REAL `.showrunner/campaigns/` on purpose — the hook resolves through CLAUDE_PROJECT_DIR,
-    # so the seat has to be claimed where the hook will look — and the comment above called
-    # that "throwaway campaign state". Nothing ever threw it away: 71 of them had piled up
-    # beside real campaigns, two per run, in the one directory an operator reads to find their
-    # own work. A test that cannot be sandboxed must clean up after itself instead, and must
-    # SAY SO with an assertion, or the cleanup is a line of code nobody notices rotting.
-    campdir = os.path.join(ROOT, ".showrunner", "campaigns")
-    for _c in ("reseat-discover-%d" % os.getpid(), hook_campaign):
-        shutil.rmtree(os.path.join(campdir, _c), ignore_errors=True)
-    leftover = [d for d in (os.listdir(campdir) if os.path.isdir(campdir) else [])
-                if d in ("reseat-discover-%d" % os.getpid(), hook_campaign)]
-    ok("...and the group removes the campaigns it had to create in the REAL checkout, so a "
-       "suite run does not leave residue in the live campaign list", not leftover, leftover)
+    # AND THE REAL CHECKOUT IS LEFT ALONE. Checked where showrunner WRITES, which is the main
+    # checkout found through the git common dir, not ROOT: from a worktree, or from mutate's
+    # copy of one, those differ, and the old check looked at ROOT and passed while 2476
+    # directories piled up in the main checkout. The positive half says the campaigns were made
+    # at all, in the scratch repo, so an empty real directory is not just a group that ran nothing.
+    mine = ("reseat-discover-%d" % os.getpid(), hook_campaign)
+    scratch_camps = os.path.join(cfg.root, ".showrunner", "campaigns")
+    eq("the group's campaigns are created in the scratch repo",
+       sorted(d for d in mine if os.path.isdir(os.path.join(scratch_camps, d))), sorted(mine))
+    real_camps = _REAL_CAMPAIGNS
+    leftover = [d for d in (os.listdir(real_camps) if os.path.isdir(real_camps) else [])
+                if d in mine]
+    ok("...and none in the checkout showrunner resolves from this tree (%s), so a suite run "
+       "leaves nothing in the live campaign list" % real_camps, not leftover, leftover)
 
     # A RENAMED MACHINE MUST NOT COST THE SEAT EITHER. This is the SECOND cause of the reported
     # "the bot loses its campaign seat", and fixing the reload did not end it — which is why it
@@ -9207,8 +9218,6 @@ def test_a_seat_survives_a_window_reload():
     ok("a seat whose machine RENAMED itself still resolves — the boot uuid is the identity, and "
        "a hostname flip is not a reboot",
        "role: lead" in said, said[:400])
-    shutil.rmtree(os.path.join(ROOT, ".showrunner", "campaigns", seat_campaign),
-                  ignore_errors=True)
 
 
 def test_a_seat_that_may_not_dispatch_is_refused_at_the_sanctioned_path():
@@ -9465,10 +9474,26 @@ def test_waiting_does_not_scale_with_the_campaign():
     # THE TWO-SIDED CONTROL. Everything above is satisfied by a `waiting` that stopped looking at
     # anything at all, which would be a watchdog probe that always answers the same thing. The
     # deep path must still do the per-Crawler work it exists to do.
-    deep = git_calls(lambda: campaign.reconcile(big_cfg, big_g))
-    ok("...while the DEEP reconcile still pays per Crawler, so the saving came from not asking "
-       "questions `waiting` never reads — not from asking nothing",
-       len(deep) > len(big) * 3, (len(deep), len(big)))
+    # Counted through worktree.git as well: since #134 one ancestry walk answers `merged` and
+    # `empty` for every Crawler, so the per-Crawler work left is the per-tree `git status`.
+    trees = []
+    real_wt_git = worktree.git
+
+    def counting_wt(*a, **kw):
+        trees.append(kw.get("cwd") or (a[1] if len(a) > 1 else None))
+        return real_wt_git(*a, **kw)
+    worktree.git = counting_wt
+    try:
+        deep_findings = []
+        deep = git_calls(lambda: deep_findings.extend(campaign.reconcile(big_cfg, big_g)))
+    finally:
+        worktree.git = real_wt_git
+    ok("...while the DEEP reconcile still asks about every Crawler, so the saving came from not "
+       "asking questions `waiting` never reads — not from asking nothing",
+       len(set(trees)) == 12 and len(deep) > len(big)
+       and all(f.get("merged") is True and f.get("empty") is True for f in deep_findings),
+       (len(set(trees)), len(deep), len(big),
+        [(f.get("merged"), f.get("empty")) for f in deep_findings]))
 
     # ONE REF READ ANSWERS EVERY BRANCH QUESTION. 544 of the reporter's 869 subprocesses were a
     # `rev-parse` per branch; `for-each-ref` answers all of them in one call.
@@ -10105,6 +10130,42 @@ def test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route():
            p.returncode == 0 and not re.search(r"deny|block|permissionDecision", p.stdout),
            (p.returncode, p.stdout[:200]))
     ok("...and at least one of those spoke, so the exits were not all silence", spoke > 0, spoke)
+
+
+def test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner():
+    group("reach.render swaps the binary in for the showrunner VERB, and leaves a path or name "
+          "that merely ends in 'showrunner' as written")
+    sr = "/home/me/dev/showrunner/.showrunner_self/bin/showrunner"
+    # THE REPORTED CASE, built by the real producer: the main checkout is itself named
+    # showrunner, so its path is followed by " show" inside the git -C argument.
+    root = "/home/me/dev/showrunner"
+    msg = reach._worktree_read_message(root, {"_worktree_read": {
+        "tree": root + "/.worktrees/zz-probe", "path": root + "/.worktrees/zz-probe/README.md"}})
+    ok("the worktree-read message really does put the checkout path before ' show'",
+       "git -C %s show " % root in msg, msg)
+    text = reach.render([("read-inside-a-worktree", msg)], sr)
+    ok("...and render leaves that git -C path unchanged",
+       "`git -C %s show <its branch>:README.md`" % root in text, text)
+    ok("...with no binary path inside the git -C argument", ".showrunner_self" not in text, text)
+    for name in ("/home/me/dev/my_showrunner", "/home/me/dev/my-showrunner", "~/showrunner"):
+        eq("a path ending in %r is not a verb" % name.rsplit("/", 1)[-1],
+           reach.render([("x", "run `git -C %s show HEAD`" % name)], sr).split("▸ ", 1)[1],
+           "run `git -C %s show HEAD`" % name)
+    # THE PAIRED POSITIVE: a real verb still renders as the full binary path, pinned exactly.
+    rule = dict((r[0], r[5]) for r in reach.RULES)
+    eq("branch-for-parallel-work still renders its verb as the binary",
+       reach.render([("branch-for-parallel-work", rule["branch-for-parallel-work"])], sr)
+       .split("▸ ", 1)[1].split(" makes the branch", 1)[0],
+       "If this branch is for a parallel Crawler, `%s spawn`" % sr)
+    eq("merge-a-crawler-branch still renders its verb as the binary",
+       reach.render([("merge-a-crawler-branch", rule["merge-a-crawler-branch"])], sr)
+       .split("▸ ", 1)[1].split(" merges closed", 1)[0],
+       "You are merging a Crawler's branch by hand. `%s integrate`" % sr)
+    eq("a verb at the very start of a message renders too",
+       reach.render([("x", "showrunner ready lists it")], sr).split("▸ ", 1)[1],
+       "%s ready lists it" % sr)
+    eq("without a binary, the message is untouched",
+       reach.render([("x", "`showrunner ready`")], None).split("▸ ", 1)[1], "`showrunner ready`")
 
 
 def test_only_guards_may_anchor_to_their_own_checkout():
@@ -17805,9 +17866,9 @@ def test_landed_as_keeps_its_patch_ids_on_disk():
     calls = []
     real_git, real_run = campaign.git, campaign.run
 
-    def counting_git(args, cwd=None, check=False):
+    def counting_git(args, cwd=None, check=False, **kw):
         calls.append(list(args))
-        return real_git(args, cwd=cwd, check=check)
+        return real_git(args, cwd=cwd, check=check, **kw)
 
     def counting_run(cmd, *a, **kw):
         calls.append(list(cmd[1:]) if cmd[:1] == ["git"] else list(cmd))
@@ -17889,11 +17950,11 @@ def test_landed_as_keeps_its_patch_ids_on_disk():
     eq("...and the pass after that reads no log again", (pass_(), logs()), (truth(), []))
 
     # A FAILED READ IS NEVER STORED: the next pass asks git again and gets the real answer.
-    def failing_git(args, cwd=None, check=False):
+    def failing_git(args, cwd=None, check=False, **kw):
         calls.append(list(args))
         if args[:2] == ["log", "-p"]:
             return 128, "", "fatal: simulated"
-        return real_git(args, cwd=cwd, check=check)
+        return real_git(args, cwd=cwd, check=check, **kw)
     if os.path.exists(store_path):
         os.unlink(store_path)
     del calls[:]
@@ -19084,6 +19145,40 @@ def test_a_campaign_seat_is_visible_to_a_hook():
     ok("`doctor` reports the shadowed seat too, so it is visible at the moment somebody stops to "
        "look and not only at the moment it bites",
        "this checkout's config names campaign" in doc, doc[-700:])
+
+    # THE SCAN MUST NOT COST A PROCESS PER CAMPAIGN. It loaded the config once per campaign
+    # directory, two git subprocesses each, and with 2477 directories in one checkout `whoami`
+    # took 65 to 105 seconds: the SessionStart hook timed out and every session started with no
+    # greeting. 200 directories here, and a held seat in the LAST one, so the scan visits them all
+    # and the answer shows the shortcut did not change what it finds.
+    camps = os.path.join(cfg2.root, ".showrunner", "campaigns")
+    for i in range(200):
+        os.makedirs(os.path.join(camps, "filler-%03d" % i, "roles"), exist_ok=True)
+    subprocess.run([sys.executable, sr, "role", "claim", "campaign-lead", "--who", "me",
+                    "--session", "S-DEEP", "--pid", str(os.getpid())], cwd=cfg2.root,
+                   capture_output=True, text=True,
+                   env=dict(env2, SHOWRUNNER_CAMPAIGN="zz-last"))
+    loaded = config.load(cfg2.root)
+    spawned = []
+    _real_popen = subprocess.Popen
+
+    class _CountingPopen(_real_popen):
+        def __init__(self, *a, **kw):
+            spawned.append(a[0] if a else kw.get("args"))
+            super().__init__(*a, **kw)
+
+    subprocess.Popen = _CountingPopen
+    try:
+        deep = _R.shadowed_seat(loaded, "S-DEEP")
+        nobody = _R.shadowed_seat(loaded, "S-NOBODY")
+    finally:
+        subprocess.Popen = _real_popen
+    ok("a seat held in the last of 200 campaigns is still found, with its campaign and role",
+       deep is not None and deep[0] == "zz-last" and str(deep[1]).startswith("campaign-lead"),
+       deep)
+    eq("...and a session holding nothing anywhere is told nothing", nobody, None)
+    ok("...and scanning 200 campaigns twice starts at most 10 processes, not two git calls per "
+       "campaign (%d started)" % len(spawned), len(spawned) <= 10, spawned[:5])
 
 
 def test_many_agents_one_monorepo():
@@ -23240,6 +23335,223 @@ def test_integrated_via_asks_git_once_per_finding():
        [f.get("integrated_via") for f in new], [f.get("integrated_via") for f in old])
     eq("...half of them marked, through the first anchor",
        sorted(set(via(new).values()) - {None}), ["showrunner/anchor-00"])
+
+
+def test_reconcile_batches_its_ancestry_checks():
+    group("reconcile answers merged and empty for every Crawler in one ancestry walk, with the "
+          "per-record answer, and a failed walk marks nothing (#134)")
+    if not have("git"):
+        skip("the #134 ancestry group", "git is not installed")
+        return
+
+    # THE OLD PER-RECORD PATH, kept HERE as the reference and never in the product: exactly the
+    # git calls `is_merged` and `is_empty` made for one record before #134, asked raw.
+    def per_record(cfg, branch, base, base_sha):
+        exists = sh(["git", "rev-parse", "--verify", "--quiet", "refs/heads/%s" % branch],
+                    cfg.root, check=False).returncode == 0 if branch else False
+        if not exists:
+            return None, None
+        merged = sh(["git", "merge-base", "--is-ancestor", branch, base], cfg.root,
+                    check=False).returncode == 0
+        if not base_sha or sh(["git", "cat-file", "-e", "%s^{commit}" % base_sha], cfg.root,
+                              check=False).returncode != 0:
+            return merged, None
+        p = sh(["git", "rev-list", "--count", "%s..%s" % (base_sha, branch)], cfg.root,
+               check=False)
+        try:
+            ahead = int(p.stdout.strip()) if p.returncode == 0 else 0
+        except ValueError:
+            ahead = 0
+        return merged, ahead == 0
+
+    def counting(fn, *a, fail=None, **kw):
+        calls = []
+        real = campaign.git
+
+        def wrapped(args, *x, **y):
+            calls.append(list(args))
+            if fail and fail(list(args)):
+                return 1, "", "injected failure"
+            return real(args, *x, **y)
+        campaign.git = wrapped
+        try:
+            got = fn(*a, **kw)
+        finally:
+            campaign.git = real
+        return got, calls
+
+    cfg = make_repo()
+
+    def commit(cwd, name, msg):
+        with open(os.path.join(cwd, name), "w") as fh:
+            fh.write(msg + "\n")
+        sh(["git", "add", "-A"], cwd)
+        sh(["git", "commit", "-qm", msg], cwd)
+        return sh(["git", "rev-parse", "HEAD"], cwd).stdout.strip()
+
+    dead = DeadPid().pid
+    first = sh(["git", "rev-parse", "HEAD"], cfg.root).stdout.strip()
+    commit(cfg.root, "m1.txt", "main moves on")
+
+    def record(name, kind, start="main"):
+        br = "showrunner/%s" % name
+        wt = os.path.join(cfg.root, ".worktrees", name)
+        sc = os.path.join(cfg.scratch_root, name)
+        os.makedirs(sc, exist_ok=True)
+        sh(["git", "worktree", "add", "-q", "-b", br, wt, start], cfg.root)
+        bs = sh(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+        if kind not in ("empty", "equal"):
+            commit(wt, "%s.txt" % name, "work %s" % name)
+        if kind == "merged":
+            sh(["git", "merge", "-q", "--no-ff", "-m", "merge %s" % name, br], cfg.root)
+        elif kind == "squash":
+            sh(["git", "merge", "-q", "--squash", br], cfg.root)
+            sh(["git", "commit", "-qm", "squash %s" % name], cfg.root)
+        elif kind == "dirty":
+            with open(os.path.join(wt, "wip.txt"), "w") as fh:
+                fh.write("wip\n")
+        elif kind == "deleted":
+            sh(["git", "worktree", "remove", "--force", wt], cfg.root)
+            sh(["git", "branch", "-q", "-D", br], cfg.root)
+        elif kind == "behind":
+            # Reset BEHIND its recorded base: an ancestor of base_sha without being equal to it.
+            sh(["git", "reset", "-q", "--hard", first], wt)
+        elif kind == "orphan":
+            sh(["git", "checkout", "-q", "--orphan", "tmp-%s" % name], wt)
+            commit(wt, "o.txt", "unrelated history")
+            sh(["git", "branch", "-q", "-f", br, "HEAD"], wt)
+            sh(["git", "checkout", "-q", br], wt)
+        elif kind == "badbase":
+            bs = "f" * 40
+        elif kind == "nobase":
+            bs = None
+        campaign.record_spawn(cfg, {"crawler": "c-" + name, "leaf": name, "branch": br,
+                                    "worktree": wt, "scratch": sc, "base_sha": bs}, pid=dead)
+        return br
+
+    # A base_sha that is the OLDEST base: its unmerged branch puts the tip inside the walk and
+    # the base outside it (the base is the walk's boundary), which must answer False.
+    record("oldest", "unmerged", start=first)
+    for i, kind in enumerate(["merged", "unmerged", "empty", "deleted", "squash", "dirty",
+                              "equal", "behind", "orphan", "badbase", "nobase"]):
+        record("%s-%d" % (kind, i), kind)
+    # Spawned off ANOTHER Crawler's branch: empty against its own base, not merged into main.
+    record("stacked-empty", "empty", start="showrunner/unmerged-1")
+    commit(cfg.root, "m2.txt", "main moves again")
+    record("equal-late", "equal")
+
+    entries = campaign.load(cfg)["crawlers"]
+
+    def reference(base):
+        return {e["crawler"]: per_record(cfg, e["branch"], base, e.get("base_sha"))
+                for e in entries}
+
+    def got(findings):
+        return {f["crawler"]: (f["merged"], f["empty"]) for f in findings}
+
+    def strip(findings):
+        drop = {"alive", "session_health", "orphans", "model", "harness_detail"}
+        return [{k: v for k, v in f.items() if k not in drop} for f in findings]
+
+    ref = reference("main")
+    shapes = set(ref.values())
+    ok("the fixture has merged, unmerged, empty-and-merged, empty-not-merged and missing records",
+       {(True, False), (False, False), (True, True), (False, True), (None, None),
+        (False, None)} <= shapes, sorted(shapes, key=str))
+    new = campaign.reconcile(cfg, new_graph(cfg), "main", record=False)
+    eq("merged and empty match the per-record git calls for every record", got(new), ref)
+    # THE WHOLE FINDING, against reconcile with the walk answering nothing, which is the
+    # per-record path end to end.
+    real_anc = campaign.ancestry
+    campaign.ancestry = lambda *a, **k: {}
+    try:
+        old = campaign.reconcile(cfg, new_graph(cfg), "main", record=False)
+    finally:
+        campaign.ancestry = real_anc
+    eq("...and every other field of every finding is what the per-record path reports",
+       strip(new), strip(old))
+    by = {f["crawler"]: f for f in new}
+    ok("...the squash-landed record still reads landed, the dirty one dirty",
+       by["c-squash-4"]["content_in_base"] is True and by["c-dirty-5"]["tree"] == "dirty",
+       (by["c-squash-4"]["content_in_base"], by["c-dirty-5"]["tree"]))
+    # A BASE THAT DOES NOT RESOLVE, the unborn-base shape: the walk resolves no base, answers no
+    # pair, and every record gets the per-record answer.
+    for base in ("no-such-base", "HEAD", first):
+        eq("against base %s: the per-record answers" % base[:12],
+           got(campaign.reconcile(cfg, new_graph(cfg), base, record=False)), reference(base))
+
+    # THE WALK ITSELF, pair by pair, against `merge-base --is-ancestor`. The orphan is a tip
+    # only: bases with no common ancestor have no M, and that answers nothing (below).
+    names = [e["branch"] for e in entries] + ["main", first, "no-such", "f" * 40]
+    pairs = [(t, b) for t in names for b in names if "orphan" not in b]
+    ans = campaign.ancestry(cfg, pairs)
+    eq("bases on unrelated histories: no common ancestor, so ancestry answers None",
+       campaign.ancestry(cfg, [("main", "main"), ("main", "showrunner/orphan-8")]), None)
+    want = {}
+    for t, b in pairs:
+        r = sh(["git", "merge-base", "--is-ancestor", t, b], cfg.root, check=False).returncode
+        if r in (0, 1):
+            want[(t, b)] = r == 0
+    eq("ancestry answers exactly the pairs git can answer, each as --is-ancestor does", ans, want)
+    eq("...a name holding whitespace is left unanswered, not guessed",
+       campaign.ancestry(cfg, [("main extra", "main"), ("main", "main")]),
+       {("main", "main"): True})
+
+    # A FAILED CALL ANSWERS NOTHING. Each of the walk's three calls fails in turn; the
+    # per-record fallbacks are replaced by a sentinel, so any True/False is the batch's own.
+    calls_of = {"cat-file": lambda a: a[0] == "cat-file" and a[1].startswith("--batch"),
+                "merge-base --octopus": lambda a: a[:2] == ["merge-base", "--octopus"],
+                "rev-list --topo-order": lambda a: a[:2] == ["rev-list", "--topo-order"]}
+    real_m, real_e = campaign.is_merged, campaign.is_empty
+    for what, fail in calls_of.items():
+        r, _ = counting(campaign.ancestry, cfg, pairs, fail=fail)
+        eq("a failed %s: ancestry answers None" % what, r, None)
+        campaign.is_merged = lambda *a, **k: "asked"
+        campaign.is_empty = lambda *a, **k: "asked"
+        try:
+            fs, _ = counting(campaign.reconcile, cfg, new_graph(cfg), "main", record=False,
+                             fail=fail)
+        finally:
+            campaign.is_merged, campaign.is_empty = real_m, real_e
+        marked = {f["crawler"]: (f["merged"], f["empty"]) for f in fs
+                  if f["branch_exists"] and (f["merged"] != "asked" or f["empty"] != "asked")}
+        eq("...and reconcile marks no record merged or empty from it", marked, {})
+        fs, _ = counting(campaign.reconcile, cfg, new_graph(cfg), "main", record=False,
+                         fail=fail)
+        eq("...and with the per-record fallback, every answer is the reference", got(fs), ref)
+
+    # THE COST: the batched checks are O(1) git calls, not O(N).
+    # (landed_as's own incremental-cache check also runs `--is-ancestor`, between two SHAs; the
+    # per-record calls name the branch.)
+    def per_record_calls(calls):
+        return [c for c in calls if (c[:2] == ["merge-base", "--is-ancestor"]
+                                     and c[2].startswith("showrunner/"))
+                or c[:2] == ["cat-file", "-e"] or c[:2] == ["rev-list", "--count"]]
+
+    def batch_calls(calls):
+        return [c for c in calls if any(f(c) for f in calls_of.values())]
+
+    _, small = counting(campaign.reconcile, cfg, new_graph(cfg), "main", record=False)
+    for i in range(24):
+        record("more-%02d" % i, ["merged", "unmerged", "empty", "squash"][i % 4])
+    entries = campaign.load(cfg)["crawlers"]
+    fs, big = counting(campaign.reconcile, cfg, new_graph(cfg), "main", record=False)
+    eq("...still the per-record answers with %d records" % len(entries), got(fs),
+       reference("main"))
+    print("  INFO  %d records: %d git calls through campaign.git (%d records: %d)"
+          % (len(entries), len(big), len(entries) - 24, len(small)))
+    # The one left is the record whose base_sha does not resolve: the walk leaves it unanswered
+    # and is_empty asks it, the same one call at 14 records and at 38.
+    eq("the only per-record ancestry call is the unresolvable base_sha's (%d records)"
+       % len(entries), per_record_calls(big), [["cat-file", "-e", "f" * 40 + "^{commit}"]])
+    eq("...and it is the same at 14 records", per_record_calls(small), per_record_calls(big))
+    eq("...the walk is three calls with 14 records and with %d" % len(entries),
+       (len(batch_calls(small)), len(batch_calls(big))), (3, 3))
+    mbs = [tuple(c) for c in big if c[0] == "merge-base" and not c[1].startswith("--")]
+    eq("content_in_base and landed_as share one `merge-base` per branch", len(mbs), len(set(mbs)))
+    eq("landed_as resolves no ref the walk already resolved",
+       [c for c in big if c[:3] == ["rev-parse", "--verify", "--quiet"]
+        and c[3].startswith("showrunner/")], [])
 
 
 def test_gc_online_proves_a_squash_merged_pr_no_leaf_holds():
@@ -30179,7 +30491,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
@@ -30238,6 +30550,7 @@ def main():
                test_a_compacted_agent_is_told_what_it_forgot,
                test_reaching_for_the_wrong_thing_names_the_right_one,
                test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route,
+               test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner,
                test_only_guards_may_anchor_to_their_own_checkout,
                test_fail_open_is_counted_not_just_announced,
                test_stop_hook_heartbeat,

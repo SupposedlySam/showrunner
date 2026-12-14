@@ -753,8 +753,8 @@ def run(cmd, cwd=None, check=False, timeout=None, env=None, input=None):
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def git(args, cwd=None, check=False):
-    return run(["git"] + list(args), cwd=cwd, check=check)
+def git(args, cwd=None, check=False, input=None):
+    return run(["git"] + list(args), cwd=cwd, check=check, input=input)
 
 
 def repo_root(start=None):

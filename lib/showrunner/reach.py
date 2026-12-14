@@ -522,13 +522,28 @@ def advise(tool, tool_input, root=None, call=None):
     return out
 
 
+# THE VERB, NOT THE SUBSTRING. A message names a verb as `showrunner spawn`, and render swaps in
+# the full binary path so the line can be run as written. A blind replace also rewrote any
+# interpolated value ending in "showrunner": the worktree-read advice names the main checkout,
+# and `git -C /Users/me/dev/showrunner show ...` came out as `git -C /Users/me/dev//Users/me/dev/
+# showrunner/.showrunner_self/bin/showrunner show ...`. So the word counts only where it STARTS
+# a word: the start of the message, or after whitespace or a backtick. After `/`, `_`, `-` or
+# any other character it is the tail of a path or a name, and stays as written.
+_SR_VERB = re.compile(r"(?<![^\s`])showrunner ")
+
+
+def _render_verb(message, sr):
+    """`message` with each showrunner VERB named as the binary `sr`; untouched when sr is None."""
+    return _SR_VERB.sub(lambda _m: "%s " % sr, message) if sr else message
+
+
 def render(hits, sr=None):
     """The additionalContext string for a set of hits, or "" for none."""
     if not hits:
         return ""
     lines = []
     for _name, message in hits:
-        lines.append("▸ " + (message.replace("showrunner ", "%s " % sr) if sr else message))
+        lines.append("▸ " + _render_verb(message, sr))
     return ("showrunner: you reached for something this project has a mechanism for. Not a "
             "refusal — the call is proceeding.\n\n" + "\n\n".join(lines))
 

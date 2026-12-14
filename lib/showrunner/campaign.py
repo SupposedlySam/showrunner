@@ -271,6 +271,94 @@ def is_merged(cfg, branch, base, known=None):
     return rc == 0
 
 
+def ancestry(cfg, pairs, resolved=None):
+    """Is each `tip` an ancestor of (or equal to) its `base`? {(tip, base): bool}, in 3 git calls.
+
+    WHY (#134): `reconcile` asked `is_merged` and `is_empty` one git call or two per recorded
+    Crawler -- `merge-base --is-ancestor`, `cat-file -e`, `rev-list --count`. On this repo's own
+    campaign that was 285 of 465 subprocesses and more than half the wall time of a warm pass.
+    Both questions are "is this commit an ancestor of that one", so one walk answers all of them.
+
+    THE SAME ANSWER AS `git merge-base --is-ancestor tip base`, by construction:
+      1. `cat-file --batch-check` resolves every name as `<name>^{commit}`, the same DWIM and the
+         same peel the per-record calls do. A name that does not resolve is left UNANSWERED.
+      2. `merge-base --octopus` over the resolved bases gives M, a common ancestor of all of them.
+      3. `rev-list --topo-order --parents` over every tip and base, `^M`, is W: every commit some
+         of them reach that M does not. Children come before parents, so one pass carries "which
+         bases reach this commit" down every parent edge inside W.
+    Then: a tip outside W is reachable from M, so it is an ancestor of every base. A base outside
+    W can only be M itself, so a tip inside W is not its ancestor. Otherwise the walk decides.
+
+    A PAIR MISSING FROM THE MAP WAS NOT ANSWERED, and the caller asks it the per-record way.
+    None means a git call failed: it answered nothing, so it marks nothing merged and nothing
+    empty. Names holding whitespace never enter the batch (the protocol is one name per line).
+
+    `resolved`, when a dict, receives {name: commit sha} for every name the first call resolved.
+    """
+    pairs = [(t, b) for t, b in pairs if t and b]
+    names, seen = [], set()
+    for t, b in pairs:
+        for n in (t, b):
+            if n not in seen and not any(c.isspace() for c in n) and "\0" not in n:
+                seen.add(n)
+                names.append(n)
+    if not names:
+        return {}
+    rc, out, _ = git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], cwd=cfg.root,
+                     input="".join("%s^{commit}\n" % n for n in names))
+    lines = (out or "").splitlines()
+    if rc != 0 or len(lines) != len(names):
+        return None
+    sha = {}
+    for n, line in zip(names, lines):
+        parts = line.split(" ")
+        if len(parts) == 2 and parts[1] == "commit" and _is_sha(parts[0]):
+            sha[n] = parts[0]
+    if resolved is not None:
+        resolved.update(sha)
+    pairs = [(t, b) for t, b in pairs if t in sha and b in sha]
+    bases = sorted({sha[b] for _t, b in pairs})
+    if not bases:
+        return {}
+    if len(bases) == 1:
+        m = bases[0]
+    else:
+        rc, out, _ = git(["merge-base", "--octopus"] + bases, cwd=cfg.root)
+        m = ((out or "").split() or [""])[0]
+        if rc != 0 or not _is_sha(m):
+            return None
+    starts = sorted({sha[t] for t, _b in pairs} | set(bases))
+    rc, out, _ = git(["rev-list", "--topo-order", "--parents", "--stdin"], cwd=cfg.root,
+                     input="".join("%s\n" % x for x in starts) + "^%s\n" % m)
+    if rc != 0:
+        return None
+    order, parents = [], {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if not parts or not all(_is_sha(x) for x in parts):
+            return None
+        order.append(parts[0])
+        parents[parts[0]] = parts[1:]
+    bit = {b: 1 << i for i, b in enumerate(bases)}
+    reach = {}
+    for c in order:
+        r = reach.get(c, 0) | bit.get(c, 0)
+        reach[c] = r
+        for p in parents[c]:
+            if p in parents:
+                reach[p] = reach.get(p, 0) | r
+    ans = {}
+    for t, b in pairs:
+        tip, base = sha[t], sha[b]
+        if tip not in parents:
+            ans[(t, b)] = True
+        elif base not in parents:
+            ans[(t, b)] = False
+        else:
+            ans[(t, b)] = bool(reach[tip] & bit[base])
+    return ans
+
+
 def head_in_no_ref(cfg, tree):
     """Is this tree's HEAD commit reachable from NO ref? True / False / None.
 
@@ -307,7 +395,22 @@ def head_in_no_ref(cfg, tree):
     return not (out or "").strip()
 
 
-def content_in_base(cfg, branch, base, known=None):
+def _merge_base(cfg, base, branch, memo=None):
+    """`git merge-base base branch` as (rc, out), asked once per pass when `memo` is a dict.
+
+    `content_in_base` and `landed_as` both ask it for the same pair in one `reconcile` pass
+    (#134). The argv is identical, so the second asking can only repeat the first answer.
+    """
+    key = (base, branch)
+    if memo is not None and key in memo:
+        return memo[key]
+    rc, out, _ = git(["merge-base", base, branch], cwd=cfg.root)
+    if memo is not None:
+        memo[key] = (rc, out)
+    return rc, out
+
+
+def content_in_base(cfg, branch, base, known=None, mbs=None):
     """Does `base` already contain every byte this branch changed? True / False / None.
 
     THE SQUASH-MERGE HOLE (#79). `is_merged` asks about ANCESTRY, and a squash-merge deliberately
@@ -327,7 +430,7 @@ def content_in_base(cfg, branch, base, known=None):
     """
     if not branch or not branch_exists(cfg, branch, known):
         return None
-    rc, mb, _ = git(["merge-base", base, branch], cwd=cfg.root)
+    rc, mb = _merge_base(cfg, base, branch, mbs)
     if rc != 0 or not (mb or "").strip():
         return None
     rc, out, _ = git(["diff", "--name-only", mb.strip(), branch], cwd=cfg.root)
@@ -460,6 +563,12 @@ class LandedStore:
             good_t[(parts[0], parts[1])] = v
         self.ranges, self.tips = good_r, good_t
 
+    def seed(self, shas):
+        """Take {ref: commit sha} already resolved as `ref^{commit}` this pass (by `ancestry`)."""
+        for ref, sha in shas.items():
+            if _is_sha(sha):
+                self._bases.setdefault(ref, sha)
+
     def resolve(self, ref):
         """`ref` as a full commit SHA, once per pass. None: git could not answer."""
         if ref not in self._bases:
@@ -574,7 +683,7 @@ def _stored_range(cfg, store, mb, base_sha):
     return got[0]
 
 
-def landed_as(cfg, branch, base, known=None, cache=None, store=None):
+def landed_as(cfg, branch, base, known=None, cache=None, store=None, mbs=None):
     """Did this branch's WHOLE change land in `base` as one commit? {sha, subject} / False / None.
 
     THE GROUND `content_in_base` CANNOT SEE. That one compares base's CURRENT bytes with the
@@ -600,7 +709,7 @@ def landed_as(cfg, branch, base, known=None, cache=None, store=None):
     if not branch or not branch_exists(cfg, branch, known):
         return None
     try:
-        rc, mb, _ = git(["merge-base", base, branch], cwd=cfg.root)
+        rc, mb = _merge_base(cfg, base, branch, mbs)
         mb = (mb or "").strip()
         if rc != 0 or not mb:
             return None
@@ -1298,6 +1407,22 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
     _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass
     _store = LandedStore(cfg)   # ...and the same ids on disk, across passes (#128)
     _latest = latest_by_leaf(data.get("crawlers", []))
+    # ONE ANCESTRY WALK FOR THE WHOLE PASS (#134): `merged` is "is the branch an ancestor of
+    # base" and `empty` is "is it an ancestor of its recorded base_sha", and asking each per
+    # Crawler was over half the subprocesses of a warm pass. A pair the walk did not answer --
+    # or every pair, when a call in it failed -- is asked the per-record way below, so a failed
+    # batch marks nothing.
+    _anc, _mbs, _shas = {}, {}, {}
+    if deep:
+        _pairs = []
+        for entry in data.get("crawlers", []):
+            br = entry.get("branch") or ""
+            if br and branch_exists(cfg, br, known):
+                _pairs.append((br, base))
+                if entry.get("base_sha"):
+                    _pairs.append((br, entry["base_sha"]))
+        _anc = ancestry(cfg, _pairs, _shas) or {}
+        _store.seed(_shas)
     for entry in data.get("crawlers", []):
         wt = cfg.abspath(entry.get("worktree"))
         scratch = cfg.abspath(entry.get("scratch"))
@@ -1326,21 +1451,26 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
             continue
         f["scratch_files"] = []
         f["uncommitted"] = []
-        f["merged"] = is_merged(cfg, entry.get("branch") or "", base, known)
+        _br = entry.get("branch") or ""
+        f["merged"] = _anc.get((_br, base)) if f["branch_exists"] else None
+        if f["merged"] is None:
+            f["merged"] = is_merged(cfg, _br, base, known)
         # SEPARATE FACT, NOT FOLDED INTO `merged`. "its commits are ancestors of base" and "base
         # already has its bytes" are different statements, and an operator deciding whether to
         # delete a tree deserves to be told which one is true. Deep mode only: this is two more
         # git calls per Crawler, and the shallow path exists because that fan-out once put
         # `waiting` past a consumer's probe timeout.
         f["content_in_base"] = (True if f["merged"] else
-                                content_in_base(cfg, entry.get("branch") or "", base, known))
+                                content_in_base(cfg, _br, base, known, _mbs))
         # THE FOURTH GROUND, asked only when the cheaper two did not answer: a branch squash-merged
         # and then edited again on base. `_landed` keeps the `git log -p` to one per merge-base,
         # and `_store` to none at all while base has not moved since the last pass.
         f["landed_as"] = (None if f["merged"] or f["content_in_base"] is True else
-                          landed_as(cfg, entry.get("branch") or "", base, known, _landed,
-                                    _store))
-        f["empty"] = is_empty(cfg, entry.get("branch") or "", entry.get("base_sha"), known)
+                          landed_as(cfg, _br, base, known, _landed, _store, _mbs))
+        f["empty"] = (_anc.get((_br, entry.get("base_sha")))
+                      if f["branch_exists"] and entry.get("base_sha") else None)
+        if f["empty"] is None:
+            f["empty"] = is_empty(cfg, _br, entry.get("base_sha"), known)
         # What was DISPATCHED against what actually RAN. Imported here rather than at module
         # scope because dispatch imports campaign — the comparison lives with reconciliation,
         # which is where every other "recorded vs real" question in this file is answered.
