@@ -743,6 +743,8 @@ TARGETS = [
      r"(def discover\(cfg, findings, base\):\n)",
      "    return {i: ([], None) for i in range(len(findings))}\n"
      "def _neutered_discover(cfg, findings, base):\n"),
+    # ACCEPTED AS THIN: `via` has one reader, the gc row, and both worlds that reach it see the
+    # mutant — the branch found locally and the branch only the record names.
     ("a carried proof that does not name its branch", "prproof._judge",
      "lib/showrunner/prproof.py",
      r"(                                  \"how\": how, \"via\": via\}\n)",
@@ -751,6 +753,8 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(def _pr_line\(pr, base\):\n)",
      "    pr = dict(pr, via=None, how=None)\n"),
+    # ACCEPTED AS THIN: a leaf with no branch is one shape with one refusal, and the stub
+    # (answer success, record nothing) differs from it only in the exit status and message.
     ("carry records a leaf with no branch", "campaign.carry", "lib/showrunner/campaign.py",
      r"(        branch = \(entry or \{\}\)\.get\(\"branch\"\)\n)",
      "        if not branch:\n            return \"carried nothing\"\n"),
@@ -758,6 +762,7 @@ TARGETS = [
      "lib/showrunner/campaign.py",
      r"(                           cwd=cfg\.root\)\[0\] == 0\)\n)",
      "        into_ok = True\n"),
+    # ACCEPTED AS THIN: one shape, seen twice — the refusal itself and the record left unwritten.
     ("carry accepts the leaf's own branch", "campaign.carry", "lib/showrunner/campaign.py",
      r"(        own = into == branch\n)",
      "        own = False\n"),
