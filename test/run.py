@@ -9728,6 +9728,35 @@ def test_doctor_bounds_what_scales_with_the_worktrees():
     ok("...after walking PART of the tree, so the deadline is checked as it goes",
        2 < ticks[0] < 9, ticks[0])
 
+    # ONE FLAT DIRECTORY IS ONE STEP OF THE WALK (#138), so a check between directories never
+    # fires inside it: 200 files, a clock that advances one second per reading, a deadline at 5.
+    flat = tmpdir("flat")
+    for i in range(200):
+        with open(os.path.join(flat, "f%03d.bin" % i), "wb") as fh:
+            fh.write(b"z" * 10)
+    ticks[0] = 0
+    campaign._clock = fake_clock
+    try:
+        got = campaign.measure_tree(flat, 5.5)
+    finally:
+        campaign._clock = real_clock
+    eq("a single directory that outlives the deadline answers None, over_budget — never the "
+       "partial total", got, (None, campaign.SIZE_OVER_BUDGET))
+    ok("...and stops partway through its files, so the deadline is checked per file",
+       ticks[0] < 20, ticks[0])
+    ticks[0] = 0
+    campaign._clock = fake_clock
+    try:
+        via_gc = campaign.tree_bytes(flat, 5.5)
+    finally:
+        campaign._clock = real_clock
+    eq("...and tree_bytes, what gc sizes a tree with, answers None for it (printed `?`), not "
+       "a number smaller than the tree", via_gc, None)
+    ok("...having read the clock between files of the one directory, not just once before it",
+       3 < ticks[0] < 20, ticks[0])
+    eq("the pair: the same directory with time to spare measures exactly",
+       campaign.measure_tree(flat, campaign._clock() + 60), (2000, None))
+
     # DOCTOR, IN A SUBPROCESS, so its real stdout is a pipe — the case that lost every line.
     cfg = make_repo()
     tree = os.path.join(cfg.worktree_root, "t1")
@@ -18126,6 +18155,130 @@ def test_snapshot_keeps_the_patch_id_cache_and_no_record():
     eq("...reading NO `git log -p`", logs, [])
     eq("...and changing nothing under .showrunner/ at all", changed, [])
 
+def test_landed_cache_keeps_both_bases():
+    group("the patch-id cache keeps each base's own entries (#138): a gc on origin/HEAD and a "
+          "reconcile on HEAD, alternating while the two differ, read no `git log -p` once warm")
+    if not have("git"):
+        skip("the two-base landed cache group", "git is not installed")
+        return
+    cfg, leaves = _landed_cache_fixture()
+    store_path = campaign.LandedStore(cfg).path
+    calls = []
+    real_git = campaign.git
+
+    def counting_git(args, cwd=None, check=False, **kw):
+        calls.append(list(args))
+        return real_git(args, cwd=cwd, check=check, **kw)
+
+    def pass_(base):
+        del calls[:]
+        campaign.git = counting_git
+        try:
+            fs = campaign.reconcile(cfg, new_graph(cfg), base, record=False)
+        finally:
+            campaign.git = real_git
+        return ({f["leaf"]: (f.get("landed_as") or {}).get("sha", f.get("landed_as"))
+                 for f in fs}, [c[-1] for c in calls if c[:2] == ["log", "-p"]])
+
+    def truth(base):
+        return {lid: (campaign.landed_as(cfg, rec["branch"], base) or {}).get("sha", False)
+                for lid, rec in leaves.items()}
+
+    def commit_main(msg):
+        sh(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty",
+            "-m", msg], cfg.root)
+
+    # origin/main is where work lands; local main is one commit ahead of it, so the two bases
+    # resolve to DIFFERENT SHAs and each pass keys its ranges by its own.
+    sh(["git", "update-ref", "refs/remotes/origin/main", "main"], cfg.root)
+    commit_main("local, not pushed")
+    want_o, want_h = truth("origin/main"), truth("main")
+    eq("the fixture holds: both bases see the two landings", sorted(v is not False
+       for v in want_o.values()), [False, False, True, True])
+
+    def alternate():
+        out = []
+        for base in ("main", "origin/main", "main", "origin/main", "main", "origin/main"):
+            got, logs = pass_(base)
+            out.append((base, got == (want_h if base == "main" else want_o), len(logs)))
+        return out
+
+    if os.path.exists(store_path):
+        os.unlink(store_path)
+    seen = alternate()
+    eq("every alternating pass answers what no cache answers", [r[1] for r in seen],
+       [True] * 6)
+    ok("...the first pass on each base reads its log (the pair: the counter can see one)",
+       seen[0][2] > 0 and seen[1][2] > 0, seen)
+    eq("...and once each base has run once, no pass on either reads `git log -p`",
+       [r[2] for r in seen[2:]], [0, 0, 0, 0])
+    def kept_file():
+        # A FILE THE SAVE NEVER WROTE IS AN EMPTY ONE HERE, so the assertions below fail on it
+        # rather than raise and take the rest of the group with them.
+        try:
+            with open(store_path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    kept = kept_file()
+    eq("...because the file holds one slot per base, each naming what its last pass used",
+       sorted(p["base"] for p in kept.get("passes", [])), ["main", "origin/main"])
+
+    # THE PAIR: the same alternation with one slot is the defect -- each base evicts the other.
+    real_kept = campaign.LANDED_BASES_KEPT
+    campaign.LANDED_BASES_KEPT = 1
+    try:
+        one = alternate()
+    finally:
+        campaign.LANDED_BASES_KEPT = real_kept
+    ok("with one slot, the same alternation re-reads a log on every pass after the first",
+       all(r[2] > 0 for r in one[1:]), one)
+
+    # A BASE THAT MOVES REPLACES ITS OWN SLOT: the old SHA's ranges go, the other base's stay.
+    alternate()
+    old = sh(["git", "rev-parse", "main"], cfg.root).stdout.strip()
+    commit_main("main moves on")
+    got, logs = pass_("main")
+    eq("after main moves, its pass answers what no cache answers", got, truth("main"))
+    got, logs = pass_("origin/main")
+    eq("...and origin/main, which did not move, still reads no log", (got, logs), (want_o, []))
+    kept = kept_file()
+    eq("...and no range in the file ends at main's old SHA",
+       [k for k in kept.get("ranges", []) if k.split()[1] == old], [])
+
+    # BOUNDED: naming more bases than LANDED_BASES_KEPT keeps only the most recent slots.
+    for i in range(campaign.LANDED_BASES_KEPT + 1):
+        sh(["git", "update-ref", "refs/heads/base-%d" % i, "main~%d" % i], cfg.root)
+        pass_("base-%d" % i)
+    kept = kept_file()
+    eq("naming %d more bases keeps only the %d most recent slots"
+       % (campaign.LANDED_BASES_KEPT + 1, campaign.LANDED_BASES_KEPT),
+       [p["base"] for p in kept.get("passes", [])],
+       ["base-%d" % i for i in range(campaign.LANDED_BASES_KEPT, 0, -1)])
+    slots = set()
+    for p in kept.get("passes", []):
+        slots |= set(p["ranges"])
+    eq("...and every range in the file is named by a surviving slot", sorted(kept.get("ranges", [])),
+       sorted(slots))
+
+    # A SLOT THAT DOES NOT VALIDATE MAKES THE WHOLE FILE A MISS, like any other bad entry.
+    ok("...and there is a slot to corrupt", bool(kept.get("passes")), kept)
+    if kept.get("passes"):
+        kept["passes"][0]["ranges"].append("not a key")
+        with open(store_path, "w") as fh:
+            json.dump(kept, fh)
+        got, logs = pass_("base-1")
+        ok("a file whose slot list does not validate is recomputed, with the right answers",
+           got == truth("base-1") and logs, logs)
+        redone = kept_file()
+        eq("...and rewritten whole: no slot in the new file carries the bad key, and only the "
+           "base that ran has a slot",
+           ([p["base"] for p in redone.get("passes", [])],
+            [p["base"] for p in redone.get("passes", []) if "not a key" in p.get("ranges", [])]),
+           (["base-1"], []))
+
+
 def test_content_in_base_reads_the_names_git_would_quote():
     group("content_in_base reads a non-ASCII, newline or glob-character path as that path, so "
           "unintegrated work is never reported as already in the base (#137)")
@@ -23485,7 +23638,10 @@ def test_integrated_via_asks_git_once_per_finding():
     calls = counting(campaign._integrated_via_leaf, cfg, findings)
     eq("a finding whose ref vanished is not marked", "integrated_via" in findings[1], False)
     eq("...and the finding after it is still judged", via(findings)["c-both"], "showrunner/a1")
-    eq("...one query was asked for each", len(calls), 2)
+    # Since #138 one walk answers both: cat-file and rev-list (one anchor, so no octopus
+    # merge-base). The vanished branch does not resolve, so no answered pair names it.
+    eq("...one walk answered both", [c[:2] for c in calls],
+       [["cat-file", "--batch-check=%(objectname) %(objecttype)"], ["rev-list", "--topo-order"]])
     # AN ANCHOR THAT VANISHED answers no match through it, exactly as the pair loop's failed query.
     findings = [{"crawler": "c-a1", "branch": "showrunner/no-such", "branch_exists": True,
                  "merged": True},
@@ -23515,6 +23671,135 @@ def test_integrated_via_asks_git_once_per_finding():
        [f.get("integrated_via") for f in new], [f.get("integrated_via") for f in old])
     eq("...half of them marked, through the first anchor",
        sorted(set(via(new).values()) - {None}), ["showrunner/anchor-00"])
+
+
+def test_integrated_via_is_one_walk_for_every_finding():
+    group("_integrated_via_leaf answers every finding from one ancestry walk, with the pair "
+          "loop's exact answer (#138)")
+    if not have("git"):
+        skip("the #138 via group", "git is not installed")
+        return
+    import random
+
+    # THE REFERENCE, kept here and never in the product: the pair loop, one
+    # `merge-base --is-ancestor` per (finding, anchor) until one says yes.
+    def pair_loop(cfg, findings):
+        anchors = [f for f in findings
+                   if f.get("branch") and f.get("branch_exists")
+                   and (f.get("merged") or f.get("content_in_base") is True
+                        or f.get("landed_as") or f.get("integrated_pr"))]
+        for f in findings:
+            if (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                    or f.get("integrated_via") or f.get("integrated_pr")
+                    or not f.get("branch_exists")):
+                continue
+            for a in anchors:
+                if a["branch"] == f.get("branch"):
+                    continue
+                rc, _, _ = campaign.git(["merge-base", "--is-ancestor", f["branch"],
+                                         "refs/heads/" + a["branch"]], cwd=cfg.root)
+                if rc == 0:
+                    f["integrated_via"] = {"crawler": a.get("crawler"), "branch": a["branch"],
+                                           "merged": bool(a.get("merged")),
+                                           "landed_as": a.get("landed_as") or None,
+                                           "pr": a.get("integrated_pr")}
+                    break
+
+    def counting(fn, cfg, findings, fail=None):
+        calls = []
+        real = campaign.git
+
+        def wrapped(args, *a, **kw):
+            calls.append(list(args))
+            if fail and fail(args):
+                return 128, "", "fatal: simulated"
+            return real(args, *a, **kw)
+        campaign.git = wrapped
+        try:
+            fn(cfg, findings)
+        finally:
+            campaign.git = real
+        return calls
+
+    # A RANDOM HISTORY: branches cut from main at different points, stacked on each other, some
+    # merged back into main, some carrying a merge of their own. Seeded, so a failure replays.
+    rng = random.Random(138)
+    cfg = make_repo()
+
+    def commit(msg):
+        sh(["git", "commit", "-q", "--allow-empty", "-m", msg], cfg.root)
+
+    branches = []
+    for i in range(30):
+        start = rng.choice(["main"] + branches) if branches else "main"
+        name = "showrunner/b%02d" % i
+        sh(["git", "checkout", "-q", "-b", name, start], cfg.root)
+        for j in range(rng.randint(0, 3)):
+            commit("%s %d" % (name, j))
+        if branches and rng.random() < 0.2:
+            sh(["git", "merge", "-q", "--no-ff", "--no-edit", rng.choice(branches)], cfg.root)
+        branches.append(name)
+        sh(["git", "checkout", "-q", "main"], cfg.root)
+        commit("main %d" % i)
+        if rng.random() < 0.3:
+            sh(["git", "merge", "-q", "--no-ff", "--no-edit", name], cfg.root)
+    # A branch whose name is a prefix of another's, and a record whose branch was deleted.
+    sh(["git", "branch", "showrunner/b0", "main~5"], cfg.root)
+    branches.append("showrunner/b0")
+    grounds = [{"merged": True}, {"content_in_base": True}, {"landed_as": {"sha": "x"}},
+               {"integrated_pr": {"number": 9}}, {"content_in_base": False}, {}]
+
+    def world(seed):
+        r = random.Random(seed)
+        out = []
+        for i, br in enumerate(branches + ["showrunner/never-existed"]):
+            for k in range(r.choice([1, 1, 2])):
+                f = {"crawler": "c%d-%d" % (i, k), "branch": br, "branch_exists": True}
+                f.update(r.choice(grounds))
+                out.append(f)
+        r.shuffle(out)
+        return out
+
+    agree, marked, worst = 0, 0, 0
+    for seed in range(12):
+        new, old = world(seed), world(seed)
+        calls = counting(campaign._integrated_via_leaf, cfg, new)
+        pair_loop(cfg, old)
+        if [f.get("integrated_via") for f in new] == [f.get("integrated_via") for f in old]:
+            agree += 1
+        marked += sum(1 for f in new if f.get("integrated_via"))
+        worst = max(worst, len(calls))
+    eq("12 random worlds: every integrated_via record equals the pair loop's", agree, 12)
+    ok("...and the worlds exercise it: findings were marked (%d)" % marked, marked > 20, marked)
+    # One finding's branch never existed: the walk leaves it unresolved, which answers it.
+    ok("...and each world cost at most 3 git calls, whatever its size (worst %d)" % worst,
+       worst <= 3, worst)
+
+    # A FAILED WALK MARKS NOTHING BY ITSELF: every finding is asked the per-finding way, and the
+    # answer is still the pair loop's.
+    for label, fail in (("the resolve", lambda a: a[:1] == ["cat-file"]),
+                        ("the octopus merge-base", lambda a: a[:2] == ["merge-base", "--octopus"]),
+                        ("the walk", lambda a: a[:1] == ["rev-list"])):
+        new, old = world(99), world(99)
+        calls = counting(campaign._integrated_via_leaf, cfg, new, fail)
+        pair_loop(cfg, old)
+        eq("when %s fails, the answer is still the pair loop's" % label,
+           [f.get("integrated_via") for f in new], [f.get("integrated_via") for f in old])
+        ok("...because each finding was asked on its own",
+           sum(1 for c in calls if c[:2] == ["for-each-ref", "--contains"]) > 3,
+           [c[:2] for c in calls])
+
+    # AND WHEN THE FALLBACK FAILS TOO, nothing is marked: neither path's failure is an answer.
+    # The pair: the same world, unfailed, marks findings, so the empty result is not vacuous.
+    new = world(99)
+    counting(campaign._integrated_via_leaf, cfg, new,
+             lambda a: a[:1] == ["rev-list"] or a[:2] == ["for-each-ref", "--contains"])
+    marked_ok = world(99)
+    campaign._integrated_via_leaf(cfg, marked_ok)
+    ok("the pair: the unfailed world marks findings",
+       any(f.get("integrated_via") for f in marked_ok), len(marked_ok))
+    eq("with the walk AND every containment query failing, no finding is marked",
+       [f["branch"] for f in new if f.get("integrated_via")], [])
 
 
 def test_reconcile_batches_its_ancestry_checks():
@@ -23933,8 +24218,15 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
        len(quiet(calls)), fallback)
     eq("...and one cat-file answers all the others", len(lookups(calls)), 1)
     cold_names = len(names(calls))
-    with open(store_path) as fh:
-        disk = json.load(fh)
+    def on_disk():
+        # A SAVE THAT WROTE NOTHING is an empty file here, so the checks fail rather than raise.
+        try:
+            with open(store_path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    disk = on_disk()
     ok("the lists are on disk under `names`, keyed by merge-base and tip SHAs",
        disk.get("names") and all(len(k.split()) == 2 and all(len(x) == 40 for x in k.split())
                                  for k in disk["names"]), sorted(disk.get("names") or {}))
@@ -23952,16 +24244,18 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
     eq("...and a fresh store reads that list back", campaign.LandedStore(cfg).changed(*k),
        ["x.txt"])
     campaign.reconcile(cfg, new_graph(cfg), "main", record=False)
-    with open(store_path) as fh:
-        disk = json.load(fh)
+    disk = on_disk()
     # A POISONED LIST IS READ: the cache is the answer, so a wrong entry shows (and a signature
     # change drops it). Every list emptied reads None for every batched branch.
-    poison = dict(disk, names={k: ["nothing-here.txt"] for k in disk["names"]})
-    with open(store_path, "w") as fh:
-        json.dump(poison, fh)
-    pois = got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False))
+    if disk.get("names"):
+        poison = dict(disk, names={k: ["nothing-here.txt"] for k in disk["names"]})
+        with open(store_path, "w") as fh:
+            json.dump(poison, fh)
+        pois = got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False))
+    else:
+        pois = {}     # nothing on disk to poison: the pair below fails rather than raises
     ok("the pair: a cached list is what the batch compares (a poisoned one reads True)",
-       pois["c-plain"] is True, pois)
+       pois.get("c-plain") is True, pois)
     sh(["git", "config", "diff.renameLimit", "77"], cfg.root)
     eq("...and a diff config change invalidates every cached list",
        got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False)), ref)
@@ -31008,7 +31302,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
