@@ -757,6 +757,26 @@ def git(args, cwd=None, check=False, input=None):
     return run(["git"] + list(args), cwd=cwd, check=check, input=input)
 
 
+def git_names(args, cwd=None):
+    """A git command that lists paths with `-z`, as (rc, [path, ...]); [] unless rc is 0.
+
+    EVERY PATH AS GIT STORED IT (#137). Without `-z`, git's default core.quotePath C-quotes a
+    non-ASCII name (`"\\303\\251t\\303\\251.txt"` for `été.txt`), so the spelling read back
+    matches no path, no prefix and no pathspec. Read as bytes and decoded with os.fsdecode, so a
+    name that is not UTF-8 survives as surrogate escapes and goes back to git unchanged when it
+    is passed as an argument, where `run`'s text decoding would raise on it.
+    """
+    if cwd is not None and not os.path.isdir(cwd):
+        return 127, []
+    try:
+        proc = subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True)
+    except OSError:
+        return 127, []
+    if proc.returncode != 0:
+        return proc.returncode, []
+    return 0, [os.fsdecode(n) for n in proc.stdout.split(b"\0") if n]
+
+
 def repo_root(start=None):
     """The top level of the git work tree containing `start`."""
     rc, out, _ = git(["rev-parse", "--show-toplevel"], cwd=start or os.getcwd())

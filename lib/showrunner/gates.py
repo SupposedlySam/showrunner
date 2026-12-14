@@ -29,7 +29,7 @@ import os
 import re
 import time
 
-from .util import Refused, die, git, now, rel, resolve_from_caller, run
+from .util import Refused, die, git, git_names, now, rel, resolve_from_caller, run
 
 DEFAULT_FAILURE_PATTERN = (
     r"^(?:FAILED|FAIL|ERROR|E\s)\b.*|"
@@ -571,15 +571,15 @@ def crawler_touched(cfg, branch, base):
     if rc != 0:
         die("cannot find a merge base between %s and %s" % (base, branch), code=2)
     mb = out.strip()
-    rc, out, _ = git(["diff", "--name-only", "%s..%s" % (mb, branch)], cwd=cfg.root)
+    rc, out = git_names(["diff", "--name-only", "-z", "%s..%s" % (mb, branch)], cwd=cfg.root)
     if rc != 0:
         die("cannot diff %s..%s" % (mb, branch), code=2)
-    return {l for l in out.splitlines() if l.strip()}
+    return set(out)
 
 
 def staged_files(cfg):
-    rc, out, _ = git(["diff", "--cached", "--name-only"], cwd=cfg.root)
-    return {l for l in out.splitlines() if l.strip()} if rc == 0 else set()
+    rc, out = git_names(["diff", "--cached", "--name-only", "-z"], cwd=cfg.root)
+    return set(out) if rc == 0 else set()
 
 
 def declare_integration(cfg, entries, base="HEAD"):

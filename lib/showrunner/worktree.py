@@ -44,7 +44,7 @@ import json
 import os
 import shutil
 
-from .util import die, eprint, git, now, rel, run, slug
+from .util import die, eprint, git, git_names, now, rel, slug
 
 MARKER = "showrunner-injected"
 
@@ -1067,9 +1067,9 @@ def harness_gap(cfg, worktree_path=None):
     if not present:
         return None
     tracked = set()
-    rc, out, _ = run(["git", "ls-files"], cwd=cfg.root)
+    rc, files = git_names(["ls-files", "-z"], cwd=cfg.root)
     if rc == 0:
-        tracked = {line.split("/")[0] for line in out.splitlines() if line.strip()}
+        tracked = {f.split("/")[0] for f in files}
     missing = [d for d in present if d not in tracked]
     if not missing:
         return None

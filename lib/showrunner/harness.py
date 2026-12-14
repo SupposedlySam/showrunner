@@ -69,7 +69,7 @@ import os
 import shutil
 import subprocess
 
-from .util import run
+from .util import git_names, run
 
 KNOWN_HARNESS_DIRS = (".game_loop", ".loop")
 HOOK_REGISTRATION = ".claude/settings.json"
@@ -175,8 +175,8 @@ def _copy_excluding_runtime(src, dst, globs):
 
 
 def tracked_top_levels(cfg):
-    rc, out, _ = run(["git", "ls-files"], cwd=cfg.root)
-    return {l.split("/")[0] for l in out.splitlines() if l.strip()} if rc == 0 else set()
+    rc, files = git_names(["ls-files", "-z"], cwd=cfg.root)
+    return {f.split("/")[0] for f in files} if rc == 0 else set()
 
 
 # ------------------------------------------------------------------- provisioning

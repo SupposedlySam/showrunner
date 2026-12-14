@@ -28,6 +28,8 @@ import re
 import shlex
 import subprocess
 
+from .util import git_names
+
 # THE ONE PLACE THE ACCEPTED RANGE IS NAMED: each accepted (major, minor) and its lowest patch.
 # 0.7.2 is the first release with `changes`, `rounds` and the `feature_unknown`/`damaged` fields
 # the gate and the wake read. 0.8.0 changed only who may give a verdict (galley DESIGN D50), and
@@ -275,11 +277,8 @@ def gate_next(cfg, leaf, cause, branch=None, base=None, crawler=None, tree=None)
 # ------------------------------------------------------------------ integrate gate
 
 def _branch_files(cfg, base, branch, cwd):
-    p = subprocess.run(["git", "diff", "--name-only", "%s...%s" % (base, branch)],
-                       capture_output=True, text=True, cwd=cwd)
-    if p.returncode != 0:
-        return None
-    return [l for l in p.stdout.splitlines() if l.strip()]
+    rc, files = git_names(["diff", "--name-only", "-z", "%s...%s" % (base, branch)], cwd=cwd)
+    return files if rc == 0 else None
 
 
 def touches_ui(cfg, files):
