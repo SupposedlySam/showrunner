@@ -83,7 +83,8 @@ names filenames is a plausible string, which is the one thing a model produces f
 several live grants cover the same act, the newest is spent and the older ones stay armed. A
 command that needs several grants spends them all or none. The one standing alternative for an
 outward `gh` write is a rule, not a hatch: `gh_standing_writes`, a per-repo list in the
-protected config, described with the guard below. None of them have an env-var override, because an advertised bypass
+protected config, described with the guard below. A recursive delete under a mandate has the
+same kind of rule, `rm_rf_standing_roots`, also described below. None of them have an env-var override, because an advertised bypass
 is a bypass.
 
 **And a brief is not a human** (game_loop#68). Every Crawler here is dispatched by a document
@@ -311,21 +312,21 @@ re-reading everything: the assumptions above cite `guard-writes-impl.sh`, `verif
 cannot have moved. That is the difference between a check being satisfied and a check being
 skipped, and it is worth writing down because the skip is the tempting one.
 
-<!-- game_loop-verified: 556c51a3 — payload digest. THIS is the gated value, and it moves only
+<!-- game_loop-verified: c28c43be — payload digest. THIS is the gated value, and it moves only
      when the claims below have been re-read against that payload. It is not a claim about what
      is installed now; `.game_loop/VERSION` answers that and is not prose. -->
 
 
 - The commit gate resolves **per target tree** — the resolution lands in `commit_root`, and the
   no-harness branch then carries it in `_gl_unharnessed` — and denies in two cases: when that
-  tree carries no harness (`guard-writes-impl.sh:1897`, where the `undetermined:` resolution
+  tree carries no harness (`guard-writes-impl.sh:1922`, where the `undetermined:` resolution
   becomes `_gl_unharnessed`), and
   when the target is built from a **shell variable** so the gate cannot resolve it without
-  executing it (line 1878, the deny saying the target `is built from a variable`). The second is newer than the first — it used to pass silently,
+  executing it (line 1903, the deny saying the target `is built from a variable`). The second is newer than the first — it used to pass silently,
   which is the default shape under fan-out.
 - A **FOURTH** denial, newest of all and the only one keyed on a *mandate* rather than on a
   path: a Bash `rm` carrying BOTH recursive and force, while a mandate is active and not parked
-  (`guard-writes-impl.sh:1209`, the deny on `recursive+force`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
+  (`guard-writes-impl.sh:1227`, the deny on `recursive+force`); a cleared mandate does not count. The reasoning is not about the delete — it is that an
   interactive approval is the one hazard in an unattended run that fails SILENT: no timeout, no
   log line, and the watchdog cannot answer it because a run blocked on a prompt is not idle.
   Both flags are required, in any spelling (`-rf`, `-r -f`, `--recursive --force`), and the
@@ -334,18 +335,31 @@ skipped, and it is worth writing down because the skip is the tempting one.
   such delete, logged with the command, and it must be its own call: the gate fires before any
   part of a command runs, so authorize-then-rm in one line is refused whole.
 
+  The standing form needs no hatch: `rm_rf_standing_roots`, a list of directories in
+  `config.local.json` or the machine-wide config, whose layers add up. A delete runs when EVERY
+  target lies at or inside one root, and is logged as `standing_rmrf` with each target and the
+  root that covered it. A target is judged from its text, so anything the shell computes (a dollar
+  sign, a backtick, a brace, `~user`, a relative path after a cd in the same command, a parent
+  step after a glob) is never covered and goes to the hatch. A root that could reach the
+  filesystem root, the home directory, the project root, `.git` or the game_loop home refuses the
+  whole key. The refusal lists each
+  target as covered or `NOT COVERED` and names the key; `game_loop status` shows the roots, or why
+  they were refused. The reader is `rmrf_door` in `_gl_impl.py`, which the guard calls. It sees
+  what this gate sees and no more: `find -delete`, `xargs rm -rf`, a delete in a script or an
+  inline program, and MCP tools are not gated.
+
   **This bullet exists because the enumeration above was wrong the moment the harness moved.**
   It read "denies in two cases" plus "a third" against a payload that had grown a fourth, and
   the payload stamp is what caught it — not a reader noticing. An enumeration is complete on the
   day it is written.
 
 - A **third** denial, newer than both and not on the commit path at all: a Write or Edit to
-  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 731).
+  `config.json`, `INVARIANTS.md` or `verify.yaml` **when the file already exists** (line 732).
   The discriminator is existence, so seeding an absent one is provisioning and passes —
   verified here in a real tree by moving the file aside and re-running the same payload, since
   an orchestrator that provisions worktrees is the party that breaks if that arm is wrong.
   It **now also covers `config.local.json`, and that one is denied whether or not it exists**
-  (line 737, `THE LOCAL OVERRIDE`) —
+  (line 738, `THE LOCAL OVERRIDE`) —
   nothing seeds it, so creating one is the same act as editing one. Written down because the
   sentence here said the opposite for exactly one commit: showrunner found that file merged
   into the same policy with UNION semantics on the trust lists, reported it upstream rather
@@ -361,7 +375,7 @@ skipped, and it is worth writing down because the skip is the tempting one.
   calls, so showrunner writing that file into a worktree from its own process is unaffected.
   Verified here, same path both ways — the orchestrator's write lands, the session's is denied.
 - A **fifth** denial, and the one that reaches into showrunner's own tree: a Write, Edit or shell
-  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:836`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3056
+  write — including an inline interpreter program's write call — to the script `watchdog.waiting_probe` names (`guard-writes-impl.sh:837`, the deny calling it the `WATCHDOG'S OFF SWITCH`, and line 3081
   for the shell path). Here that is `.showrunner/hooks/waiting-probe.sh`. The guard resolves the
   script from the config value rather than by name, and refuses it because a probe that exits 0
   tells the watchdog the run is waiting, so a session that edits it decides when its own idle
@@ -375,15 +389,15 @@ skipped, and it is worth writing down because the skip is the tempting one.
   suite's `waiting` group instead.
 - A **sixth** denial, and the only one a project has to switch on: a write matching a
   `require_read` rule's globs, when the file that rule names has not been read since the
-  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:924`) and
-  shell writes (line 3043), both calling `require_read_gate` — and hands the targets the guard
+  human's last message. It sits on both paths — Write/Edit (`guard-writes-impl.sh:925`) and
+  shell writes (line 3068), both calling `require_read_gate` — and hands the targets the guard
   already resolved to `game_loop readcheck`, so there is one parser of where a command writes.
   It costs nothing unconfigured and fails open on any error. This repo configures no
   `require_read` rule, so nothing here is refused by it.
 - An **outward `gh` write** — an issue or PR write, a release, repo or gist write, or a gh api
   call whose sent method is a write — is judged piece by piece: `gh_door` returns EVERY outward
-  piece of a chained command with the repo it targets (line 2383), and the command runs only when
-  each one is covered (line 2422, `EVERY write in the command must be covered`). A piece is one at
+  piece of a chained command with the repo it targets (line 2408), and the command runs only when
+  each one is covered (line 2447, `EVERY write in the command must be covered`). A piece is one at
   command position, or one a python, node, ruby or perl program in the command starts (a here-doc,
   -c or -e program, read by `interpreter_spawns`), judged the same way and named by the call
   that starts it: one act per call site, so a call inside a loop spends one grant for every pass.
@@ -399,13 +413,13 @@ skipped, and it is worth writing down because the skip is the tempting one.
   method but POST, PUT or PATCH; a key with any invalid entry is refused whole. Every uncovered
   piece needs its own `authorize` grant, and the command spends them all or none. A standing
   write is logged as `standing_gh_write` with the repo, the grant and how the repo was read
-  (line 2459).
+  (line 2484).
 - The edited-file set is scoped to the **session**, not the tree — one session is one session
-  however many trees it touches. (`EDITED_F` at line 361.)
+  however many trees it touches. (`EDITED_F` at line 362.)
 - The blast-radius check is a **warning, never a denial** — `blast_note` reaches `commit_note`
-  and nothing else (`blast_note` assigned at 2025, consumed at 3586) — and is silent when the
-  session's edited set is empty, which is no evidence rather than a clean bill (line 2042,
-  `nothing observed at all`, with the set's design stated at 471, `BEFORE the write lands`).
+  and nothing else (`blast_note` assigned at 2050, consumed at 3611) — and is silent when the
+  session's edited set is empty, which is no evidence rather than a clean bill (line 2067,
+  `nothing observed at all`, with the set's design stated at 472, `BEFORE the write lands`).
 **The two below cite `install.sh` by ANCHOR, not by line, and that is a correction.** It is
 the one file here that is not vendored — it lives in game_loop's own checkout — so the payload
 digest does not move when it changes and the cited-line check cannot read it. They carried line

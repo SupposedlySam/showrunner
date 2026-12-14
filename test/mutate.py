@@ -3089,7 +3089,7 @@ PAYLOAD_TARGETS = [
      ".game_loop/bin/_gl_impl.py",
      r"(\n)(?=WORKTREE_EXIT = \{)",
      "_UNDECLARED = "),
-    # One blank line above `EDITED_F=` slides every guard citation from 361 on by one, which is
+    # One blank line above `EDITED_F=` slides every guard citation from 362 on by one, which is
     # the shape of every real slide here — an upstream insertion, with the prose untouched.
     ("a guard line inserted above every citation", "payload.guard-line-shift",
      ".game_loop/bin/guard-writes-impl.sh",
@@ -3108,18 +3108,18 @@ PAYLOAD_TARGETS = [
 # shift-by-one control finding the citation's true line one away. ACCEPTED AS THIN, declared
 # rather than inflated: both are the one rule, and a single slid number has no third behaviour.
 PAYLOAD_TARGETS += [
-    ("BOUNDARY cites 731 as 732", "boundary.cite.731", "docs/BOUNDARY.md",
-     r"(\(line 73)1\)", "2)"),
-    ("BOUNDARY cites 737 as 738", "boundary.cite.737", "docs/BOUNDARY.md",
-     r"(\(line 73)7,", "8,"),
-    ("BOUNDARY cites 2025 as 2026", "boundary.cite.2025", "docs/BOUNDARY.md",
-     r"(assigned at 202)5", "6"),
-    ("BOUNDARY cites 3586 as 3587", "boundary.cite.3586", "docs/BOUNDARY.md",
-     r"(consumed at 358)6", "7"),
-    ("BOUNDARY cites 471 as 472", "boundary.cite.471", "docs/BOUNDARY.md",
-     r"(stated at 47)1", "2"),
-    ("BOUNDARY cites 1209 as 1210", "boundary.cite.1209", "docs/BOUNDARY.md",
-     r"(guard-writes-impl\.sh:12)09", "10"),
+    ("BOUNDARY cites 732 as 733", "boundary.cite.732", "docs/BOUNDARY.md",
+     r"(\(line 73)2\)", "3)"),
+    ("BOUNDARY cites 738 as 739", "boundary.cite.738", "docs/BOUNDARY.md",
+     r"(\(line 73)8,", "9,"),
+    ("BOUNDARY cites 2050 as 2051", "boundary.cite.2050", "docs/BOUNDARY.md",
+     r"(assigned at 205)0", "1"),
+    ("BOUNDARY cites 3611 as 3612", "boundary.cite.3611", "docs/BOUNDARY.md",
+     r"(consumed at 361)1", "2"),
+    ("BOUNDARY cites 472 as 473", "boundary.cite.472", "docs/BOUNDARY.md",
+     r"(stated at 47)2", "3"),
+    ("BOUNDARY cites 1227 as 1228", "boundary.cite.1227", "docs/BOUNDARY.md",
+     r"(guard-writes-impl\.sh:122)7", "8"),
 ]
 
 
