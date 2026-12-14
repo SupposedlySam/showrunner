@@ -953,18 +953,40 @@ def _dead_holder(cfg, entry, f, latest):
             "remedy": _dispatch.resume_command(entry.get("leaf"))}
 
 
-def tree_bytes(path):
-    """Bytes under a tree, or None if it cannot be walked. None is NOT zero."""
+# HOW LONG A SIZE MAY TAKE TO MEASURE (#136). A size is decoration beside a count: doctor prints
+# it next to "N worktree(s)", gc next to each tree it would remove. Neither verb exists to walk
+# disk, and on a checkout of 150 monorepo trees (144 GB of build output) the unbounded walk WAS
+# the verb: doctor never finished, was killed by a 300 s timeout, and had printed nothing.
+# Over the budget the answer is None, which every caller already prints as `?`.
+TREE_BYTES_BUDGET = 2.0          # seconds — doctor's one probe of the whole worktree root
+RECLAIM_SIZE_BUDGET = 20.0       # seconds — gc's sizes, ALL trees together, one deadline
+# The clock is a module attribute so a test can advance it instead of building a slow tree.
+_clock = time.monotonic
+
+# WHY a size is None, because `?` alone says "could not walk" and "stopped walking" in one glyph,
+# and those are different facts: the first is a permissions problem, the second is a big tree.
+SIZE_MISSING = "missing"
+SIZE_UNREADABLE = "unreadable"
+SIZE_OVER_BUDGET = "over_budget"
+
+
+def measure_tree(path, deadline=None):
+    """(bytes, why) for a tree: bytes is None exactly when why is not None. None is NOT zero.
+
+    `deadline` is a value of `_clock()`; once it passes the walk stops and answers
+    (None, SIZE_OVER_BUDGET) — never the partial total, which would read as the tree's size."""
     # `os.walk` DOES NOT RAISE ON A MISSING PATH — it yields nothing, so the naive version
     # returned 0 for a directory that was not there. That is this file's own identity-element
     # defect committed inside the function whose docstring warns about it: 0 reads as "nothing
     # to reclaim" and None reads as "could not measure", and the caller prints `?` for one and a
     # size for the other. Caught by the assertion written for exactly this, which failed first.
     if not os.path.isdir(path):
-        return None
+        return None, SIZE_MISSING
     failed = []
     total = 0
     for root, _dirs, files in os.walk(path, onerror=failed.append):
+        if deadline is not None and _clock() > deadline:
+            return None, SIZE_OVER_BUDGET
         for name in files:
             try:
                 total += os.lstat(os.path.join(root, name)).st_size
@@ -973,7 +995,12 @@ def tree_bytes(path):
                 # total is a floor. A directory that could not be opened is different, and
                 # `onerror` catches that below.
                 continue
-    return None if failed else total
+    return (None, SIZE_UNREADABLE) if failed else (total, None)
+
+
+def tree_bytes(path, deadline=None):
+    """Bytes under a tree, or None if it cannot be walked (or not within `deadline`)."""
+    return measure_tree(path, deadline)[0]
 
 
 def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
@@ -1025,8 +1052,7 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
         if not f.get("worktree_exists"):
             continue
         row = {"crawler": f.get("crawler"), "leaf": f.get("leaf"),
-               "branch": f.get("branch"), "worktree": f.get("worktree"),
-               "bytes": tree_bytes(cfg.abspath(f.get("worktree")))}
+               "branch": f.get("branch"), "worktree": f.get("worktree")}
         orphan = head_in_no_ref(cfg, cfg.abspath(f.get("worktree")))
         if f.get("alive"):
             row["why"] = "its session is ALIVE — this is somebody's workspace right now"
@@ -1093,6 +1119,15 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
             take.append(row)
             continue
         held.append(row)
+    # SIZED LAST, ONLY WHAT WILL BE REMOVED, UNDER ONE DEADLINE (#136). One unbounded walk per
+    # tree made `gc` as slow as the doctor that hung on the same walk across 150 monorepo trees.
+    # Only `take` is sized because only its sizes are read — the report totals what it would
+    # free, and a held tree's row carries no size at all rather than a None that would claim a
+    # measurement failed. The deadline is shared because the cost is the sum. Past it a tree
+    # answers None, which the report prints as `?` and totals as "at least".
+    deadline = _clock() + RECLAIM_SIZE_BUDGET
+    for row in take:
+        row["bytes"] = tree_bytes(cfg.abspath(row["worktree"]), deadline)
     return take, held
 
 

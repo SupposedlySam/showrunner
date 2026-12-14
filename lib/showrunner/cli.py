@@ -270,6 +270,14 @@ def _check_appendable(path):
 
 
 def cmd_doctor(args):
+    # LINE BUFFERED, so a slow or killed doctor still shows every section it got through (#136).
+    # Into a pipe stdout is block-buffered: one reported doctor hung in a size probe, was killed
+    # by a 300 s timeout, and had printed NOTHING — the sections it finished looked exactly like
+    # sections it never reached. `reconfigure` is absent when a caller swapped stdout for a plain
+    # stream, and that stream is the caller's to flush.
+    _reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if _reconfigure is not None:
+        _reconfigure(line_buffering=True)
     cfg = _cfg(args, required=False)
     # THE CODE AND THE PROJECT ARE TWO DIFFERENT THINGS, and under a central install they are
     # in two different places. Printing only the repo invited the reading that the tool came
@@ -719,25 +727,41 @@ def cmd_doctor(args):
         print("  %s the worktree root (%s) could not be listed, so how many trees exist is "
               "UNKNOWN — not none" % (YEL + "warn " + OFF, rel(cfg.worktree_root, cfg.root)))
     elif _trees:
-        _bytes = campaign.tree_bytes(cfg.worktree_root)
+        # BOUNDED (#136): the size is decoration beside the count, and an unbounded walk of 150
+        # monorepo trees was the whole verb — doctor never finished. Over the budget it prints
+        # `?` and SAYS WHY, because `?` alone would read as "could not be read".
+        _bytes, _why = campaign.measure_tree(
+            cfg.worktree_root, campaign._clock() + campaign.TREE_BYTES_BUDGET)
+        _size = (" (%s)" % _human(_bytes) if _why is None else
+                 " (? — size not measured: walking it took over the %gs budget)"
+                 % campaign.TREE_BYTES_BUDGET if _why == campaign.SIZE_OVER_BUDGET else
+                 " (? — size unknown: part of the tree could not be read)")
         print("  %s %d worktree(s) under %s%s. `showrunner gc` reports which are merged AND "
               "clean, and removes them with --apply; the branch and its commits survive."
               % (GRN + "ok   " + OFF if len(_trees) < 12 else YEL + "warn " + OFF,
-                 len(_trees), rel(cfg.worktree_root, cfg.root),
-                 "" if _bytes is None else " (%s)" % _human(_bytes)))
+                 len(_trees), rel(cfg.worktree_root, cfg.root), _size))
         # THE FIX BESIDE THE WARNING (#105). `gc` above only touches campaign trees that are
         # merged and clean; most of a busy checkout is neither. Counted only when the warning
         # fires, because classifying asks git about every tree.
         if len(_trees) >= 12:
             try:
                 from . import idle as _idle
-                _found, _kept, _unreg = _idle.classify(cfg, _graph(cfg, readonly=True), 86400)
+                _found, _kept, _unreg = _idle.classify(
+                    cfg, _graph(cfg, readonly=True), 86400,
+                    deadline=_idle._monotonic() + _idle.DOCTOR_CLASSIFY_BUDGET)
             except Exception:                                   # noqa: BLE001
-                _found = None
-            if _found:
-                print("        %d of them have been idle over 24h, campaign or not — "
-                      "`showrunner gc --idle 24h` lists them; --apply archives and removes"
-                      % len(_found))
+                _found, _kept = None, None
+            # BOUNDED (#136): asking git about every tree took ~0.2 s a tree on a small repo and
+            # seconds on a monorepo. Past the budget the rest are unexamined, the count is a floor,
+            # and the line says so — a bare count would read as the whole answer.
+            _skipped = sum(1 for r in (_kept or []) if r.get("why") == _idle.NOT_EXAMINED)
+            if _found or _skipped:
+                print("        %s%d of them have been idle over 24h, campaign or not — "
+                      "`showrunner gc --idle 24h` lists them; --apply archives and removes%s"
+                      % ("at least " if _skipped else "", len(_found or []),
+                         "" if not _skipped else
+                         " (%d not examined: classifying stopped at its %gs budget, and `gc "
+                         "--idle` examines every one)" % (_skipped, _idle.DOCTOR_CLASSIFY_BUDGET)))
 
     # TREES ALREADY SPAWNED WITH A GATE OFF (#106). `spawn` refuses a new tree whose registered
     # hook files are missing; the trees made before that check, or before a project added a

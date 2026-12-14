@@ -34,6 +34,15 @@ import time
 
 from .util import git, now
 
+# DOCTOR'S BOUND ON CLASSIFYING (#136). Each tree costs a `git log` and a `git status`: about
+# 0.2 s on a 2,000-file tree, and seconds on a monorepo with build output. Doctor asks only to
+# print a hint beside the tree count, and on 150 such trees the hint was the whole run. `gc
+# --idle` passes no deadline: removing trees is the job there, and every tree must be judged.
+DOCTOR_CLASSIFY_BUDGET = 5.0     # seconds
+NOT_EXAMINED = "not examined: classifying stopped at its time budget — unknown is never idle"
+# Monotonic, and a module attribute, so a test can advance it. `clock` below is wall time for ages.
+_monotonic = time.monotonic
+
 
 def parse_duration(text):
     """Seconds for "90m", "24h", "2d", "1w"; None when it is not one."""
@@ -127,8 +136,11 @@ def _held_leases(cfg):
     return held
 
 
-def classify(cfg, graph, idle_seconds, keep=(), cwds=None, clock=None):
-    """(idle, kept, unregistered). Rows carry path, branch, head, last_active and why."""
+def classify(cfg, graph, idle_seconds, keep=(), cwds=None, clock=None, deadline=None):
+    """(idle, kept, unregistered). Rows carry path, branch, head, last_active and why.
+
+    `deadline` (a `_monotonic()` value): once it passes, every tree not yet looked at is KEPT
+    with why == NOT_EXAMINED, never reported idle, so `idle` is then a floor."""
     from . import campaign as _campaign
     trees = registered(cfg)
     if trees is None:
@@ -157,6 +169,10 @@ def classify(cfg, graph, idle_seconds, keep=(), cwds=None, clock=None):
         path = t["path"]
         row = dict(t, last_active=None, why="")
         if path == main:
+            continue
+        if deadline is not None and _monotonic() > deadline:
+            row["why"] = NOT_EXAMINED
+            kept.append(row)
             continue
         if t["prunable"] or not os.path.isdir(path):
             row["why"] = "registered but its directory is gone — `git worktree prune` clears it"

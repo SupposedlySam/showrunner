@@ -9680,6 +9680,132 @@ def test_a_worktree_is_reclaimed_when_its_work_lands():
     ok("...and its commit is still reachable", bool(out.strip()), out)
 
 
+def test_doctor_bounds_what_scales_with_the_worktrees():
+    """#136: doctor hung in an unbounded size walk over 150 monorepo trees and printed nothing."""
+    from showrunner import idle
+    lib = os.path.join(ROOT, "lib")
+
+    # EXACT ON A SMALL TREE, under the real budget: the bound must not cost the measurement.
+    small = tmpdir("sized")
+    for rel_p, n in (("a.bin", 10), ("d1/b.bin", 200), ("d1/d2/c.bin", 3000)):
+        full = os.path.join(small, rel_p)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(b"x" * n)
+    eq("a small tree measures to the exact byte under the normal budget",
+       campaign.measure_tree(small, campaign._clock() + campaign.TREE_BYTES_BUDGET), (3210, None))
+    eq("...and tree_bytes, given no deadline, still answers the same total",
+       campaign.tree_bytes(small), 3210)
+    eq("a missing path is still None, with the reason that it is missing — never 0",
+       campaign.measure_tree(os.path.join(small, "nope"), campaign._clock() + 10),
+       (None, campaign.SIZE_MISSING))
+    eq("...and tree_bytes of a missing path is None", campaign.tree_bytes(os.path.join(small, "nope")),
+       None)
+
+    # OVER THE BUDGET PARTWAY: a clock that advances one second per reading, so the walk gets
+    # through a couple of directories and then stops — not a refusal at the door, and not a slow
+    # tree. The partial total must NOT come back: it would read as the tree's size.
+    deep = tmpdir("deep")
+    cur = deep
+    for i in range(8):
+        cur = os.path.join(cur, "d%d" % i)
+        os.makedirs(cur)
+        with open(os.path.join(cur, "f.bin"), "wb") as fh:
+            fh.write(b"y" * 100)
+    ticks = [0]
+
+    def fake_clock():
+        ticks[0] += 1
+        return float(ticks[0])
+    real_clock = campaign._clock
+    campaign._clock = fake_clock
+    try:
+        got = campaign.measure_tree(deep, 2.5)
+    finally:
+        campaign._clock = real_clock
+    eq("a walk that outlives its deadline answers None with the reason over_budget",
+       got, (None, campaign.SIZE_OVER_BUDGET))
+    ok("...after walking PART of the tree, so the deadline is checked as it goes",
+       2 < ticks[0] < 9, ticks[0])
+
+    # DOCTOR, IN A SUBPROCESS, so its real stdout is a pipe — the case that lost every line.
+    cfg = make_repo()
+    tree = os.path.join(cfg.worktree_root, "t1")
+    os.makedirs(tree)
+    with open(os.path.join(tree, "blob.bin"), "wb") as fh:
+        fh.write(b"z" * 5000)
+
+    def doctor_with(patch, root=None):
+        code = ("import os, signal, sys\nsys.path.insert(0, %r)\n"
+                "from showrunner import campaign, cli, idle\n%s\n"
+                "raise SystemExit(cli.main(['doctor']))\n" % (lib, patch))
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              cwd=root or cfg.root)
+
+    plain = doctor_with("")
+    ok("doctor prints the worktree root's real size under the normal budget",
+       re.search(r"1 worktree\(s\) under \S+ \(\d+[BKMG]\)", plain.stdout), plain.stdout[-1500:])
+    # The first reading sets the deadline (0 + budget); every later one is far past it.
+    slow = doctor_with("_t = iter([0.0])\ncampaign._clock = lambda: next(_t, 1e6)")
+    ok("over the budget, doctor prints `?` AND says the size was not measured for time — not "
+       "that the tree could not be read",
+       "(? — size not measured: walking it took over the %gs budget)"
+       % campaign.TREE_BYTES_BUDGET in slow.stdout, slow.stdout[-1500:])
+    ok("...and still prints the count, so the line keeps its point",
+       "1 worktree(s) under" in slow.stdout, slow.stdout[-1500:])
+
+    # FLUSHED AS IT GOES. The probe is replaced by a print and a SIGKILL — the timeout of the
+    # report, minus the wait. Block-buffered into a pipe, every line before it is lost.
+    killed = doctor_with("def _die(*a, **k):\n    print('PRINTED-BEFORE-THE-PROBE')\n"
+                         "    os.kill(os.getpid(), signal.SIGKILL)\ncampaign.measure_tree = _die")
+    eq("the stubbed probe really did kill doctor (SIGKILL), so what follows is about a dead one",
+       killed.returncode, -9)
+    ok("a doctor killed mid-run still shows the sections it finished",
+       "repo: " in killed.stdout, killed.stdout[-800:])
+    ok("...up to the last line before it died, which a block buffer would have held back",
+       "PRINTED-BEFORE-THE-PROBE" in killed.stdout, killed.stdout[-800:])
+
+    # GC SIZES UNDER ONE DEADLINE: past it, a tree it would remove is `?`, not a walk.
+    g = new_graph(cfg)
+    g.add("work that lands", leaf_id="b-done", labels=["backend"])
+    rec = worktree.spawn(cfg, g.show("b-done"), actor="crawler-b-done")
+    campaign.record_spawn(cfg, rec)
+    with open(os.path.join(rec["worktree"], "landed.txt"), "w") as fh:
+        fh.write("work\n")
+    sh(["git", "add", "-A"], rec["worktree"])
+    sh(["git", "commit", "-q", "-m", "work"], rec["worktree"])
+    sh(["git", "merge", "--no-ff", "-q", "-m", "merge", rec["branch"]], cfg.root)
+    take, _held = campaign.reclaimable(cfg, g)
+    row = {r["crawler"]: r for r in take}.get(rec["crawler"]) or {}
+    ok("gc sizes a tree it would remove, under the normal budget", (row.get("bytes") or 0) > 0, row)
+    real_budget = campaign.RECLAIM_SIZE_BUDGET
+    campaign.RECLAIM_SIZE_BUDGET = -1.0
+    try:
+        take, _held = campaign.reclaimable(cfg, g)
+    finally:
+        campaign.RECLAIM_SIZE_BUDGET = real_budget
+    row = {r["crawler"]: r for r in take}.get(rec["crawler"])
+    ok("...and past its deadline answers None — still removable, its size `?`",
+       row is not None and row.get("bytes", 0) is None, row)
+
+    # DOCTOR'S IDLE COUNT IS BOUNDED TOO: past its deadline every tree is kept as NOT EXAMINED,
+    # never counted idle, and a run without a deadline (gc --idle) examines every one.
+    found, kept, _u = idle.classify(cfg, g, 86400, cwds={}, deadline=idle._monotonic() - 1)
+    eq("past the deadline, classify calls nothing idle", found, [])
+    ok("...and keeps every tree as not examined",
+       kept and all(r["why"] == idle.NOT_EXAMINED for r in kept), kept)
+    _f, kept_all, _u = idle.classify(cfg, g, 86400, cwds={})
+    ok("without a deadline every tree is examined, so gc --idle judges them all",
+       kept_all and not any(r["why"] == idle.NOT_EXAMINED for r in kept_all), kept_all)
+    for i in range(12):
+        sh(["git", "worktree", "add", "-q", "--detach",
+            os.path.join(cfg.worktree_root, "w%02d" % i)], cfg.root)
+    late = doctor_with("idle.DOCTOR_CLASSIFY_BUDGET = -1.0")
+    ok("over its budget, doctor's idle hint says it is a floor and how many went unexamined",
+       re.search(r"at least 0 of them have been idle over 24h.*\(\d+ not examined: classifying "
+                 r"stopped at its -1s budget, and `gc --idle` examines every one\)", late.stdout), late.stdout[-1500:])
+
+
 def test_a_compacted_agent_is_told_what_it_forgot():
     group("What a compacted agent gets back: the campaign's STATE and the way to every verb — "
           "an agent that cannot remember the tool reaches for what it already knows")
@@ -30420,6 +30546,7 @@ def main():
                test_the_announcement_does_not_claim_enforcement_it_has_not_got,
                test_waiting_does_not_scale_with_the_campaign,
                test_a_worktree_is_reclaimed_when_its_work_lands,
+               test_doctor_bounds_what_scales_with_the_worktrees,
                test_a_compacted_agent_is_told_what_it_forgot,
                test_reaching_for_the_wrong_thing_names_the_right_one,
                test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route,
