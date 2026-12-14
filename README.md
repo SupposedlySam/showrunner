@@ -613,6 +613,17 @@ every request of every wired session. A seat that cannot be resolved gets every 
 so. A role note is printed as written, followed by its size in bytes and the file it came from. When the binary the hook runs predates `--index`, the hook
 says so and names the re-pin.
 
+**Two shapes: startup and compact.** `whoami.sh` passes SessionStart's `source` as `whoami
+--source`. On `compact` it prints the compact greeting: the same seat, campaign and ready-count,
+ENFORCED/PUBLISHED lines, short verb list, guide pointer and role note, with the explanatory
+prose the session read at startup said in one line each. Every other source (startup, resume,
+clear, an unknown value or none) gets the startup greeting, so an unrecognized source fails open
+to the longer one. The role note is re-printed after a compaction because it is the project's
+rules and the session has just lost them; a role in `roles.json` that sets `"note_on_compact":
+false` gets one line in its place naming the file and `showrunner whoami --note`, which prints
+the note as written. A binary older than `--source` refuses the flag, and the hook then asks
+again without it and gets the startup greeting.
+
 **And `reach` names the mechanism at the moment of reach.** An agent that cannot remember a tool
 does not stop working; it reaches for what it knows — `git worktree add`, a private todo list, a
 note in a memory file — and each of those produces a plausible result, which is why nothing ever
@@ -625,6 +636,15 @@ place a reach is not legitimate is refused by a different hook: a `git worktree 
 The notice is silent otherwise, because a notice on every call is an alarm that is always on. Rules naming
 game_loop's `harden` stay quiet in repos without game_loop, and every verb a rule names is
 verified against the parser by the suite.
+
+One rule names no verb. A Read, or a Bash `cat`/`sed`/`head`/`tail`, of a file inside another
+session's tree under `worktree_root` loads that tree's CLAUDE.md and `.claude/rules/` into the
+reader's context, and they are re-sent at every compaction. When the tree carries either on the path
+to the file and the reader is not the Crawler that owns it, `reach` names the cheaper routes —
+`git -C <main checkout> show <branch>:<path>`, `git diff HEAD...<branch>`, or asking that Crawler in
+its room — once per tree per session, remembered in `.showrunner/reach-told.json`. A seat that
+cannot be resolved is told. For this rule the hook's matcher includes `Read`, and `worktree
+register` widens an existing registration that lacks it.
 
 **And `wake-gate` says, once, that long work is about to start with nothing able to wake you back
 to a goal.** With no mandate bound, `game_loop doorbell` answers "there is nothing to wake this
@@ -1047,7 +1067,7 @@ cannot satisfy "all green", so that version of the gate gets switched off on con
 **showrunner greets its own sessions.** A guard that reads only showrunner's own state sees a
 session that never registered as holding no lease and being no Crawler, and correctly exits 0
 while it works — so a repo can have showrunner installed, wired and carrying a campaign while every
-worker session goes around it. `showrunner whoami` fires on **SessionStart**, whose `compact` source re-announces it after every
+worker session goes around it. `showrunner whoami` fires on **SessionStart**, whose `compact` source re-announces it, in the compact shape, after every
 compaction, and says what this session IS. The compaction is the point: a rule that survives only
 until the next compaction is a rule for the first hour.
 

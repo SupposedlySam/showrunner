@@ -41,7 +41,7 @@
             "type": "command"
           }
         ],
-        "matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite"
+        "matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite|Read"
       },
       {
         "hooks": [

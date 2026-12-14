@@ -782,10 +782,12 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
         raise Refused("could not start a session for %s: %s" % (record["crawler"], exc))
 
     # `pid_started` is what makes this pid checkable days later (#88): a pid alone names a slot
-    # the OS will hand to somebody else, and `reap` acts on it.
-    campaign.set_state(cfg, record["crawler"], "running", pid=proc.pid, dispatched_at=now(),
-                       pid_started=process_started(proc.pid), restricted=record.get("restricted"),
-                       log_offset=offset)
+    # the OS will hand to somebody else, and `reap` acts on it. `boot` travels WITH the pid
+    # (#135): `live` and `lingering` scope a pid by the boot recorded beside it, and the one
+    # `record_spawn` wrote names the boot the record was made in, not the one this process runs in.
+    campaign.set_state(cfg, record["crawler"], "running", pid=proc.pid, boot=boot_token(),
+                       dispatched_at=now(), pid_started=process_started(proc.pid),
+                       restricted=record.get("restricted"), log_offset=offset)
     first = confirm_first_turn(cfg, record["crawler"], proc, log, offset)
     return {"session": session_id, "model": model,
             "channel": channel if (chat_ok and _joined) else None,
@@ -844,7 +846,11 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
                                              **galley.crawler_env(cfg, entry)))
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
-    campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, dispatched_at=now(),
+    # A NEW PID IS A NEW BOOT'S PID (#135). Resume exists for the Crawler stopped by a crash or a
+    # reboot; keeping the spawn's token made the resumed process read as dead to `live`, and the
+    # waker then advised a second `resume` onto the same tree.
+    campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, boot=boot_token(),
+                       dispatched_at=now(),
                        pid_started=process_started(proc.pid), resumed_at=now(),
                        resumes=int(entry.get("resumes") or 0) + 1, log_offset=offset)
     first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)

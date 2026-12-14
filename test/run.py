@@ -148,16 +148,6 @@ for _leaky in (_HB_ROOT, _CFG_HOME):
     atexit.register(_shutil.rmtree, _leaky, True)
 atexit.register(shutil.rmtree, _CFG_HOME, True)
 
-# THE TWO CAMPAIGNS THE RESEAT GROUP MUST CREATE IN THE REAL CHECKOUT, registered for removal
-# HERE — at import — and not only at the end of that group. A cleanup that runs on the happy
-# path is not a cleanup: `mutate.py` exists to make groups fail, so the line at the end of that
-# group is exactly the line a sweep skips, and every sweep left two more directories behind in
-# the live campaign list. The group still removes them and asserts it, because the assertion is
-# what keeps the intent visible; this is the net under it.
-for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
-           "reseat-rename-%d" % os.getpid()):
-    atexit.register(_shutil.rmtree, os.path.join(ROOT, ".showrunner", "campaigns", _c), True)
-
 from fake_github import answer as _fake_answer, served as _served  # noqa: E402
 
 
@@ -170,6 +160,17 @@ def _fake_gh_stub(world_file):
 
 from showrunner import brief, campaign, collide, config, dispatch, gates, graph as G, harness, lanes, lease, locks, pin, reach, roles, util, worktree  # noqa: E402
 from showrunner.util import Refused, boot_token as boot_token_for_test  # noqa: E402
+
+# WHERE SHOWRUNNER WRITES CAMPAIGNS when it runs from this tree: the MAIN checkout, found through
+# the git common dir, which is not ROOT when the suite runs from a worktree or from mutate's copy
+# of one. The reseat group now runs entirely in a scratch repo and asserts that nothing of its own
+# appears here. The net below catches what a failing group leaves (mutate.py exists to make
+# groups fail), and it removes the path showrunner actually wrote, which the old one, joined to
+# ROOT, never did.
+_REAL_CAMPAIGNS = os.path.join(util.main_checkout(ROOT) or ROOT, ".showrunner", "campaigns")
+for _c in ("reseat-discover-%d" % os.getpid(), "reseat-hook-%d" % os.getpid(),
+           "reseat-rename-%d" % os.getpid()):
+    atexit.register(_shutil.rmtree, os.path.join(_REAL_CAMPAIGNS, _c), True)
 
 VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
 PASS, FAIL, SKIP = [], [], []
@@ -8954,9 +8955,26 @@ def test_reach_is_registered_by_the_verb_that_registers_hooks():
         # hand and a branch arrive as Bash, a memory write as Write/Edit/NotebookEdit, and a
         # private work list as TodoWrite. Registered on a subset, the rules covering the rest
         # are present and unreachable.
-        for tool in ("Write", "Edit", "NotebookEdit", "Bash", "TodoWrite"):
+        for tool in ("Write", "Edit", "NotebookEdit", "Bash", "TodoWrite", "Read"):
             ok("...on %s, which one of its rules actually fires on" % tool, tool in matcher,
                matcher)
+
+    # AN OLDER REGISTRATION IS WIDENED. Registration returns early when our entry is present, so
+    # a repo registered before Read was a reach tool would never have the read rule called.
+    old_cfg = make_repo()
+    os.makedirs(os.path.join(old_cfg.root, ".claude"), exist_ok=True)
+    with open(os.path.join(old_cfg.root, ".claude", "settings.json"), "w") as fh:
+        json.dump({"hooks": {"PreToolUse": [{"matcher": "Write|Edit|NotebookEdit|Bash|TodoWrite",
+                                             "hooks": [{"type": "command", "command":
+                                                        "\"$CLAUDE_PROJECT_DIR\"/.showrunner/"
+                                                        "hooks/reach-gate.sh"}]}]}}, fh)
+    subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"),
+                    "worktree", "register"], capture_output=True, text=True, cwd=old_cfg.root)
+    with open(os.path.join(old_cfg.root, ".claude", "settings.json")) as fh:
+        widened = [e for e in json.load(fh)["hooks"]["PreToolUse"]
+                   if any("reach-gate" in h.get("command", "") for h in e.get("hooks", []))]
+    eq("an existing reach entry without Read is widened in place, not duplicated",
+       [e.get("matcher") for e in widened], ["Write|Edit|NotebookEdit|Bash|TodoWrite|Read"])
 
     # AND IT IS IDEMPOTENT, or a second `register` stacks a duplicate hook that runs twice.
     before = len(entries)
@@ -9058,13 +9076,13 @@ def test_a_seat_survives_a_window_reload():
     # re-seat could never rebind. Requiring the flag would have been documenting a footgun for a
     # mechanism whose whole point is that nobody should have to think about it.
     plain = subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot"],
-                           capture_output=True, text=True, cwd=ROOT,
+                           capture_output=True, text=True, cwd=cfg.root,
                            env=dict(os.environ, XDG_CONFIG_HOME=home,
                                     SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                     CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
     eq("a plain `role claim` succeeds", plain.returncode, 0)
     rost = subprocess.run([sys.executable, sr, "role", "roster"], capture_output=True, text=True,
-                          cwd=ROOT,
+                          cwd=cfg.root,
                           env=dict(os.environ, XDG_CONFIG_HOME=home,
                                    SHOWRUNNER_CAMPAIGN="reseat-discover-%d" % os.getpid(),
                                    CLAUDE_CODE_SESSION_ID="S-DISCOVERED"))
@@ -9082,30 +9100,38 @@ def test_a_seat_survives_a_window_reload():
     # `--session`, and the rule that an EMPTY session matches nothing then made the whole feature
     # unreachable from the one channel a reloaded session is guaranteed to read. Built and
     # unfired — caught here rather than by an operator reloading and seeing nothing happen.
-    # THE HOOK RESOLVES THROUGH CLAUDE_PROJECT_DIR, so the seat has to be claimed in the SAME
-    # place the hook will look. Claiming it in the scratch repo while the hook read the real one
-    # made this fail for a reason that had nothing to do with the feature — a fixture mismatch
-    # wearing a defect's clothes. The roles file and the campaign are still isolated, so this
-    # writes only throwaway campaign state.
+    # THE HOOK FINDS THE REPO FROM ITS WORKING DIRECTORY (git's common dir), so the seat has to
+    # be claimed in the repo the hook runs in. That used to be the REAL checkout, and every run
+    # left its campaigns there: showrunner resolves the root through the git common dir, so from
+    # a worktree, or from mutate's copy of one, they landed in the MAIN checkout while the
+    # cleanup removed the worktree's path and deleted nothing. 2476 had piled up, and
+    # `roles.shadowed_seat` scanned every one, so `whoami` outlasted the SessionStart hook.
+    # So the hook runs in the scratch repo, with a binary that execs this tree's showrunner: the
+    # real shim and the real verb are exercised, and nothing is written outside the scratch repo.
     # A UNIQUE CAMPAIGN PER RUN, because this assertion CHANGES the state it reads. The first
     # run rebinds the dead seat to a LIVE pid — that is the feature working — so a second run in
-    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED. It
-    # passed alone and failed under `verify`, which is the order-dependence a suite must not
-    # have: the second answer was right and the fixture was wrong.
+    # the same campaign correctly takes the still-alive branch and reports no RE-SEATED.
     shim = os.path.join(ROOT, ".showrunner", "hooks", "whoami.sh")
+    # `.showrunner_self/` because the shim looks there first: the fixture's own copy under
+    # `.showrunner/bin/` is the bare script without its library, and it cannot run.
+    pinned = os.path.join(cfg.root, ".showrunner_self", "bin", "showrunner")
+    os.makedirs(os.path.dirname(pinned), exist_ok=True)
+    with open(pinned, "w") as fh:
+        fh.write("#!/bin/sh\nexec '%s' '%s' \"$@\"\n" % (sys.executable, sr))
+    os.chmod(pinned, 0o755)
     hook_campaign = "reseat-hook-%d" % os.getpid()
     subprocess.run([sys.executable, sr, "role", "claim", "lead", "--who", "bot",
                     "--session", "S-HOOK", "--pid", "999993"],
-                   capture_output=True, text=True, cwd=ROOT,
+                   capture_output=True, text=True, cwd=cfg.root,
                    env=dict(os.environ, XDG_CONFIG_HOME=home,
                             SHOWRUNNER_CAMPAIGN=hook_campaign))
     hp = subprocess.run(["bash", shim],
                         input=json.dumps({"session_id": "S-HOOK",
                                           "hook_event_name": "SessionStart"}),
-                        capture_output=True, text=True, cwd=ROOT,
+                        capture_output=True, text=True, cwd=cfg.root,
                         env=dict(os.environ, XDG_CONFIG_HOME=home,
                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
-                                 CLAUDE_PROJECT_DIR=ROOT))
+                                 CLAUDE_PROJECT_DIR=cfg.root))
     try:
         ctx = json.loads(hp.stdout)["hookSpecificOutput"]["additionalContext"]
     except Exception:                                            # noqa: BLE001
@@ -9116,15 +9142,17 @@ def test_a_seat_survives_a_window_reload():
     # AND IT MUST STILL ANNOUNCE WITH NO PAYLOAD AT ALL. The hook's one forbidden outcome is
     # silence, and reading stdin is new — an empty or unparseable payload must cost the session
     # id and nothing else.
-    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=ROOT,
+    hp2 = subprocess.run(["bash", shim], input="", capture_output=True, text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and an EMPTY payload still produces an announcement rather than silence",
        bool(hp2.stdout.strip()), hp2.stdout[:200])
     hp3 = subprocess.run(["bash", shim], input="not json at all", capture_output=True,
-                         text=True, cwd=ROOT,
+                         text=True, cwd=cfg.root,
                          env=dict(os.environ, XDG_CONFIG_HOME=home,
-                                  SHOWRUNNER_CAMPAIGN=hook_campaign, CLAUDE_PROJECT_DIR=ROOT))
+                                  SHOWRUNNER_CAMPAIGN=hook_campaign,
+                                  CLAUDE_PROJECT_DIR=cfg.root))
     ok("...and so does an UNPARSEABLE one", bool(hp3.stdout.strip()), hp3.stdout[:200])
 
     # A DIFFERENT SESSION IS A STRANGER. Same dead pid, different id: no rebind, because the
@@ -9137,20 +9165,20 @@ def test_a_seat_survives_a_window_reload():
     ok("...it gets the fallback, and the seat stays where it was for its owner to reclaim",
        "unassigned" in said, said[:300])
 
-    # AND THE SUITE PUTS THE REAL CHECKOUT BACK. Two of the campaigns above are created in the
-    # REAL `.showrunner/campaigns/` on purpose — the hook resolves through CLAUDE_PROJECT_DIR,
-    # so the seat has to be claimed where the hook will look — and the comment above called
-    # that "throwaway campaign state". Nothing ever threw it away: 71 of them had piled up
-    # beside real campaigns, two per run, in the one directory an operator reads to find their
-    # own work. A test that cannot be sandboxed must clean up after itself instead, and must
-    # SAY SO with an assertion, or the cleanup is a line of code nobody notices rotting.
-    campdir = os.path.join(ROOT, ".showrunner", "campaigns")
-    for _c in ("reseat-discover-%d" % os.getpid(), hook_campaign):
-        shutil.rmtree(os.path.join(campdir, _c), ignore_errors=True)
-    leftover = [d for d in (os.listdir(campdir) if os.path.isdir(campdir) else [])
-                if d in ("reseat-discover-%d" % os.getpid(), hook_campaign)]
-    ok("...and the group removes the campaigns it had to create in the REAL checkout, so a "
-       "suite run does not leave residue in the live campaign list", not leftover, leftover)
+    # AND THE REAL CHECKOUT IS LEFT ALONE. Checked where showrunner WRITES, which is the main
+    # checkout found through the git common dir, not ROOT: from a worktree, or from mutate's
+    # copy of one, those differ, and the old check looked at ROOT and passed while 2476
+    # directories piled up in the main checkout. The positive half says the campaigns were made
+    # at all, in the scratch repo, so an empty real directory is not just a group that ran nothing.
+    mine = ("reseat-discover-%d" % os.getpid(), hook_campaign)
+    scratch_camps = os.path.join(cfg.root, ".showrunner", "campaigns")
+    eq("the group's campaigns are created in the scratch repo",
+       sorted(d for d in mine if os.path.isdir(os.path.join(scratch_camps, d))), sorted(mine))
+    real_camps = _REAL_CAMPAIGNS
+    leftover = [d for d in (os.listdir(real_camps) if os.path.isdir(real_camps) else [])
+                if d in mine]
+    ok("...and none in the checkout showrunner resolves from this tree (%s), so a suite run "
+       "leaves nothing in the live campaign list" % real_camps, not leftover, leftover)
 
     # A RENAMED MACHINE MUST NOT COST THE SEAT EITHER. This is the SECOND cause of the reported
     # "the bot loses its campaign seat", and fixing the reload did not end it — which is why it
@@ -9190,8 +9218,6 @@ def test_a_seat_survives_a_window_reload():
     ok("a seat whose machine RENAMED itself still resolves — the boot uuid is the identity, and "
        "a hostname flip is not a reboot",
        "role: lead" in said, said[:400])
-    shutil.rmtree(os.path.join(ROOT, ".showrunner", "campaigns", seat_campaign),
-                  ignore_errors=True)
 
 
 def test_a_seat_that_may_not_dispatch_is_refused_at_the_sanctioned_path():
@@ -9857,7 +9883,8 @@ def test_reaching_for_the_wrong_thing_names_the_right_one():
         if verb:
             ok("rule %s names `%s`, which the parser still defines" % (name, verb),
                verb in verbs, sorted(verbs)[:12])
-        for quoted in re.findall(r"`showrunner ([a-z-]+)", message):
+        for quoted in re.findall(r"`showrunner ([a-z-]+)",
+                                 message if isinstance(message, str) else ""):
             ok("rule %s quotes `showrunner %s`, which still exists" % (name, quoted),
                quoted in verbs)
 
@@ -9879,6 +9906,140 @@ def test_reaching_for_the_wrong_thing_names_the_right_one():
     eq("an unreadable payload still exits 0", p.returncode, 0)
     eq("...and stays silent, because this protects nothing and announcing a non-event is how a "
        "channel gets skimmed", p.stdout.strip(), "")
+
+
+def test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route():
+    group("A read inside ANOTHER session's worktree that carries a CLAUDE.md or rules is told "
+          "about git show / git diff — once per tree per session, and never refused (#132)")
+    if not have("git"):
+        skip("the worktree-read group", "git is not installed")
+        return
+    cfg = make_repo(files={"README.md": "seed\n", "x.py": "x = 1\n",
+                           "pkg/z.py": "z = 1\n"})
+    root = os.path.realpath(cfg.root)
+    # The MAIN checkout carries a CLAUDE.md too, untracked so the trees do not inherit it: a
+    # check widened to any path would fire on a plain read here.
+    with open(os.path.join(root, "CLAUDE.md"), "w") as fh:
+        fh.write("main instructions\n")
+    wt = os.path.join(root, ".worktrees")
+    trees = {}
+    for leaf in ("a", "b", "c", "d"):
+        trees[leaf] = os.path.join(wt, leaf)
+        sh(["git", "worktree", "add", "-q", trees[leaf], "-b", "showrunner/leaf-" + leaf], root)
+    with open(os.path.join(trees["a"], "CLAUDE.md"), "w") as fh:
+        fh.write("crawler a instructions\n")
+    # b carries nothing. c carries a CLAUDE.md one directory down; d carries rules one down.
+    with open(os.path.join(trees["c"], "pkg", "CLAUDE.md"), "w") as fh:
+        fh.write("nested\n")
+    os.makedirs(os.path.join(trees["d"], "pkg", ".claude", "rules"))
+    with open(os.path.join(trees["d"], "pkg", ".claude", "rules", "r.md"), "w") as fh:
+        fh.write("a rule\n")
+    counter = [0]
+
+    def hits(tool, tool_input, cwd=root, session=None):
+        if session is None:
+            counter[0] += 1
+            session = "wtread-%d" % counter[0]
+        call = {"cwd": cwd, "session_id": session}
+        return [(n, m) for n, m in reach.advise(tool, tool_input, root, call=call)
+                if n == "read-inside-a-worktree"]
+
+    said = hits("Read", {"file_path": os.path.join(trees["a"], "x.py")})
+    ok("a lead's Read inside a Crawler tree that carries CLAUDE.md is advised", bool(said), said)
+    text = said[0][1] if said else ""
+    ok("...and the advice names that tree's real branch and the path inside it",
+       "git -C %s show showrunner/leaf-a:x.py" % root in text, text)
+    ok("...and the diff route on the same branch", "diff HEAD...showrunner/leaf-a" in text, text)
+    ok("...and stays short, since it is itself injected", len(text.encode()) < 520,
+       len(text.encode()))
+    ok("another Crawler reading that tree is advised too",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, cwd=trees["b"])))
+    ok("a Bash read verb on a relative path into the tree is advised",
+       bool(hits("Bash", {"command": "sed -n 1,3p .worktrees/a/x.py"})))
+
+    # THE CASES THAT MUST STAY SILENT, each paired with a firing case above or below.
+    eq("silent: the tree carries no CLAUDE.md and no rules",
+       hits("Read", {"file_path": os.path.join(trees["b"], "x.py")}), [])
+    eq("silent: the path is outside the worktree root, even beside a CLAUDE.md",
+       hits("Read", {"file_path": os.path.join(root, "x.py")}), [])
+    eq("silent: the reader is that tree's own Crawler",
+       hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, cwd=trees["a"]), [])
+    eq("silent: a tool that does not trigger a load (Grep)",
+       hits("Grep", {"pattern": "x", "path": os.path.join(trees["a"], "x.py")}), [])
+    eq("silent: a Bash command that reads nothing in the tree",
+       hits("Bash", {"command": "ls .worktrees/a"}), [])
+
+    # NESTED instructions on the path count; ones beside it do not.
+    ok("fires for a subdirectory CLAUDE.md on the path",
+       bool(hits("Read", {"file_path": os.path.join(trees["c"], "pkg", "z.py")})))
+    eq("...but not for a file above it, which loads nothing",
+       hits("Read", {"file_path": os.path.join(trees["c"], "x.py")}), [])
+    ok("fires for a nested .claude/rules/ on the path",
+       bool(hits("Read", {"file_path": os.path.join(trees["d"], "pkg", "z.py")})))
+
+    # ONCE PER TREE PER SESSION.
+    ok("first read in tree a, session S: advised",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, session="S")))
+    eq("a second read in the same tree, same session: silent",
+       hits("Read", {"file_path": os.path.join(trees["a"], "README.md")}, session="S"), [])
+    ok("...while a read in a different tree, same session, speaks",
+       bool(hits("Read", {"file_path": os.path.join(trees["c"], "pkg", "z.py")}, session="S")))
+    ok("...and the same tree in another session speaks",
+       bool(hits("Read", {"file_path": os.path.join(trees["a"], "x.py")}, session="T")))
+
+    # NEVER REFUSES, through the verb, in every case above.
+    payloads = [("Read", {"file_path": os.path.join(trees[t], f)}, cwd)
+                for t, f in (("a", "x.py"), ("b", "x.py"), ("c", "pkg/z.py"))
+                for cwd in (root, trees["a"])]
+    payloads.append(("Bash", {"command": "sed -n 1,3p .worktrees/a/x.py"}, root))
+    spoke = 0
+    for i, (tool, tool_input, cwd) in enumerate(payloads):
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "reach"],
+                           input=json.dumps({"tool_name": tool, "tool_input": tool_input,
+                                             "cwd": cwd, "session_id": "verb-%d" % i}),
+                           capture_output=True, text=True, cwd=root)
+        spoke += "additionalContext" in p.stdout
+        ok("the verb exits 0 for %s %s from %s" % (tool, list(tool_input.values())[0],
+                                                     os.path.basename(cwd)),
+           p.returncode == 0 and not re.search(r"deny|block|permissionDecision", p.stdout),
+           (p.returncode, p.stdout[:200]))
+    ok("...and at least one of those spoke, so the exits were not all silence", spoke > 0, spoke)
+
+
+def test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner():
+    group("reach.render swaps the binary in for the showrunner VERB, and leaves a path or name "
+          "that merely ends in 'showrunner' as written")
+    sr = "/home/me/dev/showrunner/.showrunner_self/bin/showrunner"
+    # THE REPORTED CASE, built by the real producer: the main checkout is itself named
+    # showrunner, so its path is followed by " show" inside the git -C argument.
+    root = "/home/me/dev/showrunner"
+    msg = reach._worktree_read_message(root, {"_worktree_read": {
+        "tree": root + "/.worktrees/zz-probe", "path": root + "/.worktrees/zz-probe/README.md"}})
+    ok("the worktree-read message really does put the checkout path before ' show'",
+       "git -C %s show " % root in msg, msg)
+    text = reach.render([("read-inside-a-worktree", msg)], sr)
+    ok("...and render leaves that git -C path unchanged",
+       "`git -C %s show <its branch>:README.md`" % root in text, text)
+    ok("...with no binary path inside the git -C argument", ".showrunner_self" not in text, text)
+    for name in ("/home/me/dev/my_showrunner", "/home/me/dev/my-showrunner", "~/showrunner"):
+        eq("a path ending in %r is not a verb" % name.rsplit("/", 1)[-1],
+           reach.render([("x", "run `git -C %s show HEAD`" % name)], sr).split("▸ ", 1)[1],
+           "run `git -C %s show HEAD`" % name)
+    # THE PAIRED POSITIVE: a real verb still renders as the full binary path, pinned exactly.
+    rule = dict((r[0], r[5]) for r in reach.RULES)
+    eq("branch-for-parallel-work still renders its verb as the binary",
+       reach.render([("branch-for-parallel-work", rule["branch-for-parallel-work"])], sr)
+       .split("▸ ", 1)[1].split(" makes the branch", 1)[0],
+       "If this branch is for a parallel Crawler, `%s spawn`" % sr)
+    eq("merge-a-crawler-branch still renders its verb as the binary",
+       reach.render([("merge-a-crawler-branch", rule["merge-a-crawler-branch"])], sr)
+       .split("▸ ", 1)[1].split(" merges closed", 1)[0],
+       "You are merging a Crawler's branch by hand. `%s integrate`" % sr)
+    eq("a verb at the very start of a message renders too",
+       reach.render([("x", "showrunner ready lists it")], sr).split("▸ ", 1)[1],
+       "%s ready lists it" % sr)
+    eq("without a binary, the message is untouched",
+       reach.render([("x", "`showrunner ready`")], None).split("▸ ", 1)[1], "`showrunner ready`")
 
 
 def test_only_guards_may_anchor_to_their_own_checkout():
@@ -15182,6 +15343,178 @@ def test_whoami_short_list():
         R.USER_PATH = orig
 
 
+def test_whoami_compact():
+    group("After a compaction the greeting keeps what a compacted session needs — seat, campaign, "
+          "gates, verbs, the role note — and drops prose it already acted on; a role may send its "
+          "note to a pointer instead; an unknown source fails open to the startup greeting (#133)")
+    from showrunner import roles as R
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    home = tmpdir("compact-roles")
+    os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+    rp = os.path.join(home, "showrunner", "roles.json")
+    note = ["COMPACT-NOTE-MARKER: the project's rules,", "line — two of them"]
+
+    def write(**extra):
+        role = {"acquire": "claim", "writes": {"allow": ["**"]}, "notes": note}
+        role.update(extra)
+        with open(rp, "w") as fh:
+            json.dump({"roles": {R.FALLBACK: role}}, fh)
+
+    solo_cfg = make_repo()
+    g = new_graph(solo_cfg)
+    g.add("work", leaf_id="k1", labels=["backend"])
+    rec = worktree.spawn(solo_cfg, g.show("k1"), actor="crawler-k")
+    campaign.record_spawn(solo_cfg, rec, pid=os.getpid())
+    orch_cfg = config.load(start=solo_cfg.root)
+    crawl_cfg = config.load(start=rec["worktree"])
+    # SOLO here is a second repo, since the first now has a campaign.
+    solo_cfg = make_repo()
+    seats = {R.SOLO: solo_cfg, R.ORCHESTRATOR: orch_cfg, R.CRAWLER: crawl_cfg}
+
+    orig = R.USER_PATH
+    R.USER_PATH = rp
+    try:
+        write()
+        for seat_, cfg in seats.items():
+            start = R.whoami(cfg, "sess-c")
+            comp = R.whoami(cfg, "sess-c", source="compact")
+            st, ct = "\n".join(start), "\n".join(comp)
+            ok("the %s greeting is that seat on both sources" % seat_,
+               seat_.upper() in start[0] and comp[0] == start[0], (start[0], comp[0]))
+            if seat_ != R.SOLO:
+                ok("...the compact one keeps the campaign and its counts (%s)" % seat_,
+                   "campaign work:" in ct
+                   and [ln for ln in start if re.match(r"  campaign( work)?: ", ln)]
+                   == [ln for ln in comp if re.match(r"  campaign( work)?: ", ln)], ct[:600])
+            ok("...and the role line (%s)" % seat_,
+               [ln for ln in start if ln.startswith("  role: ")]
+               == [ln for ln in comp if ln.startswith("  role: ")] != [], ct[-900:])
+            gates = [ln for ln in start if re.match(r"    (ENFORCED|PUBLISHED) ", ln)
+                     and "PUBLISHED means" not in ln]
+            ok("...and every ENFORCED/PUBLISHED gate line, unchanged (%s)" % seat_,
+               gates and all(ln in comp for ln in gates), gates)
+            ok("...and what PUBLISHED means, in one line where startup took three (%s)" % seat_,
+               len([ln for ln in comp if "PUBLISHED means" in ln]) == 1
+               and "own write guard does both" in st and "own write guard does both" not in ct,
+               ct[-900:])
+            from showrunner.brief import sr_bin
+            verbs = R.next_steps(seat_, sr_bin(cfg))
+            ok("...and the short verb list and the guide pointer, unchanged (%s)" % seat_,
+               all(("  " + ln) in comp for ln in verbs) and "everything else:" in ct, ct[-900:])
+            ok("...and the role note in full, by default, on both (%s)" % seat_,
+               all(n in st and n in ct for n in note), ct[-600:])
+            ok("...and the compact greeting is SHORTER than the startup one (%s: %d < %d)"
+               % (seat_, len(ct), len(st)), len(ct) < len(st), (len(ct), len(st)))
+            ok("...because it drops prose the session acted on at startup, not a gate (%s)"
+               % seat_, "42 times in one real run" not in ct
+               and "and it must cover Bash or a heredoc" not in ct, ct[:900])
+            for src in (None, "startup", "resume", "clear", "no-such-source", ""):
+                eq("source %r gets the startup greeting, so an unknown one fails open (%s)"
+                   % (src, seat_), R.whoami(cfg, "sess-c", source=src), start)
+
+        # THE OPT-OUT: the note at startup only, and a pointer that names a command that prints it.
+        write(note_on_compact=False)
+        for seat_, cfg in seats.items():
+            st = "\n".join(R.whoami(cfg, "sess-c"))
+            ct = "\n".join(R.whoami(cfg, "sess-c", source="compact"))
+            ok("with note_on_compact false, startup still prints the note (%s)" % seat_,
+               all(n in st for n in note), st[-600:])
+            ok("...and the compact greeting does not (%s)" % seat_,
+               not any(n in ct for n in note), ct[-600:])
+            ptr = [ln for ln in ct.split("\n") if "whoami --note" in ln]
+            ok("...it prints ONE line in its place, naming the file and `whoami --note` (%s)"
+               % seat_, len(ptr) == 1 and rp in ptr[0] and "note_on_compact" in ptr[0], ptr)
+            for src in (None, "resume", "no-such-source"):
+                ok("...and source %r still prints the note in full (%s)" % (src, seat_),
+                   all(n in "\n".join(R.whoami(cfg, "sess-c", source=src)) for n in note))
+        # A non-bool value is an error doctor reports, and is read as the default (re-print).
+        write(note_on_compact="false")
+        ok("note_on_compact as a STRING is an error in the shape check",
+           any(lvl == "error" and "note_on_compact" in msg
+               for lvl, msg in R.validate(R._read(rp)[0])), R.validate(R._read(rp)[0]))
+        ok("...and reads as the default, so the note is re-printed rather than lost",
+           all(n in "\n".join(R.whoami(solo_cfg, "sess-c", source="compact")) for n in note))
+        write(note_on_compact=False)
+        ok("note_on_compact is a field the shape check knows, so it is not warned as unread",
+           not any("note_on_compact" in msg for _l, msg in R.validate(R._read(rp)[0])),
+           R.validate(R._read(rp)[0]))
+    finally:
+        R.USER_PATH = orig
+
+    # THROUGH THE CLI, as the hook calls it.
+    env = dict(os.environ, XDG_CONFIG_HOME=home, NO_COLOR="1")
+    env.pop("SHOWRUNNER_CAMPAIGN", None)
+
+    def cli(*argv):
+        p = subprocess.run([sys.executable, exe] + list(argv), cwd=solo_cfg.root,
+                           capture_output=True, text=True, env=env)
+        return p.returncode, p.stdout
+
+    rc, said = cli("whoami", "--note")
+    ok("`whoami --note`, the pointer's command, exists and prints the note as written",
+       rc == 0 and all(n in said for n in note) and rp in said, (rc, said[:400]))
+    rc, start = cli("whoami")
+    rc2, comp = cli("whoami", "--source", "compact")
+    ok("`whoami --source compact` prints the compact greeting, shorter and without the note",
+       rc == rc2 == 0 and len(comp) < len(start) and note[0] not in comp
+       and "whoami --note" in comp, comp[-500:])
+    rc3, odd = cli("whoami", "--source", "no-such-source")
+    eq("`whoami --source <unknown>` prints exactly the startup greeting", (rc3, odd), (0, start))
+    with open(rp, "w") as fh:
+        json.dump({"roles": {R.FALLBACK: {"acquire": "claim"}}}, fh)
+    rc, said = cli("whoami", "--note")
+    ok("...and with no note it SAYS there is none, rather than printing nothing",
+       rc == 0 and "has no note" in said, said)
+
+    # THE HOOK passes SessionStart's source through, and a binary too old for the flag costs the
+    # compact shape, never the announcement.
+    def hook_with(binary_body, source):
+        d = tmpdir("compact-hook")
+        sh(["git", "init", "-q", "-b", "main"], d)
+        os.makedirs(os.path.join(d, ".showrunner", "hooks"))
+        os.makedirs(os.path.join(d, "bin"))
+        shim = os.path.join(d, ".showrunner", "hooks", "whoami.sh")
+        shutil.copy(os.path.join(ROOT, ".showrunner", "hooks", "whoami.sh"), shim)
+        b = os.path.join(d, "bin", "showrunner")
+        with open(b, "w") as fh:
+            fh.write(binary_body)
+        os.chmod(b, 0o755)
+        payload = {"session_id": "S-COMPACT", "transcript_path": "", "cwd": d,
+                   "hook_event_name": "SessionStart", "source": source}
+        p_ = subprocess.run(["bash", shim], input=json.dumps(payload), capture_output=True,
+                            text=True, cwd=d, env=dict(env, CLAUDE_PROJECT_DIR=d))
+        try:
+            return json.loads(p_.stdout)["hookSpecificOutput"]["additionalContext"]
+        except Exception:                                        # noqa: BLE001
+            return "UNPARSEABLE: %r %r" % (p_.stdout[:300], p_.stderr[:300])
+
+    echo = ('#!/usr/bin/env bash\n'
+            'case "$1" in whoami) echo "GREETED WITH: $*" ;; *) exit 0 ;; esac\n')
+    for source in ("compact", "startup"):
+        ctx = hook_with(echo, source)
+        ok("the hook passes `--source %s` to whoami" % source,
+           "--source %s" % source in ctx, ctx[:300])
+    old = ('#!/usr/bin/env bash\n'
+           'case "$1" in\n'
+           '  whoami) for a in "$@"; do [ "$a" = --source ] && '
+           '{ echo "error: unrecognized arguments: --source" >&2; exit 2; }; done\n'
+           '          echo "OLD GREETING" ;;\n'
+           '  *) exit 0 ;;\n'
+           'esac\n')
+    ctx = hook_with(old, "compact")
+    ok("a binary too old for `--source` still greets, with the startup greeting",
+       "OLD GREETING" in ctx and "COULD NOT SAY" not in ctx, ctx[:300])
+
+    # THE DOCS state both shapes and the key, in both front-door files.
+    for doc in ("README.md", "llms.txt"):
+        with open(os.path.join(ROOT, doc)) as fh:
+            body = re.sub(r"\s+", " ", fh.read())
+        ok("%s names `note_on_compact` and `whoami --note`" % doc,
+           "note_on_compact" in body and "whoami --note" in body, doc)
+        ok("...and says what the compact greeting keeps", "compact greeting" in body, doc)
+
+
 def test_guide_index():
     group("`guide --index` is the one-line-per-verb list `whoami` points every session at, at start "
           "and after compaction: filtered by seat, hook verbs hidden on a field, under its ceiling, "
@@ -18686,6 +19019,40 @@ def test_a_campaign_seat_is_visible_to_a_hook():
     ok("`doctor` reports the shadowed seat too, so it is visible at the moment somebody stops to "
        "look and not only at the moment it bites",
        "this checkout's config names campaign" in doc, doc[-700:])
+
+    # THE SCAN MUST NOT COST A PROCESS PER CAMPAIGN. It loaded the config once per campaign
+    # directory, two git subprocesses each, and with 2477 directories in one checkout `whoami`
+    # took 65 to 105 seconds: the SessionStart hook timed out and every session started with no
+    # greeting. 200 directories here, and a held seat in the LAST one, so the scan visits them all
+    # and the answer shows the shortcut did not change what it finds.
+    camps = os.path.join(cfg2.root, ".showrunner", "campaigns")
+    for i in range(200):
+        os.makedirs(os.path.join(camps, "filler-%03d" % i, "roles"), exist_ok=True)
+    subprocess.run([sys.executable, sr, "role", "claim", "campaign-lead", "--who", "me",
+                    "--session", "S-DEEP", "--pid", str(os.getpid())], cwd=cfg2.root,
+                   capture_output=True, text=True,
+                   env=dict(env2, SHOWRUNNER_CAMPAIGN="zz-last"))
+    loaded = config.load(cfg2.root)
+    spawned = []
+    _real_popen = subprocess.Popen
+
+    class _CountingPopen(_real_popen):
+        def __init__(self, *a, **kw):
+            spawned.append(a[0] if a else kw.get("args"))
+            super().__init__(*a, **kw)
+
+    subprocess.Popen = _CountingPopen
+    try:
+        deep = _R.shadowed_seat(loaded, "S-DEEP")
+        nobody = _R.shadowed_seat(loaded, "S-NOBODY")
+    finally:
+        subprocess.Popen = _real_popen
+    ok("a seat held in the last of 200 campaigns is still found, with its campaign and role",
+       deep is not None and deep[0] == "zz-last" and str(deep[1]).startswith("campaign-lead"),
+       deep)
+    eq("...and a session holding nothing anywhere is told nothing", nobody, None)
+    ok("...and scanning 200 campaigns twice starts at most 10 processes, not two git calls per "
+       "campaign (%d started)" % len(spawned), len(spawned) <= 10, spawned[:5])
 
 
 def test_many_agents_one_monorepo():
@@ -22474,6 +22841,91 @@ def test_a_launched_crawler_runs_as_its_own_tree():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def test_a_resumed_crawler_carries_this_boot():
+    group("`resume` and `launch` record THIS boot beside the new pid, so a Crawler restarted "
+          "after a reboot reads as live (#135)")
+    if not have("git"):
+        skip("the resume-boot group", "git is not installed")
+        return
+    # REPORTED: `record_spawn` wrote the boot token once, and the two calls that record a NEW pid
+    # did not refresh it. After a reboot the resumed process kept the old token, `live` called it
+    # dead, the Crawler waker rang EXITED WITHOUT CLOSING, and its advice was a second `resume`
+    # onto the same tree.
+    cfg = make_repo()
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    stub_dir = tempfile.mkdtemp(prefix="sr-r135-")
+    stub = os.path.join(stub_dir, "claude")
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\necho started\nexec sleep 60\n")
+    os.chmod(stub, 0o755)
+    cfg.data["dispatch"] = dict(cfg.data.get("dispatch") or {}, claude_bin=stub)
+    # A REAL DIFFERENT BOOT in this machine's own scheme — a token from another scheme is
+    # incomparable (`same_boot` -> None) and `live` would not call it dead to begin with.
+    _host, _scheme, _val = util._boot_parts(boot_token_for_test())
+    other_boot = ("%s:%s:%s" % (_host, _scheme, "0" if _val != "0" else "1") if _scheme == "sec"
+                  else "%s:uuid:00000000-0000-0000-0000-000000000000" % _host)
+    ok("the fixture's token is PROVABLY another boot (not cannot-tell)",
+       util.same_boot(other_boot, boot_token_for_test()) is False, other_boot)
+    g = new_graph(cfg)
+    for lid in ("B1", "B2", "B3"):
+        g.add("boot leaf %s" % lid, leaf_id=lid)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+
+    def entry_of(name):
+        return [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == name][0]
+
+    started = []
+    try:
+        # RESUME: a record from a previous boot whose process is gone — the state a reboot leaves.
+        r1 = worktree.spawn(cfg, g.show("B1"), actor="a")
+        campaign.record_spawn(cfg, r1, session="S-B1")
+        campaign.set_state(cfg, r1["crawler"], "running", pid=gone.pid, dispatched_at=1,
+                           boot=other_boot)
+        before = entry_of(r1["crawler"])
+        ok("before the resume, the previous boot's record reads as dead",
+           campaign.live(before) is False, before)
+        out = dispatch.resume(cfg, before, {"rule": "pure-logic", "lane": "headless"}, "go on")
+        started.append(out.get("pid"))
+        after = entry_of(r1["crawler"])
+        eq("a RESUMED Crawler's record carries this boot's token", after.get("boot"),
+           boot_token_for_test())
+        ok("...so `live` reads the resumed process as live while it runs",
+           out.get("launched") is True and campaign.live(after) is True, after)
+
+        # LAUNCH: reached on its own, the record's token is whatever `record_spawn` wrote.
+        r2 = worktree.spawn(cfg, g.show("B2"), actor="a")
+        campaign.record_spawn(cfg, r2, session="S-B2")
+        campaign.set_state(cfg, r2["crawler"], "spawned", boot=other_boot)
+        out2 = dispatch.launch(cfg, r2, {"rule": "pure-logic", "lane": "headless"}, "brief",
+                               "S-B2")
+        started.append(out2.get("pid"))
+        after2 = entry_of(r2["crawler"])
+        eq("a LAUNCHED Crawler's record carries this boot's token", after2.get("boot"),
+           boot_token_for_test())
+        ok("...so `live` reads the launched process as live while it runs",
+           out2.get("launched") is True and campaign.live(after2) is True, after2)
+
+        # COMPANION: the fix must not make every stale record look alive. A previous boot's
+        # record, NOT resumed, naming a pid that answers right now (this one) is still dead.
+        r3 = worktree.spawn(cfg, g.show("B3"), actor="a")
+        campaign.record_spawn(cfg, r3, session="S-B3")
+        campaign.set_state(cfg, r3["crawler"], "running", pid=os.getpid(), dispatched_at=1,
+                           boot=other_boot)
+        stale = entry_of(r3["crawler"])
+        ok("a previous boot's record that was NOT resumed still reads as dead, though its pid "
+           "answers", util.pid_alive(os.getpid()) and campaign.live(stale) is False, stale)
+        eq("...and its recorded token is still the previous boot's", stale.get("boot"),
+           other_boot)
+    finally:
+        for pid in started:
+            if pid:
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
 
 
 def test_resume_restarts_a_crawler_in_its_own_tree():
@@ -29913,7 +30365,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
@@ -29970,6 +30422,8 @@ def main():
                test_a_worktree_is_reclaimed_when_its_work_lands,
                test_a_compacted_agent_is_told_what_it_forgot,
                test_reaching_for_the_wrong_thing_names_the_right_one,
+               test_a_lead_reading_inside_a_crawler_worktree_is_told_the_cheap_route,
+               test_reach_render_substitutes_the_verb_not_a_path_ending_in_showrunner,
                test_only_guards_may_anchor_to_their_own_checkout,
                test_fail_open_is_counted_not_just_announced,
                test_stop_hook_heartbeat,
@@ -29989,7 +30443,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_whoami_short_list, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
+               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001

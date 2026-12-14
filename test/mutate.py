@@ -117,6 +117,13 @@ TARGETS = [
     ("a config default shadowing a held seat", "roles.shadowed_seat", "lib/showrunner/roles.py",
      r"(def shadowed_seat\(cfg, session\):\n)",
      "    return None\ndef _neutered_shadowed_seat(cfg, session):\n"),
+    # THE COST, not the answer. Loading the config once per campaign directory gives the same
+    # answers and starts two git processes per directory; with 2477 directories `whoami` took
+    # over a minute and the SessionStart hook timed out with no greeting.
+    ("the shadowed-seat scan, per campaign", "roles.shadowed_seat", "lib/showrunner/roles.py",
+     r"(            probe = cfg\.for_campaign\(other or \"\"\)\n)",
+     "            from . import config as _config\n"
+     "            probe = _config.load(cfg.root, campaign=(other or \"\"))\n"),
     # Answering None restores the reported failure exactly, and it is invisible from the one
     # place anybody looks: the operator's terminal still resolves the seat, because their shell
     # has the variable. Only the hooks — which are spawned with the session's environment —
@@ -664,6 +671,15 @@ TARGETS = [
     ("the advice text a reach renders", "reach.render", "lib/showrunner/reach.py",
      r"(def render\([^)]*\):\n)",
      "    return \"\"\ndef _neutered_render(hits, sr=None):\n"),
+    # Restoring the blind replace rewrites a path ENDING in showrunner as well as the verb: the
+    # worktree-read advice's `git -C /…/dev/showrunner show` came out with the binary path spliced
+    # into the middle of the checkout path. Every verb-only message still renders right, so only
+    # a message carrying such a path can tell the two apart.
+    ("render substitutes the verb, not the substring", "reach._render_verb",
+     "lib/showrunner/reach.py",
+     r"(def _render_verb\([^)]*\):\n)",
+     "    return message.replace(\"showrunner \", \"%s \" % sr) if sr else message\n"
+     "def _neutered_render_verb(message, sr):\n"),
     ("the mechanism for what a call reached for", "reach.advise", "lib/showrunner/reach.py",
      r"(def advise\([^)]*\):\n)",
      "    return []\ndef _neutered_advise(tool, tool_input, root=None):\n"),
@@ -1637,6 +1653,54 @@ TARGETS = [
     ("another tool's own reach rules", "reach.foreign_rules", "lib/showrunner/reach.py",
      r"(def foreign_rules\(root\):\n)",
      "    return []\ndef _neutered_foreign_rules(root):\n"),
+    # #132. Answering False is the own-Crawler exemption removed: every Crawler is told, on every
+    # tree it reads, to stop reading its own worktree — a notice on the commonest call there is.
+    ("is the reader the Crawler that owns this tree", "reach._reader_owns",
+     "lib/showrunner/reach.py",
+     r"(def _reader_owns\(tree, cwd\):\n)",
+     "    return False\ndef _neutered_reader_owns(tree, cwd):\n"),
+    # Answering True is the requires predicate dropped: a tree with no CLAUDE.md and no rules,
+    # which loads nothing, draws advice to avoid a cost it does not have.
+    ("does a worktree carry instructions on this path", "reach._carries_instructions",
+     "lib/showrunner/reach.py",
+     r"(def _carries_instructions\(tree, path\):\n)",
+     "    return True\ndef _neutered_carries_instructions(tree, path):\n"),
+    # Answering the file's own directory is the worktree-root check widened to any path: a read
+    # beside the main checkout's CLAUDE.md is advised as if it were inside a Crawler's tree.
+    ("which managed worktree a path lies in", "reach._tree_of", "lib/showrunner/reach.py",
+     r"(def _tree_of\(worktree_root, path\):\n)",
+     "    return os.path.dirname(os.path.realpath(path))\n"
+     "def _neutered_tree_of(worktree_root, path):\n"),
+    # Answering nothing read is the Read and Bash call never parsed: the rule cannot fire.
+    ("which files a Read or Bash call reads", "reach._read_paths", "lib/showrunner/reach.py",
+     r"(def _read_paths\(tool, tool_input, cwd\):\n)",
+     "    return []\ndef _neutered_read_paths(tool, tool_input, cwd):\n"),
+    # Answering no branch leaves the advice naming no ref to `git show`.
+    ("which branch a worktree has checked out", "reach._tree_branch", "lib/showrunner/reach.py",
+     r"(def _tree_branch\(tree\):\n)",
+     "    return \"\"\ndef _neutered_tree_branch(tree):\n"),
+    # Answering never told is once-per-tree-per-session lost: every read in the tree is told.
+    ("was this session already told about this tree", "reach._already_told",
+     "lib/showrunner/reach.py",
+     r"(def _already_told\(root, key\):\n)",
+     "    return False\ndef _neutered_already_told(root, key):\n"),
+    # Answering no hit is the whole rule silenced.
+    ("does this call read inside another session's worktree", "reach.worktree_read",
+     "lib/showrunner/reach.py",
+     r"(def worktree_read\(root, call\):\n)",
+     "    return None\ndef _neutered_worktree_read(root, call):\n"),
+    # Answering empty drops the advice after the rule matched.
+    ("the cheap-route advice for a worktree read", "reach._worktree_read_message",
+     "lib/showrunner/reach.py",
+     r"(def _worktree_read_message\(root, call\):\n)",
+     "    return \"\"\ndef _neutered_worktree_read_message(root, call):\n"),
+    # Answering nothing widened leaves an install registered before Read joined the matcher
+    # with a rule its hook never runs for.
+    ("widen an existing reach registration's matcher", "lease._widen_matcher",
+     "lib/showrunner/lease.py",
+     r"(def _widen_matcher\(cfg, paths, event, marker, tools, json, atomic_write_json\):\n)",
+     "    return \"\"\n"
+     "def _neutered_widen_matcher(cfg, paths, event, marker, tools, json, atomic_write_json):\n"),
     ("is a GitHub watch configured", "reach._no_waker_configured", "lib/showrunner/reach.py",
      r"(def _no_waker_configured\(root\):\n)",
      "    return False\ndef _neutered_no_waker(root):\n"),
@@ -1757,6 +1821,17 @@ TARGETS = [
     ("fork linking .showrunner/bin", "lease.fork", "lib/showrunner/lease.py",
      r"(    )provisioned = list\(provisioned\) \+ W\.provision_bin\(cfg, path\)\n",
      "provisioned = list(provisioned)\n"),
+    # #135: the boot token dropped from the call that records a NEW pid. The record keeps the
+    # spawn's token, so a Crawler resumed or launched in a later boot reads as dead to `live`.
+    # `**{},` drops the keyword and leaves the call valid, so the kill is behavioural, not syntax.
+    ("resume recording this boot token", "dispatch.resume", "lib/showrunner/dispatch.py",
+     r"(campaign\.set_state\(cfg, entry\[\"crawler\"\], \"running\", pid=proc\.pid, )"
+     r"boot=boot_token\(\),",
+     "**{},"),
+    ("launch recording this boot token", "dispatch.launch", "lib/showrunner/dispatch.py",
+     r"(campaign\.set_state\(cfg, record\[\"crawler\"\], \"running\", pid=proc\.pid, )"
+     r"boot=boot_token\(\),",
+     "**{},"),
     ("resume linking .showrunner/bin", "dispatch.resume", "lib/showrunner/dispatch.py",
      r"(    )provisioned = _wt\.provision_bin\(cfg, wt\)\n",
      "provisioned = []\n"),
@@ -2476,6 +2551,23 @@ TARGETS = [
     ("the role note's size in the greeting", "roles.note_bytes", "lib/showrunner/roles.py",
      r"(def note_bytes\(notes\):\n)",
      "    return 0\ndef _neutered_note_bytes(notes):\n"),
+    # #133. The compact greeting is the startup one: the reported cost, every compaction.
+    ("the compact greeting", "roles.is_compact", "lib/showrunner/roles.py",
+     r"(def is_compact\(source\):\n)",
+     "    return False\ndef _neutered_is_compact(source):\n"),
+    # An unknown source read as compact: a session whose host sends a new source is told less.
+    ("an unknown source failing open", "roles.is_compact", "lib/showrunner/roles.py",
+     r"(def is_compact\(source\):\n)",
+     "    return source not in ('startup', 'resume', 'clear')\n"
+     "def _unknown_is_compact(source):\n"),
+    # note_on_compact ignored: the role's opt-out read as the default, so the note is re-printed.
+    ("note_on_compact read from the role", "roles.resolution", "lib/showrunner/roles.py",
+     r"(        \"note_on_compact\": )",
+     "True or "),
+    # `whoami --note` printing nothing: the pointer names a command that tells the session nothing.
+    ("the note the compact pointer names", "cli._whoami_note", "lib/showrunner/cli.py",
+     r"(def _whoami_note\(cfg, session\):\n)",
+     "    return 0\ndef _neutered_whoami_note(cfg, session):\n"),
     # "" is an index line with the verb and no purpose.
     ("an index line's purpose", "cli._index_purpose", "lib/showrunner/cli.py",
      r"(def _index_purpose\(purpose\):\n)",

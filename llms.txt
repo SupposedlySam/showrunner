@@ -1412,6 +1412,19 @@ note's text is the operator's and is printed as written. When the binary
 `whoami.sh` runs predates `guide --index`, the hook prints `NO TOOLS INDEX` with the re-pin
 command instead of printing nothing.
 
+**Two shapes: startup and compact.** `whoami.sh` passes SessionStart's `source` as `whoami
+--source`. `compact` gets the compact greeting: seat, campaign and ready-count, the
+ENFORCED/PUBLISHED lines, the short verb list, the guide pointer and the role note, with the
+startup prose (what PUBLISHED means, why a raw `claude -p` is refused, how to verify a premise)
+in one line each. Every other source — startup, resume, clear, unknown, or none — gets the
+startup greeting, so an unrecognized source fails open to the longer one (`roles.is_compact`).
+The role note is re-printed after a compaction by default, since it is the project's rules and
+the session has just lost them. A role in `roles.json` may set `"note_on_compact": false`; the
+compact greeting then prints one line naming the file and `showrunner whoami --note`, which
+prints the note as written (and says so when there is none). `doctor` reports a non-boolean
+value as an error, and it reads as the default. A pinned binary older than `--source` refuses
+the flag; the hook retries without it and the session gets the startup greeting.
+
 **`reach` is REGISTERED BY DEFAULT.** Opt-in advice goes unregistered, and an agent that does not
 know the verb exists hand-rolls a worktree wrapper, a dispatch script and a layer guard instead.
 The verb that exists so an agent need not already know about showrunner cannot be one an agent

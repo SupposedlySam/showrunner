@@ -90,7 +90,8 @@ STATE_IGNORE_SECTIONS = [
      "# absolute paths, and without these lines the files land NEITHER TRACKED NOR IGNORED --\n"
      "# the exact state doctor flags elsewhere, and the state that reopens the leak\n"
      "# config.local.json exists to prevent.",
-     [CONFIG_LOCAL_NAME, "seen-issues.json", "wake-gate-seen.json", "waker-state.json",
+     [CONFIG_LOCAL_NAME, "seen-issues.json", "wake-gate-seen.json", "reach-told.json",
+      "waker-state.json",
       "waker-owner", "waker-decisions.jsonl", "crawler-waker-state.json", "crawler-waker-owner"]),
     ("# The TOOL, not this project — replaced wholesale on upgrade. INSTALLED records which\n"
      "# commit that copy is, so it goes with the copy (pin.INSTALL_STAMP_FILE).",
@@ -368,6 +369,20 @@ class Config:
             self._campaign, self._campaign_source = _cfg_campaign, "config"
         else:
             self._campaign, self._campaign_source = None, None
+
+    def for_campaign(self, campaign):
+        """This same checkout, configured for another campaign, without loading it again.
+
+        Gives the answer `load(self.root, campaign=campaign)` gives, because `load` reads the same
+        files for every campaign and only the campaign changes. What it skips is the work: a load
+        runs two git subprocesses to find the root and the caller's tree, and these are already
+        known. `roles.shadowed_seat` loaded once per campaign directory; with 2477 directories
+        `whoami` took 65 to 105 seconds and the SessionStart hook timed out with no greeting.
+
+        `campaign` follows `load`: "" names the repo-wide campaign and None means "look it up".
+        """
+        return Config(self.data, self.root, self.path, campaign=campaign, tree=self.tree,
+                      user_path=self.user_path, here=self.here)
 
     # -- accessors ---------------------------------------------------------
     def get(self, key, default=None):
