@@ -18202,8 +18202,16 @@ def test_landed_cache_keeps_both_bases():
        seen[0][2] > 0 and seen[1][2] > 0, seen)
     eq("...and once each base has run once, no pass on either reads `git log -p`",
        [r[2] for r in seen[2:]], [0, 0, 0, 0])
-    with open(store_path) as fh:
-        kept = json.load(fh)
+    def kept_file():
+        # A FILE THE SAVE NEVER WROTE IS AN EMPTY ONE HERE, so the assertions below fail on it
+        # rather than raise and take the rest of the group with them.
+        try:
+            with open(store_path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    kept = kept_file()
     eq("...because the file holds one slot per base, each naming what its last pass used",
        sorted(p["base"] for p in kept.get("passes", [])), ["main", "origin/main"])
 
@@ -18225,34 +18233,40 @@ def test_landed_cache_keeps_both_bases():
     eq("after main moves, its pass answers what no cache answers", got, truth("main"))
     got, logs = pass_("origin/main")
     eq("...and origin/main, which did not move, still reads no log", (got, logs), (want_o, []))
-    with open(store_path) as fh:
-        kept = json.load(fh)
+    kept = kept_file()
     eq("...and no range in the file ends at main's old SHA",
-       [k for k in kept["ranges"] if k.split()[1] == old], [])
+       [k for k in kept.get("ranges", []) if k.split()[1] == old], [])
 
     # BOUNDED: naming more bases than LANDED_BASES_KEPT keeps only the most recent slots.
     for i in range(campaign.LANDED_BASES_KEPT + 1):
         sh(["git", "update-ref", "refs/heads/base-%d" % i, "main~%d" % i], cfg.root)
         pass_("base-%d" % i)
-    with open(store_path) as fh:
-        kept = json.load(fh)
+    kept = kept_file()
     eq("naming %d more bases keeps only the %d most recent slots"
        % (campaign.LANDED_BASES_KEPT + 1, campaign.LANDED_BASES_KEPT),
-       [p["base"] for p in kept["passes"]],
+       [p["base"] for p in kept.get("passes", [])],
        ["base-%d" % i for i in range(campaign.LANDED_BASES_KEPT, 0, -1)])
     slots = set()
-    for p in kept["passes"]:
+    for p in kept.get("passes", []):
         slots |= set(p["ranges"])
-    eq("...and every range in the file is named by a surviving slot", sorted(kept["ranges"]),
+    eq("...and every range in the file is named by a surviving slot", sorted(kept.get("ranges", [])),
        sorted(slots))
 
     # A SLOT THAT DOES NOT VALIDATE MAKES THE WHOLE FILE A MISS, like any other bad entry.
-    kept["passes"][0]["ranges"].append("not a key")
-    with open(store_path, "w") as fh:
-        json.dump(kept, fh)
-    got, logs = pass_("base-1")
-    ok("a file whose slot list does not validate is recomputed, with the right answers",
-       got == truth("base-1") and logs, logs)
+    ok("...and there is a slot to corrupt", bool(kept.get("passes")), kept)
+    if kept.get("passes"):
+        kept["passes"][0]["ranges"].append("not a key")
+        with open(store_path, "w") as fh:
+            json.dump(kept, fh)
+        got, logs = pass_("base-1")
+        ok("a file whose slot list does not validate is recomputed, with the right answers",
+           got == truth("base-1") and logs, logs)
+        redone = kept_file()
+        eq("...and rewritten whole: no slot in the new file carries the bad key, and only the "
+           "base that ran has a slot",
+           ([p["base"] for p in redone.get("passes", [])],
+            [p["base"] for p in redone.get("passes", []) if "not a key" in p.get("ranges", [])]),
+           (["base-1"], []))
 
 
 def test_content_in_base_reads_the_names_git_would_quote():
@@ -23765,6 +23779,18 @@ def test_integrated_via_is_one_walk_for_every_finding():
            sum(1 for c in calls if c[:2] == ["for-each-ref", "--contains"]) > 3,
            [c[:2] for c in calls])
 
+    # AND WHEN THE FALLBACK FAILS TOO, nothing is marked: neither path's failure is an answer.
+    # The pair: the same world, unfailed, marks findings, so the empty result is not vacuous.
+    new = world(99)
+    counting(campaign._integrated_via_leaf, cfg, new,
+             lambda a: a[:1] == ["rev-list"] or a[:2] == ["for-each-ref", "--contains"])
+    marked_ok = world(99)
+    campaign._integrated_via_leaf(cfg, marked_ok)
+    ok("the pair: the unfailed world marks findings",
+       any(f.get("integrated_via") for f in marked_ok), len(marked_ok))
+    eq("with the walk AND every containment query failing, no finding is marked",
+       [f["branch"] for f in new if f.get("integrated_via")], [])
+
 
 def test_reconcile_batches_its_ancestry_checks():
     group("reconcile answers merged and empty for every Crawler in one ancestry walk, with the "
@@ -24182,8 +24208,15 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
        len(quiet(calls)), fallback)
     eq("...and one cat-file answers all the others", len(lookups(calls)), 1)
     cold_names = len(names(calls))
-    with open(store_path) as fh:
-        disk = json.load(fh)
+    def on_disk():
+        # A SAVE THAT WROTE NOTHING is an empty file here, so the checks fail rather than raise.
+        try:
+            with open(store_path) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    disk = on_disk()
     ok("the lists are on disk under `names`, keyed by merge-base and tip SHAs",
        disk.get("names") and all(len(k.split()) == 2 and all(len(x) == 40 for x in k.split())
                                  for k in disk["names"]), sorted(disk.get("names") or {}))
@@ -24201,16 +24234,18 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
     eq("...and a fresh store reads that list back", campaign.LandedStore(cfg).changed(*k),
        ["x.txt"])
     campaign.reconcile(cfg, new_graph(cfg), "main", record=False)
-    with open(store_path) as fh:
-        disk = json.load(fh)
+    disk = on_disk()
     # A POISONED LIST IS READ: the cache is the answer, so a wrong entry shows (and a signature
     # change drops it). Every list emptied reads None for every batched branch.
-    poison = dict(disk, names={k: ["nothing-here.txt"] for k in disk["names"]})
-    with open(store_path, "w") as fh:
-        json.dump(poison, fh)
-    pois = got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False))
+    if disk.get("names"):
+        poison = dict(disk, names={k: ["nothing-here.txt"] for k in disk["names"]})
+        with open(store_path, "w") as fh:
+            json.dump(poison, fh)
+        pois = got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False))
+    else:
+        pois = {}     # nothing on disk to poison: the pair below fails rather than raises
     ok("the pair: a cached list is what the batch compares (a poisoned one reads True)",
-       pois["c-plain"] is True, pois)
+       pois.get("c-plain") is True, pois)
     sh(["git", "config", "diff.renameLimit", "77"], cfg.root)
     eq("...and a diff config change invalidates every cached list",
        got(campaign.reconcile(cfg, new_graph(cfg), "main", record=False)), ref)
