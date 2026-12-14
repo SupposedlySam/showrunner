@@ -598,7 +598,13 @@ LANDED_PATCH_ID_ARGS = ("patch-id", "--stable")
 # content_in_base's first diff, cached in the same file: the paths a branch changed since its
 # merge-base, a function of (merge-base, tip) and of the config the signature carries.
 CIB_NAMES_ARGS = ("diff", "--name-only", "-z")
-LANDED_CACHE_VERSION = 2
+LANDED_CACHE_VERSION = 3
+# HOW MANY BASES KEEP THEIR ENTRIES (#138). `gc` judges against origin/HEAD and every other pass
+# against HEAD, so a store that kept only what the CURRENT pass used made the two evict each
+# other whenever HEAD and origin/main differ: a gc after two warm reconciles re-read every
+# `git log -p`, and the reconcile after it re-read them again. Each base named by a pass keeps
+# exactly what ITS last pass used, for the LANDED_BASES_KEPT most recently named bases.
+LANDED_BASES_KEPT = 4
 # The config a cached answer depends on: diff.* (renames, rename limit, ignoreSubmodules, drivers),
 # submodule.* (a gitlink's ignore setting decides whether it is listed), and core.quotePath (how
 # a listed path is spelled).
@@ -631,8 +637,11 @@ class LandedStore:
     file is rewritten whole. Never a partial trust, never "no entries" (which would read False).
     A None ("cannot tell") is never stored, so a git call that failed is retried next run.
 
-    BOUNDED: `save` keeps only the entries this pass used. A range for a merge-base no live
-    Crawler shares, a base that has moved on, a tip that moved: all dropped at the next save.
+    BOUNDED PER BASE: `save` keeps, for each of the LANDED_BASES_KEPT bases most recently passed
+    as `base`, the entries that base's LAST pass used (#138), and nothing else. A slot is the
+    base as NAMED ("main", "origin/main"), not its SHA, so a base that moves replaces its own
+    slot and drops the old SHA's entries at once. A range for a merge-base no live Crawler
+    shares, a tip that moved, a base nobody names any more: all dropped at a later save.
     """
 
     def __init__(self, cfg, path=None):
@@ -645,6 +654,8 @@ class LandedStore:
         self.used_tips = set()
         self.used_names = set()
         self.dirty = False
+        self.base = None        # the base this pass is judged against, AS NAMED: its slot (#138)
+        self.passes = []        # [{"base", "ranges", "tips", "names"}], most recent first
         self._sig = None
         self._conf = None
         self._loaded = False
@@ -726,7 +737,25 @@ class LandedStore:
                     or not all(isinstance(p, str) and p.strip() for p in v)):
                 return
             good_n[(parts[0], parts[1])] = list(v)
+        passes = data.get("passes")
+        if not isinstance(passes, list):
+            return
+        good_p = []
+        for p in passes:
+            if (not isinstance(p, dict) or not isinstance(p.get("base"), str)
+                    or any(not isinstance(p.get(k), list) for k in ("ranges", "tips", "names"))):
+                return
+            keys = {}
+            for k in ("ranges", "tips", "names"):
+                keys[k] = set()
+                for key in p[k]:
+                    parts = key.split(" ") if isinstance(key, str) else []
+                    if len(parts) != 2 or not all(_is_sha(x) for x in parts):
+                        return
+                    keys[k].add((parts[0], parts[1]))
+            good_p.append(dict(keys, base=p["base"]))
         self.ranges, self.tips, self.names = good_r, good_t, good_n
+        self.passes = good_p[:LANDED_BASES_KEPT]
 
     def seed(self, shas):
         """Take {ref: commit sha} already resolved as `ref^{commit}` this pass (by `ancestry`)."""
@@ -789,27 +818,50 @@ class LandedStore:
         self.dirty = True
 
     def save(self):
-        """Keep what this pass used, write it whole, atomically. Never raises: it is a cache."""
+        """Keep what each recent base's last pass used, write it whole, atomically. Never raises.
+
+        This pass's slot is `self.base` as named; it replaces that base's previous slot, and only
+        the LANDED_BASES_KEPT most recent slots survive. An entry is kept when some surviving slot
+        used it. The file is rewritten only when what it would hold differs from what it holds.
+        """
         if not self._loaded:
             return False
         sig = self.signature()
         if sig is None:
             return False
-        ranges = {k: v for k, v in self.ranges.items() if k in self.used_ranges}
-        tips = {k: v for k, v in self.tips.items() if k in self.used_tips}
-        names = {k: v for k, v in self.names.items() if k in self.used_names}
+        mine = {"base": self.base or "", "ranges": set(self.used_ranges),
+                "tips": set(self.used_tips), "names": set(self.used_names)}
+        passes = [mine] + [p for p in self.passes if p["base"] != mine["base"]]
+        passes = passes[:LANDED_BASES_KEPT]
+        keep = {k: set().union(*(p[k] for p in passes)) for k in ("ranges", "tips", "names")}
+        ranges = {k: v for k, v in self.ranges.items() if k in keep["ranges"]}
+        tips = {k: v for k, v in self.tips.items() if k in keep["tips"]}
+        names = {k: v for k, v in self.names.items() if k in keep["names"]}
+        # A slot lists only keys the file still holds, so it never names an entry it cannot vouch for.
+        passes = [{"base": p["base"], "ranges": p["ranges"] & set(ranges),
+                   "tips": p["tips"] & set(tips), "names": p["names"] & set(names)}
+                  for p in passes]
+
+        def shape(ps):
+            return [(p["base"], frozenset(p["ranges"]), frozenset(p["tips"]),
+                     frozenset(p["names"])) for p in ps]
         if (not self.dirty and len(ranges) == len(self.ranges) and len(tips) == len(self.tips)
-                and len(names) == len(self.names)):
+                and len(names) == len(self.names) and shape(passes) == shape(self.passes)):
             return False
         data = {"version": LANDED_CACHE_VERSION, "sig": sig,
                 "ranges": {"%s %s" % k: v for k, v in ranges.items()},
                 "tips": {"%s %s" % k: v for k, v in tips.items()},
-                "names": {"%s %s" % k: v for k, v in names.items()}}
+                "names": {"%s %s" % k: v for k, v in names.items()},
+                "passes": [{"base": p["base"],
+                            "ranges": sorted("%s %s" % k for k in p["ranges"]),
+                            "tips": sorted("%s %s" % k for k in p["tips"]),
+                            "names": sorted("%s %s" % k for k in p["names"])} for p in passes]}
         try:
             atomic_write_json(self.path, data)
         except OSError:
             return False
         self.ranges, self.tips, self.names, self.dirty = ranges, tips, names, False
+        self.passes = passes
         return True
 
 
@@ -1156,7 +1208,9 @@ def measure_tree(path, deadline=None):
     """(bytes, why) for a tree: bytes is None exactly when why is not None. None is NOT zero.
 
     `deadline` is a value of `_clock()`; once it passes the walk stops and answers
-    (None, SIZE_OVER_BUDGET) — never the partial total, which would read as the tree's size."""
+    (None, SIZE_OVER_BUDGET) — never the partial total, which would read as the tree's size.
+    It is checked before every FILE as well as every directory (#138): one directory of a
+    hundred thousand build outputs is a single step of the walk, and overran the budget whole."""
     # `os.walk` DOES NOT RAISE ON A MISSING PATH — it yields nothing, so the naive version
     # returned 0 for a directory that was not there. That is this file's own identity-element
     # defect committed inside the function whose docstring warns about it: 0 reads as "nothing
@@ -1170,6 +1224,8 @@ def measure_tree(path, deadline=None):
         if deadline is not None and _clock() > deadline:
             return None, SIZE_OVER_BUDGET
         for name in files:
+            if deadline is not None and _clock() > deadline:
+                return None, SIZE_OVER_BUDGET
             try:
                 total += os.lstat(os.path.join(root, name)).st_size
             except OSError:
@@ -1313,6 +1369,15 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
     return take, held
 
 
+def _via_record(a):
+    """What a finding integrated through `a` records about it: one builder for the walk and the
+    per-finding fallback, so the two paths cannot drift apart on what they say (#138)."""
+    return {"crawler": a.get("crawler"), "branch": a["branch"],
+            "merged": bool(a.get("merged")),
+            "landed_as": a.get("landed_as") or None,
+            "pr": a.get("integrated_pr")}
+
+
 def _integrated_via_leaf(cfg, findings):
     """Mark each unintegrated finding whose tip is an ancestor of an integrated leaf's branch.
 
@@ -1339,18 +1404,36 @@ def _integrated_via_leaf(cfg, findings):
     is resolved exactly as before (the bare name); anchors are matched by exact branch name under
     refs/heads/, never by prefix. An anchor deleted since `anchors` was built is simply not
     listed, which is what the pair loop's failed query also concluded.
+
+    AND ONE ANCESTRY WALK FOR ALL OF THEM, NOT A QUERY PER FINDING (#138). Each `for-each-ref
+    --contains` tests every local branch, so on a monorepo checkout one gc spent 8.4 s here.
+    `ancestry` answers every (finding, anchor) pair with `merge-base --is-ancestor`'s own answer
+    in three calls, and the first anchor in order that holds the tip still wins. A pair is never
+    built from a finding and its own branch. A name that does not resolve is in no answered pair,
+    so it is marked through nothing and vouches for nothing, which is what its failed
+    `for-each-ref` concluded. Only when the walk itself fails is each finding asked the
+    per-finding way above, so a failed walk marks nothing on its own.
     """
     anchors = [f for f in findings
                if f.get("branch") and f.get("branch_exists")
                and (f.get("merged") or f.get("content_in_base") is True or f.get("landed_as")
                     or f.get("integrated_pr"))]
     heads = "refs/heads/"
-    for f in findings:
-        if (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
-                or f.get("integrated_via") or f.get("integrated_pr")
-                or not f.get("branch_exists")):
-            continue
-        if not any(a["branch"] != f.get("branch") for a in anchors):
+    todo = [f for f in findings
+            if not (f.get("merged") or f.get("content_in_base") or f.get("landed_as")
+                    or f.get("integrated_via") or f.get("integrated_pr")
+                    or not f.get("branch_exists"))
+            and any(a["branch"] != f.get("branch") for a in anchors)]
+    if not todo:
+        return
+    walk = ancestry(cfg, [(f["branch"], heads + a["branch"]) for f in todo for a in anchors
+                          if a["branch"] != f["branch"]])
+    for f in todo:
+        if walk is not None:
+            for a in anchors:
+                if walk.get((f["branch"], heads + a["branch"])):
+                    f["integrated_via"] = _via_record(a)
+                    break
             continue
         rc, out, _ = git(["for-each-ref", "--contains", f["branch"], "--format=%(refname)",
                           heads], cwd=cfg.root)
@@ -1361,10 +1444,7 @@ def _integrated_via_leaf(cfg, findings):
             if a["branch"] == f.get("branch"):
                 continue
             if a["branch"] in holding:
-                f["integrated_via"] = {"crawler": a.get("crawler"), "branch": a["branch"],
-                                       "merged": bool(a.get("merged")),
-                                       "landed_as": a.get("landed_as") or None,
-                                       "pr": a.get("integrated_pr")}
+                f["integrated_via"] = _via_record(a)
                 break
 
 
@@ -1592,6 +1672,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
     _cwds = [None]          # one process listing per call, and only if a dead tree needs it
     _landed = {}            # landed_as's patch-ids, per (merge-base, base), for this pass
     _store = LandedStore(cfg)   # ...and the same ids on disk, across passes (#128)
+    _store.base = base          # ...each base keeping what its own last pass used (#138)
     _latest = latest_by_leaf(data.get("crawlers", []))
     # ONE ANCESTRY WALK FOR THE WHOLE PASS (#134): `merged` is "is the branch an ancestor of
     # base" and `empty` is "is it an ancestor of its recorded base_sha", and asking each per

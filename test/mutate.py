@@ -434,6 +434,30 @@ TARGETS = [
     ("landed cache: the save", "campaign.LandedStore.save", "lib/showrunner/campaign.py",
      r"(    def save\(self\):\n)",
      "        return False\n    def _neutered_save(self):\n"),
+    # #138: each base keeps what ITS last pass used. Each of these restores a way two bases
+    # evict each other (or a bound that stops holding), and the two-base group sees it.
+    ("landed cache: other bases' slots survive a save", "campaign.LandedStore.save",
+     "lib/showrunner/campaign.py",
+     r"(        passes = \[mine\] \+ )\[p for p in self\.passes if p\[\"base\"\] != "
+     r"mine\[\"base\"\]\]\n",
+     "[]\n"),
+    ("landed cache: a base replaces its own slot", "campaign.LandedStore.save",
+     "lib/showrunner/campaign.py",
+     r"(        passes = \[mine\] \+ \[p for p in self\.passes )if p\[\"base\"\] != "
+     r"mine\[\"base\"\]\]\n",
+     "]\n"),
+    ("landed cache: the slot bound", "campaign.LandedStore.save", "lib/showrunner/campaign.py",
+     r"(        passes = )passes\[:LANDED_BASES_KEPT\]\n",
+     "passes\n"),
+    ("landed cache: a slot key that does not validate", "campaign.LandedStore.load",
+     "lib/showrunner/campaign.py",
+     r"(                    if len\(parts\) != 2 or not all\(_is_sha\(x\) for x in parts\):\n)"
+     r"                        return\n",
+     "                        continue\n"),
+    ("reconcile names its base to the store", "campaign.reconcile", "lib/showrunner/campaign.py",
+     r"(    _store = LandedStore\(cfg\)   # \.\.\.and the same ids on disk, across passes "
+     r"\(#128\)\n)    _store\.base = base [^\n]*\n",
+     "    pass\n"),
     ("patch-ids of a patch", "campaign._patch_id", "lib/showrunner/campaign.py",
      r"(def _patch_id\(cfg, patch\):\n)",
      "    return None\ndef _neutered_patch_id(cfg, patch):\n"),
@@ -475,12 +499,12 @@ TARGETS = [
      "\n"),
     ("a landed_as leaf skips the via pass", "campaign._integrated_via_leaf",
      "lib/showrunner/campaign.py",
-     r"(        if \(f\.get\(\"merged\"\) or f\.get\(\"content_in_base\"\) )"
-     r"or f\.get\(\"landed_as\"\)\n",
+     r"(    todo = \[f for f in findings\n            if not \(f\.get\(\"merged\"\) or "
+     r"f\.get\(\"content_in_base\"\) )or f\.get\(\"landed_as\"\)\n",
      "\n"),
-    ("the via record's landed_as", "campaign._integrated_via_leaf",
+    ("the via record's landed_as", "campaign._via_record",
      "lib/showrunner/campaign.py",
-     r"(                                       \"landed_as\": )a\.get\(\"landed_as\"\) or None,\n",
+     r"(            \"landed_as\": )a\.get\(\"landed_as\"\) or None,\n",
      "None,\n"),
     # #131: one `for-each-ref --contains` per finding replaced a query per (finding, anchor). The
     # three things the pair loop got right by construction and the batch must keep on purpose:
@@ -501,6 +525,21 @@ TARGETS = [
      r"(        for a in anchors:\n)            if a\[\"branch\"\] == f\.get\(\"branch\"\):\n"
      r"                continue\n",
      "            pass\n"),
+    # #138: one ancestry walk answers every finding. The same three rules, on the walk's path:
+    # first anchor in order, a failed walk is no answer, and no pair of a branch with itself.
+    ("the walk: the first anchor in order wins", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(        if walk is not None:\n)            for a in anchors:\n",
+     "            for a in reversed(anchors):\n"),
+    ("the walk: a failed walk is not an answer", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(                          if a\[\"branch\"\] != f\[\"branch\"\]\]\)\n)",
+     "    walk = walk if walk is not None else {}\n"),
+    ("the walk: no pair of a finding with its own branch", "campaign._integrated_via_leaf",
+     "lib/showrunner/campaign.py",
+     r"(    walk = ancestry\(cfg, \[\(f\[\"branch\"\], heads \+ a\[\"branch\"\]\) for f in todo "
+     r"for a in anchors\n)                          if a\[\"branch\"\] != f\[\"branch\"\]\]\)\n",
+     "                          ])\n"),
     # #134: `merged` and `empty` for every Crawler come from ONE ancestry walk. For each check,
     # the two ways a batch goes quietly wrong: it drops a branch (which falls back to a
     # per-record call -- the cost test sees it), and a failed batch marks everything.
@@ -751,6 +790,13 @@ TARGETS = [
     ("#136 the tree size budget check", "campaign.measure_tree", "lib/showrunner/campaign.py",
      r"(    for root, _dirs, files in os\.walk\(path, onerror=failed\.append\):\n)",
      "        deadline = None\n"),
+    # #138: THE PER-FILE CHECK REMOVED. One flat directory is one step of the walk, so it is
+    # summed whole however long it takes.
+    ("#138 the per-file size budget check", "campaign.measure_tree",
+     "lib/showrunner/campaign.py",
+     r"(        for name in files:\n)            if deadline is not None and _clock\(\) > "
+     r"deadline:\n                return None, SIZE_OVER_BUDGET\n",
+     "            pass\n"),
     # #136: THE FLUSH REMOVED. Doctor's stdout stays block-buffered into a pipe, so a doctor
     # killed partway shows nothing of the sections it finished.
     ("#136 doctor's line-buffered stdout", "cli.cmd_doctor", "lib/showrunner/cli.py",
