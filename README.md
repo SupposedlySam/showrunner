@@ -572,7 +572,9 @@ range again. The file is read in full or not at all. It is ignored entirely when
 not parse, fails validation, carries another format version, or has a different signature. The
 signature covers the git arguments used, `git --version`, the repo's `diff.*`, `submodule.*` and
 `core.quotePath` config, and the content of `.gitmodules`. A git
-failure is never stored. Each save keeps only the entries that pass used. `snapshot` saves it too:
+failure is never stored. Each save keeps, for each of the four bases most recently named (`HEAD`,
+`origin/main`, ...), the entries that base's last pass used, so `reconcile` on `HEAD` and `gc` on
+`origin/main` do not evict each other's entries. `snapshot` saves it too:
 it is derived local state, not the campaign record, which `snapshot` still never writes. The cache changes only how often git is asked, never what the patch-id ground
 answers.
 
