@@ -445,6 +445,116 @@ def content_in_base(cfg, branch, base, known=None, mbs=None):
     return rc == 0
 
 
+# A listed path the batch below cannot look up as itself: one git quoted (core.quotePath), one
+# the per-record pathspec would glob or read as magic, or one with edge whitespace. Each goes
+# the per-record way, so the answer stays whatever that path gives, whatever that is.
+_PATHSPEC_SPECIAL = set('*?[\\')
+# Config under which `diff --quiet` can call two different entries equal: an external diff, a
+# textconv or a driver command (diff from contents), or ignored submodules. Any of it sends the
+# whole batch the per-record way.
+_CIB_CONFIG_RE = re.compile(r"^diff\.(external|ignoresubmodules|.*\.(textconv|command))( |$)",
+                            re.I)
+
+
+def _literal(path):
+    return (bool(path) and path[0] not in '":' and path == path.strip()
+            and not (set(path) & _PATHSPEC_SPECIAL))
+
+
+def content_in_base_batch(cfg, branches, base, shas, store, mbs=None):
+    """content_in_base for many branches at once: {branch: True / False / None}.
+
+    THE SECOND DIFF IS A LOOKUP (#134). `diff --quiet base branch -- <files>` asks whether each
+    listed path names the same entry, object id and mode, on both sides; tree-to-tree, git
+    compares exactly those, and an absent path equals an absent path. So one
+    `cat-file --batch-check` over `base:path` and `tip:path` for every branch's paths answers
+    every branch. The first diff, the `--name-only` list, depends only on (merge-base, tip) and
+    the store's signature, so it is kept on disk beside landed_as's patch-ids.
+
+    A BRANCH THIS DOES NOT ANSWER IS LEFT OUT, and the caller asks it the per-record way:
+      - its tip or base was not resolved this pass;
+      - a listed path is not literal (see `_literal`), so the pathspec would not mean the path;
+      - two sides differ on a tree or a gitlink, where submodule ignore settings can apply;
+      - the cat-file line for any of its paths does not parse;
+      - the whole batch, when diff config could make different entries compare equal
+        (`_CIB_CONFIG_RE`, or GIT_EXTERNAL_DIFF), or when cat-file itself fails.
+    None is answered here exactly where the per-record path answers it: merge-base or the name
+    list failed, or the branch changed no path.
+    """
+    base_sha = shas.get(base)
+    conf = store.config()
+    if (not _is_sha(base_sha) or conf is None or os.environ.get("GIT_EXTERNAL_DIFF")
+            or any(_CIB_CONFIG_RE.match(line) for line in conf)):
+        return {}
+    ans, want = {}, {}
+    for br in dict.fromkeys(branches):
+        tip = shas.get(br)
+        if not _is_sha(tip):
+            continue
+        rc, mb = _merge_base(cfg, base, br, mbs)
+        mb = (mb or "").strip()
+        if rc != 0 or not mb:
+            ans[br] = None
+            continue
+        files = store.changed(mb, tip) if _is_sha(mb) else None
+        if files is None:
+            try:
+                rc, out, _ = git(list(CIB_NAMES_ARGS) + [mb, tip], cwd=cfg.root)
+            except (UnicodeDecodeError, OSError):
+                continue
+            if rc != 0:
+                ans[br] = None
+                continue
+            files = [f for f in (out or "").splitlines() if f.strip()]
+            if _is_sha(mb):
+                store.put_changed(mb, tip, files)
+        if not files:
+            ans[br] = None
+        elif all(_literal(f) for f in files):
+            want[br] = (tip, files)
+    if not want:
+        return ans
+    lines = []
+    for tip, files in want.values():
+        for f in files:
+            lines += ["%s:%s" % (base_sha, f), "%s:%s" % (tip, f)]
+    try:
+        rc, out, _ = git(["cat-file", "--batch-check=%(objectname) %(objectmode) %(objecttype)"],
+                         cwd=cfg.root, input="".join(x + "\n" for x in lines))
+    except (UnicodeDecodeError, OSError):
+        return ans
+    got = (out or "").split("\n")
+    if rc != 0 or len(got) < len(lines):
+        return ans
+
+    def entry(asked, line):
+        if line == asked + " missing":
+            return ("missing",)
+        parts = line.split(" ")
+        if (len(parts) == 3 and _is_sha(parts[0]) and len(parts[1]) == 6
+                and parts[1].isdigit() and parts[2] in ("blob", "tree", "commit")):
+            return tuple(parts)
+        return None
+
+    i = 0
+    for br, (tip, files) in want.items():
+        verdict = True
+        for _ in files:
+            a = entry(lines[i], got[i])
+            b = entry(lines[i + 1], got[i + 1])
+            i += 2
+            if a is None or b is None:
+                verdict = None
+            elif verdict is not None and a != b:
+                if "tree" in a + b or "commit" in a + b:
+                    verdict = None
+                elif verdict is True:
+                    verdict = False
+        if verdict is not None:
+            ans[br] = verdict
+    return ans
+
+
 def _patch_id(cfg, patch):
     """`git patch-id --stable` over `patch`: [(patch_id, commit_or_zeros)], or None on failure."""
     rc, out, _ = run(["git", "patch-id", "--stable"], cwd=cfg.root, input=patch)
@@ -465,7 +575,14 @@ def _patch_id(cfg, patch):
 LANDED_DIFF_ARGS = ("diff", "--no-color", "--no-ext-diff")
 LANDED_LOG_ARGS = ("log", "-p", "--no-color", "--no-ext-diff", "--format=commit %H")
 LANDED_PATCH_ID_ARGS = ("patch-id", "--stable")
-LANDED_CACHE_VERSION = 1
+# content_in_base's first diff, cached in the same file: the paths a branch changed since its
+# merge-base, a function of (merge-base, tip) and of the config the signature carries.
+CIB_NAMES_ARGS = ("diff", "--name-only")
+LANDED_CACHE_VERSION = 2
+# The config a cached answer depends on: diff.* (renames, rename limit, ignoreSubmodules, drivers),
+# submodule.* (a gitlink's ignore setting decides whether it is listed), and core.quotePath (how
+# a listed path is spelled).
+LANDED_CONFIG_RE = r"^(diff\.|submodule\.|core\.quotepath$)"
 _HEX = set("0123456789abcdef")
 
 
@@ -483,9 +600,10 @@ class LandedStore:
     WHAT IS KEPT, all keyed by full SHAs, never by a ref name that can move:
       ranges  "<merge-base> <base>" -> {"ids": {patch-id: first sha with it}, "dups": bool}
       tips    "<merge-base> <branch tip>" -> the branch's one patch-id
-    plus the format version and a signature of everything the ids depend on (the git argv above,
-    `git --version`, and the repo's `diff.*` config). Either one differing makes the WHOLE file a
-    miss.
+      names   "<merge-base> <branch tip>" -> the paths `git diff --name-only` lists (content_in_base)
+    plus the format version and a signature of everything the answers depend on (the git argv
+    above, `git --version`, the config LANDED_CONFIG_RE matches, and the main checkout's
+    .gitmodules). Either one differing makes the WHOLE file a miss.
 
     A WRONG ENTRY READS "LANDED" FOR WORK THAT NEVER LANDED, and that licenses removing a tree.
     So a file that is missing, unreadable, truncated, of another version or signature, or whose
@@ -502,26 +620,46 @@ class LandedStore:
         self.path = path or os.path.join(cfg.scratch_root, "_cache", "landed.json")
         self.ranges = {}
         self.tips = {}
+        self.names = {}
         self.used_ranges = set()
         self.used_tips = set()
+        self.used_names = set()
         self.dirty = False
         self._sig = None
+        self._conf = None
         self._loaded = False
         self._bases = {}
 
+    def config(self):
+        """The LANDED_CONFIG_RE config lines, read once per pass. None: cannot tell."""
+        if self._conf is None:
+            # rc 1 is "no such keys", a real answer; anything else is a read that did not happen.
+            rc, conf, _ = git(["config", "--get-regexp", LANDED_CONFIG_RE], cwd=self.cfg.root)
+            if rc not in (0, 1):
+                return None
+            self._conf = sorted((conf or "").splitlines())
+        return self._conf
+
     def signature(self):
-        """What every cached id depends on besides the SHAs in its key. None: cannot tell."""
+        """What every cached answer depends on besides the SHAs in its key. None: cannot tell."""
         if self._sig is None:
             rc, ver, _ = git(["--version"], cwd=self.cfg.root)
             if rc != 0:
                 return None
-            # rc 1 is "no such keys", a real answer; anything else is a read that did not happen.
-            rc, conf, _ = git(["config", "--get-regexp", r"^diff\."], cwd=self.cfg.root)
-            if rc not in (0, 1):
+            conf = self.config()
+            if conf is None:
+                return None
+            import hashlib
+            try:
+                with open(os.path.join(self.cfg.root, ".gitmodules"), "rb") as fh:
+                    mods = hashlib.sha256(fh.read()).hexdigest()
+            except FileNotFoundError:
+                mods = None
+            except OSError:
                 return None
             self._sig = json.dumps({"diff": LANDED_DIFF_ARGS, "log": LANDED_LOG_ARGS,
-                                    "patch_id": LANDED_PATCH_ID_ARGS, "git": ver.strip(),
-                                    "config": sorted((conf or "").splitlines())},
+                                    "patch_id": LANDED_PATCH_ID_ARGS, "names": CIB_NAMES_ARGS,
+                                    "git": ver.strip(), "config": conf, "gitmodules": mods},
                                    sort_keys=True)
         return self._sig
 
@@ -544,10 +682,11 @@ class LandedStore:
             return
         if sig is None or data.get("sig") != sig:
             return
-        ranges, tips = data.get("ranges"), data.get("tips")
-        if not isinstance(ranges, dict) or not isinstance(tips, dict):
+        ranges, tips, names = data.get("ranges"), data.get("tips"), data.get("names")
+        if (not isinstance(ranges, dict) or not isinstance(tips, dict)
+                or not isinstance(names, dict)):
             return
-        good_r, good_t = {}, {}
+        good_r, good_t, good_n = {}, {}, {}
         for k, v in ranges.items():
             parts = k.split(" ") if isinstance(k, str) else []
             if (len(parts) != 2 or not all(_is_sha(x) for x in parts) or not isinstance(v, dict)
@@ -561,7 +700,13 @@ class LandedStore:
             if len(parts) != 2 or not all(_is_sha(x) for x in parts) or not _is_sha(v):
                 return
             good_t[(parts[0], parts[1])] = v
-        self.ranges, self.tips = good_r, good_t
+        for k, v in names.items():
+            parts = k.split(" ") if isinstance(k, str) else []
+            if (len(parts) != 2 or not all(_is_sha(x) for x in parts) or not isinstance(v, list)
+                    or not all(isinstance(p, str) and p.strip() for p in v)):
+                return
+            good_n[(parts[0], parts[1])] = list(v)
+        self.ranges, self.tips, self.names = good_r, good_t, good_n
 
     def seed(self, shas):
         """Take {ref: commit sha} already resolved as `ref^{commit}` this pass (by `ancestry`)."""
@@ -588,6 +733,20 @@ class LandedStore:
     def put_tip(self, mb, tip, pid):
         self.tips[(mb, tip)] = pid
         self.used_tips.add((mb, tip))
+        self.dirty = True
+
+    def changed(self, mb, tip):
+        """content_in_base's `diff --name-only mb tip` list from disk, or None."""
+        self.load()
+        v = self.names.get((mb, tip))
+        if v is not None:
+            self.used_names.add((mb, tip))
+        return v
+
+    def put_changed(self, mb, tip, paths):
+        self.load()     # a store never loaded is never saved, and a later load would drop this
+        self.names[(mb, tip)] = list(paths)
+        self.used_names.add((mb, tip))
         self.dirty = True
 
     def range(self, mb, base):
@@ -618,16 +777,19 @@ class LandedStore:
             return False
         ranges = {k: v for k, v in self.ranges.items() if k in self.used_ranges}
         tips = {k: v for k, v in self.tips.items() if k in self.used_tips}
-        if not self.dirty and len(ranges) == len(self.ranges) and len(tips) == len(self.tips):
+        names = {k: v for k, v in self.names.items() if k in self.used_names}
+        if (not self.dirty and len(ranges) == len(self.ranges) and len(tips) == len(self.tips)
+                and len(names) == len(self.names)):
             return False
         data = {"version": LANDED_CACHE_VERSION, "sig": sig,
                 "ranges": {"%s %s" % k: v for k, v in ranges.items()},
-                "tips": {"%s %s" % k: v for k, v in tips.items()}}
+                "tips": {"%s %s" % k: v for k, v in tips.items()},
+                "names": {"%s %s" % k: v for k, v in names.items()}}
         try:
             atomic_write_json(self.path, data)
         except OSError:
             return False
-        self.ranges, self.tips, self.dirty = ranges, tips, False
+        self.ranges, self.tips, self.names, self.dirty = ranges, tips, names, False
         return True
 
 
@@ -1040,7 +1202,7 @@ def reclaimable(cfg, graph, base="HEAD", caveat="", online=False):
     # resolves its own copy, so the decisions were right while every row below formatted the
     # caller's raw argument: `integrate` passes None, and reported "merged into None".
     base = base_branch(cfg, base)
-    findings = reconcile(cfg, graph, base)
+    findings = reconcile(cfg, graph, base, live_status=False)
     _integrated_via_leaf(cfg, findings)
     if online:
         from . import prproof
@@ -1373,7 +1535,7 @@ def _is_tracked(cfg, path):
     return False if rc2 == 0 else None
 
 
-def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
+def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True):
     """Answer the first question a resumed orchestrator has to ask.
 
     Returns a list of per-Crawler findings. Nothing here mutates anything: reconciliation
@@ -1394,6 +1556,10 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
 
     `record=False` is for the verbs that promise to write nothing: the block transitions
     `_journal_block` appends to the event journal are skipped (see there).
+
+    `live_status=False` skips `git status` in a tree whose holder is alive, and leaves that
+    finding's `uncommitted`, `provisioning`, `uncommitted_unknown` and `tree` ABSENT. For callers
+    that read those only on trees nobody holds: `gc`'s reclaim, `reap`, `snapshot`.
     """
     data = load(cfg)
     # ONE ref read for the whole pass (#76). Three branch questions per Crawler, each its own
@@ -1412,7 +1578,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
     # Crawler was over half the subprocesses of a warm pass. A pair the walk did not answer --
     # or every pair, when a call in it failed -- is asked the per-record way below, so a failed
     # batch marks nothing.
-    _anc, _mbs, _shas = {}, {}, {}
+    _anc, _mbs, _shas, _cib = {}, {}, {}, {}
     if deep:
         _pairs = []
         for entry in data.get("crawlers", []):
@@ -1423,6 +1589,11 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
                     _pairs.append((br, entry["base_sha"]))
         _anc = ancestry(cfg, _pairs, _shas) or {}
         _store.seed(_shas)
+        # ...and content_in_base for every branch the walk called unmerged, in one cat-file
+        # (#134). A branch it leaves out is asked the per-record way below.
+        _cib = content_in_base_batch(
+            cfg, [br for br, b in _pairs if b == base and _anc.get((br, b)) is False],
+            base, _shas, _store, _mbs)
     for entry in data.get("crawlers", []):
         wt = cfg.abspath(entry.get("worktree"))
         scratch = cfg.abspath(entry.get("scratch"))
@@ -1461,6 +1632,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         # git calls per Crawler, and the shallow path exists because that fan-out once put
         # `waiting` past a consumer's probe timeout.
         f["content_in_base"] = (True if f["merged"] else
+                                _cib[_br] if f["merged"] is False and _br in _cib else
                                 content_in_base(cfg, _br, base, known, _mbs))
         # THE FOURTH GROUND, asked only when the cheaper two did not answer: a branch squash-merged
         # and then edited again on base. `_landed` keeps the `git log -p` to one per merge-base,
@@ -1480,7 +1652,14 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         # are two different facts, and reporting only the first calls an errored Crawler
         # healthy. Observed doing exactly that.
         f["session_health"] = _dispatch.session_health(cfg, entry)
-        if f["worktree_exists"] and deep:
+        if f["worktree_exists"] and not live_status and f["alive"]:
+            # A LIVE TREE'S STATUS IS NOT READ when the caller says it reads none (#134): the
+            # verdict ladder answers LIVE above every clause that reads it, and `gc`, `reap` and
+            # `snapshot` read it only for trees nobody holds. The keys are ABSENT, as in the
+            # shallow mode, so a reader that does reach for one fails loudly instead of reading
+            # "clean". `reconcile` itself prints every tree's count and passes the default.
+            del f["uncommitted"]
+        elif f["worktree_exists"] and deep:
             # `dirty` returns None when git itself failed, and `or []` turned that into "no
             # uncommitted work" — a positive claim about somebody's tree derived from a read
             # that did not happen, and the one that decides whether a dead Crawler's tree is
@@ -1505,8 +1684,9 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True):
         # the words "safe to clean up". A failed read must not collapse into it: `reap` already
         # refuses to print "no uncommitted work found" over a git that errored, and a verdict
         # derived from the same read owes the same restraint.
-        f["tree"] = ("unknown" if f.get("uncommitted_unknown")
-                     else "dirty" if f["uncommitted"] else "clean")
+        if "uncommitted" in f:
+            f["tree"] = ("unknown" if f.get("uncommitted_unknown")
+                         else "dirty" if f["uncommitted"] else "clean")
         if scratch and os.path.isdir(scratch):
             f["scratch_files"] = [x for x in sorted(os.listdir(scratch)) if x != "README.txt"]
         f["questions"] = recorded_questions(scratch)
@@ -1957,7 +2137,7 @@ def reap(cfg, graph, base="HEAD", apply=False):
 
     # 3. Worktrees and scratch dirs of dead Crawlers. Reported, never deleted: they may
     #    hold the only copy of real work.
-    for f in reconcile(cfg, graph, base):
+    for f in reconcile(cfg, graph, base, live_status=False):
         # NEVER COMMITTED BELONGS IN THIS BLOCK, whatever the leaf says. The filter used to key
         # on ABANDONED alone, which reads as "whose owner is gone" — but the property this block
         # is about is "this tree may hold the only copy of real work", and a leaf closed over an

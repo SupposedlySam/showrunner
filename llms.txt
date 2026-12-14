@@ -567,7 +567,12 @@ unintegrated. A null means "could not tell", never "no":
 - `merged`: the branch is an ancestor of the base. null when the branch is gone.
 - `content_in_base`: the base already holds every byte the branch changed, which is how a
   squash-merge shows up (`merged` stays false). true when `merged` is. null when git could not
-  answer, the branch is gone, or it changed nothing.
+  answer, the branch is gone, or it changed nothing. Every unmerged branch's changed paths are
+  compared in one `git cat-file --batch-check` (object id and mode, base against tip). A branch is
+  diffed on its own instead when a path is not a literal pathspec (quoted, globbing, or starting
+  with `:`), when a tree or gitlink differs, or, for all of them, when diff config could call
+  different entries equal (`diff.external`, `GIT_EXTERNAL_DIFF`, `diff.ignoreSubmodules`, a
+  `diff.*.textconv` or `diff.*.command`). The changed-path lists are cached beside the patch-ids.
 - `landed_as`: `{sha, subject}` of the commit in the base, since the merge-base, whose
   `git patch-id --stable` equals that of the branch's whole diff: the branch landed as that one
   commit, which is how a squash-merge shows up after the base edited the same files again.
@@ -579,7 +584,8 @@ unintegrated. A null means "could not tell", never "no":
   `(merge-base, base)` range each, plus each `(merge-base, branch tip)` diff. With the base
   unchanged, no `git log -p` runs. A base that moved forward reads only old..new. A rewritten base,
   a repeated id, or a file that is missing, unparseable, of another version or signature (git
-  argv, `git --version`, `diff.*` config) is recomputed in full. Failures are never stored. A save
+  argv, `git --version`, `diff.*`, `submodule.*` and `core.quotePath` config, `.gitmodules`) is
+  recomputed in full. Failures are never stored. A save
   keeps only what that pass used. `snapshot` saves it too: it is derived local state, not the
   campaign record. The answer is the same with or without the cache.
 - `branch_exists`: the recorded branch still exists locally.

@@ -563,13 +563,15 @@ harness installer writes when spawn provisions the tree.
 **The patch-id cache.** The patch-id ground keeps its patch-ids in
 `<scratch_root>/_cache/landed.json` (by default `.showrunner/scratch/_cache/landed.json`), which the
 state dir's `.gitignore` already covers. It stores, by full SHA, each `(merge-base, base)` range's
-patch-ids and each `(merge-base, branch tip)` diff's patch-id. A later `reconcile`, `gc` or
+patch-ids, each `(merge-base, branch tip)` diff's patch-id, and each `(merge-base, branch tip)`
+list of changed paths that `content_in_base` reads. A later `reconcile`, `gc` or
 `snapshot` whose base has not moved reads no `git log -p`. When the base moves forward, it reads
 only the new commits, from the old base to the new one. A base that was rewritten (the old base is
 not an ancestor of the new one), or a patch-id that occurs more than once, makes it read the whole
 range again. The file is read in full or not at all. It is ignored entirely when it is missing, does
 not parse, fails validation, carries another format version, or has a different signature. The
-signature covers the git arguments used, `git --version`, and the repo's `diff.*` config. A git
+signature covers the git arguments used, `git --version`, the repo's `diff.*`, `submodule.*` and
+`core.quotePath` config, and the content of `.gitmodules`. A git
 failure is never stored. Each save keeps only the entries that pass used. `snapshot` saves it too:
 it is derived local state, not the campaign record, which `snapshot` still never writes. The cache changes only how often git is asked, never what the patch-id ground
 answers.
