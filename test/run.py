@@ -9744,6 +9744,16 @@ def test_doctor_bounds_what_scales_with_the_worktrees():
        "partial total", got, (None, campaign.SIZE_OVER_BUDGET))
     ok("...and stops partway through its files, so the deadline is checked per file",
        ticks[0] < 20, ticks[0])
+    ticks[0] = 0
+    campaign._clock = fake_clock
+    try:
+        via_gc = campaign.tree_bytes(flat, 5.5)
+    finally:
+        campaign._clock = real_clock
+    eq("...and tree_bytes, what gc sizes a tree with, answers None for it (printed `?`), not "
+       "a number smaller than the tree", via_gc, None)
+    ok("...having read the clock between files of the one directory, not just once before it",
+       3 < ticks[0] < 20, ticks[0])
     eq("the pair: the same directory with time to spare measures exactly",
        campaign.measure_tree(flat, campaign._clock() + 60), (2000, None))
 
