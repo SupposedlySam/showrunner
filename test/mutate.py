@@ -727,6 +727,9 @@ TARGETS = [
      "lib/showrunner/prproof.py",
      r"(    plus = \[ln for ln in lines if ln\.startswith\(\"\+ \"\)\]\n)",
      "    plus = []\n"),
+    # ACCEPTED AS THIN, declared rather than inflated: a leaf range holding a merge is one
+    # narrow shape, and two assertions see it — the reason a merge-plus-unrelated range gives,
+    # and the range whose every other commit IS on the head, where only this check refuses.
     ("a merge in the leaf's range vouched for by patch-id", "prproof.carried",
      "lib/showrunner/prproof.py",
      r"(        return None, \"its commits missing from %s could not be listed\" % label\n)",

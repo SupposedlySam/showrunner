@@ -24752,6 +24752,12 @@ def test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch():
     ok("carry REFUSES a target branch that does not exist",
        q.returncode != 0 and "no-such-branch is not a local branch" in q.stderr,
        q.stdout + q.stderr)
+    # A revision that RESOLVES to the carrying commit is still not a branch: no PR names
+    # `ticket-7~0` as its head, so recording it would ask GitHub a question with no answer.
+    q = carry("cm1", "ticket-7~0")
+    ok("carry REFUSES a revision expression even when it resolves to the carrying commit",
+       q.returncode != 0 and "ticket-7~0 is not a local branch" in q.stderr,
+       q.stdout + q.stderr)
     q = carry("cu1", "ticket-7")
     ok("carry REFUSES a leaf whose work is not on the target",
        q.returncode != 0 and "not on ticket-7 by either exact test" in q.stderr,
@@ -24813,6 +24819,18 @@ def test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch():
     how, why = prproof.carried(cfg, "refs/heads/with-merge", ticket)
     ok("prproof.carried: a range holding a MERGE is not vouched for by patch-id",
        how is None and "merge(s), which no patch-id covers" in (why or ""), why)
+    # ...and where ONLY that check refuses: every non-merge commit in the range is on the
+    # ticket (the cherry-picked one patch-id-equal, the merged leaf's by ancestry), so
+    # `git cherry` alone would list no `+` and vouch for a merge nobody judged.
+    sh(["git", "checkout", "-q", "-b", "merge-of-carried", c["branch"]], c_wt)
+    sh(["git", "merge", "-q", "--no-ff", "-m", "merge m", m["branch"]], c_wt)
+    cp = sh(["git", "cherry", ticket, "refs/heads/merge-of-carried"], cfg.root, check=False)
+    rc, out = cp.returncode, cp.stdout
+    how, why = prproof.carried(cfg, "refs/heads/merge-of-carried", ticket)
+    ok("prproof.carried: a merge whose every other commit IS on the head is still refused — "
+       "`git cherry` lists no `+`, so only the merge check stands between it and a proof",
+       rc == 0 and "+ " not in out and how is None
+       and "include 1 merge(s), which no patch-id covers" in (why or ""), (out, how, why))
     sh(["git", "checkout", "-q", c["branch"]], c_wt)
 
 
