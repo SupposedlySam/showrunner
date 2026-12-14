@@ -433,22 +433,42 @@ def content_in_base(cfg, branch, base, known=None, mbs=None):
     rc, mb = _merge_base(cfg, base, branch, mbs)
     if rc != 0 or not (mb or "").strip():
         return None
-    rc, out, _ = git(["diff", "--name-only", mb.strip(), branch], cwd=cfg.root)
+    # THE NAMES AS THEY ARE (#137). Under git's default core.quotePath, `--name-only` prints
+    # `été.txt` as `"\303\251t\303\251.txt"`; passed back as a pathspec that matches nothing,
+    # and `diff --quiet` over nothing exits 0: unintegrated work read as already in the base.
+    # `-z` rather than `-c core.quotePath=false`, because the latter still quotes a name holding
+    # a newline, tab, `"` or `\`. A name that is not UTF-8 cannot be decoded: cannot tell.
+    try:
+        rc, out, _ = git(list(CIB_NAMES_ARGS) + [mb.strip(), branch], cwd=cfg.root)
+    except (UnicodeDecodeError, OSError):
+        return None
     if rc != 0:
         return None
-    files = [f for f in (out or "").splitlines() if f.strip()]
+    files = names_z(out)
     if not files:
         return None
     # ONLY THE PATHS THE BRANCH TOUCHED. Comparing the whole trees would answer False for every
-    # branch the moment base moved on independently, which is most of them.
-    rc, _, _ = git(["diff", "--quiet", base, branch, "--"] + files, cwd=cfg.root)
+    # branch the moment base moved on independently, which is most of them. Each one LITERAL, so
+    # `a*b.txt` does not also match `axb.txt`, which main may have changed on its own.
+    rc, _, _ = git(["diff", "--quiet", base, branch, "--"] + literal_pathspecs(files),
+                   cwd=cfg.root)
     return rc == 0
 
 
-# A listed path the batch below cannot look up as itself: one git quoted (core.quotePath), one
-# the per-record pathspec would glob or read as magic, or one with edge whitespace. Each goes
-# the per-record way, so the answer stays whatever that path gives, whatever that is.
-_PATHSPEC_SPECIAL = set('*?[\\')
+def names_z(out):
+    """The paths in a `-z` name list (`diff --name-only -z`, `ls-files -z`), each as it is."""
+    return [f for f in (out or "").split("\0") if f]
+
+
+def literal_pathspecs(paths):
+    """`paths` as pathspecs that each match exactly that path: no glob, no magic, no prefix."""
+    return [":(literal)" + p for p in paths]
+
+
+# A listed path the batch below does not look up: one holding a newline (cat-file's protocol is
+# one name per line), a glob or backslash character, a leading `"` or `:`, or edge whitespace.
+# Each goes the per-record way, so the answer stays whatever that path gives, whatever that is.
+_PATHSPEC_SPECIAL = set('*?[\\\n')
 # Config under which `diff --quiet` can call two different entries equal: an external diff, a
 # textconv or a driver command (diff from contents), or ignored submodules. Any of it sends the
 # whole batch the per-record way.
@@ -505,7 +525,7 @@ def content_in_base_batch(cfg, branches, base, shas, store, mbs=None):
             if rc != 0:
                 ans[br] = None
                 continue
-            files = [f for f in (out or "").splitlines() if f.strip()]
+            files = names_z(out)
             if _is_sha(mb):
                 store.put_changed(mb, tip, files)
         if not files:
@@ -577,7 +597,7 @@ LANDED_LOG_ARGS = ("log", "-p", "--no-color", "--no-ext-diff", "--format=commit 
 LANDED_PATCH_ID_ARGS = ("patch-id", "--stable")
 # content_in_base's first diff, cached in the same file: the paths a branch changed since its
 # merge-base, a function of (merge-base, tip) and of the config the signature carries.
-CIB_NAMES_ARGS = ("diff", "--name-only")
+CIB_NAMES_ARGS = ("diff", "--name-only", "-z")
 LANDED_CACHE_VERSION = 2
 # The config a cached answer depends on: diff.* (renames, rename limit, ignoreSubmodules, drivers),
 # submodule.* (a gitlink's ignore setting decides whether it is listed), and core.quotePath (how

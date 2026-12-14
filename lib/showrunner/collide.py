@@ -25,7 +25,7 @@ import fnmatch
 import os
 import re
 
-from .util import Refused, run
+from .util import Refused, git_names, run
 
 # Tokens common enough in prose that grepping them would match the whole repo.
 _STOPWORDS = {
@@ -60,10 +60,8 @@ def never_integrated(leaf):
 
 
 def tracked_files(root):
-    rc, out, _ = run(["git", "ls-files"], cwd=root)
-    if rc != 0:
-        return []
-    return [line for line in out.splitlines() if line.strip()]
+    rc, files = git_names(["ls-files", "-z"], cwd=root)
+    return files if rc == 0 else []
 
 
 # A brief's most useful section is the one that says what NOT to touch, and to a scanner that
@@ -107,12 +105,13 @@ def overlap(cfg, branches, base=None):
             continue
         # --diff-filter=A separates "created here" from "edited here", which is the whole
         # reason ADD/ADD can be reported rather than buried among ordinary shared edits.
-        rc, out, _ = run(["git", "diff", "--name-only", "%s..%s" % (mb.strip(), br)], cwd=cfg.root)
-        rc2, adds, _ = run(["git", "diff", "--name-only", "--diff-filter=A",
-                            "%s..%s" % (mb.strip(), br)], cwd=cfg.root)
+        rc, out = git_names(["diff", "--name-only", "-z", "%s..%s" % (mb.strip(), br)],
+                            cwd=cfg.root)
+        rc2, adds = git_names(["diff", "--name-only", "-z", "--diff-filter=A",
+                               "%s..%s" % (mb.strip(), br)], cwd=cfg.root)
         per_branch[br] = {
-            "files": {l.strip() for l in out.splitlines() if l.strip()} if rc == 0 else set(),
-            "added": {l.strip() for l in adds.splitlines() if l.strip()} if rc2 == 0 else set(),
+            "files": set(out) if rc == 0 else set(),
+            "added": set(adds) if rc2 == 0 else set(),
         }
 
     pairs = []

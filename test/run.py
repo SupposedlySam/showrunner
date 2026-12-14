@@ -18126,6 +18126,186 @@ def test_snapshot_keeps_the_patch_id_cache_and_no_record():
     eq("...reading NO `git log -p`", logs, [])
     eq("...and changing nothing under .showrunner/ at all", changed, [])
 
+def test_content_in_base_reads_the_names_git_would_quote():
+    group("content_in_base reads a non-ASCII, newline or glob-character path as that path, so "
+          "unintegrated work is never reported as already in the base (#137)")
+    if not have("git"):
+        skip("the #137 content_in_base group", "git is not installed")
+        return
+    # GIT'S DEFAULT, set explicitly: a user-level core.quotePath=false would hide the bug.
+    cfg = make_repo()
+    sh(["git", "config", "core.quotePath", "true"], cfg.root)
+
+    def write(name, text):
+        with open(os.path.join(cfg.root, name), "w") as fh:
+            fh.write(text)
+
+    def branch_adding(br, name, text="work\n"):
+        sh(["git", "checkout", "-q", "-b", br, "main"], cfg.root)
+        write(name, text)
+        # ONLY this file: make_repo leaves untracked files whose diff would answer False alone.
+        sh(["git", "add", "--", ":(literal)" + name], cfg.root)
+        sh(["git", "commit", "-qm", "add"], cfg.root)
+        sh(["git", "checkout", "-q", "main"], cfg.root)
+
+    def squash(br):
+        sh(["git", "merge", "--squash", "-q", br], cfg.root)
+        sh(["git", "commit", "-qm", "squash %s" % br], cfg.root)
+
+    # The quoting itself, so the fixture is known to exercise it.
+    branch_adding("q/unmerged", "été.txt")
+    mb = sh(["git", "merge-base", "main", "q/unmerged"], cfg.root).stdout.strip()
+    listed = sh(["git", "diff", "--name-only", mb, "q/unmerged"], cfg.root).stdout
+    eq("the fixture holds: git quotes the name under this repo's config, and the branch "
+       "changed only it", listed, '"\\303\\251t\\303\\251.txt"\n')
+
+    eq("a branch adding a non-ASCII name, NOT merged, is not in the base",
+       campaign.content_in_base(cfg, "q/unmerged", "main"), False)
+    branch_adding("q/merged", "naïve.txt")
+    squash("q/merged")
+    eq("...and the same kind of branch, squash-merged, is", 
+       campaign.content_in_base(cfg, "q/merged", "main"), True)
+
+    # A NEWLINE is quoted even under core.quotePath=false; only -z lists it as itself.
+    branch_adding("q/newline", "new\nline.txt")
+    eq("a branch adding a name with a newline, NOT merged, is not in the base",
+       campaign.content_in_base(cfg, "q/newline", "main"), False)
+
+    # A GLOB in a name: without :(literal) the pathspec `a*b.txt` also matches `axb.txt`, which
+    # main changed independently, so landed work reads as not landed.
+    branch_adding("q/glob", "a*b.txt")
+    squash("q/glob")
+    write("axb.txt", "main's own file\n")
+    sh(["git", "add", "--", "axb.txt"], cfg.root)
+    sh(["git", "commit", "-qm", "main moves"], cfg.root)
+    eq("a squash-merged branch adding `a*b.txt` is in the base though main added `axb.txt`",
+       campaign.content_in_base(cfg, "q/glob", "main"), True)
+    branch_adding("q/glob-unmerged", "c?d.txt")
+    eq("...and an unmerged one adding `c?d.txt` is not",
+       campaign.content_in_base(cfg, "q/glob-unmerged", "main"), False)
+
+    # A NAME THAT IS NOT UTF-8 cannot be decoded once it is listed raw: "cannot tell", which
+    # never licenses a removal, and never True. Built with plumbing, since no checkout can hold it.
+    tree = subprocess.run(["git", "ls-tree", "main"], cwd=cfg.root, capture_output=True).stdout
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=cfg.root, input=b"latin\n",
+                       capture_output=True).stdout.decode().strip()
+    tree = subprocess.run(["git", "mktree"], cwd=cfg.root, capture_output=True,
+                          input=tree + b"100644 blob " + blob.encode() + b"\t\xe9t\xe9.txt\n"
+                          ).stdout.decode().strip()
+    tip = sh(["git", "commit-tree", tree, "-p", "main", "-m", "latin-1"], cfg.root).stdout.strip()
+    sh(["git", "update-ref", "refs/heads/q/latin", tip], cfg.root)
+    try:
+        got = campaign.content_in_base(cfg, "q/latin", "main")
+    except Exception as e:   # a raise is the bug under test: fail the assertion, keep the group running
+        got = "raised %s" % type(e).__name__
+    eq("a branch adding a name that is not UTF-8 answers None, never True", got, None)
+
+    # The batch path answers the same, from a cold store and from the store it wrote.
+    brs = ["q/unmerged", "q/merged", "q/newline", "q/glob", "q/glob-unmerged", "q/latin"]
+    shas = {}
+    campaign.ancestry(cfg, [(b, "main") for b in brs], shas)
+    for label in ("cold", "warm"):
+        store = campaign.LandedStore(cfg)
+        try:
+            ans = campaign.content_in_base_batch(cfg, brs, "main", shas, store, {})
+        except Exception as e:
+            ok("the batch (%s) does not raise on an undecodable name" % label, False, repr(e))
+            ans = {}
+        store.save()
+        eq("the batch (%s) answers the non-ASCII branches like the per-record path" % label,
+           {b: ans.get(b) for b in ("q/unmerged", "q/merged")},
+           {"q/unmerged": False, "q/merged": True})
+        ok("...and leaves the newline, glob and undecodable names to the per-record path (%s)"
+           % label, not ({"q/newline", "q/glob", "q/glob-unmerged", "q/latin"} & set(ans)), ans)
+
+
+def test_every_name_list_reads_non_ascii_paths_as_themselves():
+    group("every git name list showrunner reads spells a non-ASCII path as the path, not as git's "
+          "C-quoted form (#137)")
+    if not have("git"):
+        skip("the #137 name-list group", "git is not installed")
+        return
+    from showrunner import collide, galley, harness
+    cfg = make_repo()
+    sh(["git", "config", "core.quotePath", "true"], cfg.root)
+    name = "lib/été.txt"     # under galley's default UI path, `lib`
+
+    def commit_on(br, path, text):
+        sh(["git", "checkout", "-q", "-b", br, "main"], cfg.root)
+        full = os.path.join(cfg.root, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(text)
+        sh(["git", "add", "--", ":(literal)" + path], cfg.root)
+        sh(["git", "commit", "-qm", br], cfg.root)
+        sh(["git", "checkout", "-q", "main"], cfg.root)
+
+    commit_on("n/a", name, "a\n")
+    commit_on("n/b", name, "b\n")
+    raw = sh(["git", "diff", "--name-only", "main..n/a"], cfg.root).stdout
+    ok("the fixture holds: git quotes the name in a plain name list", raw.startswith('"lib/'),
+       raw)
+
+    ov = collide.overlap(cfg, ["n/a", "n/b"], base="main")
+    eq("collide.overlap: the shared file is named as itself",
+       [p["files"] for p in ov["overlaps"]], [[name]])
+    eq("...and the ADD/ADD as well", [p["add_add"] for p in ov["overlaps"]], [[name]])
+
+    eq("gates.crawler_touched: the branch's file as itself",
+       gates.crawler_touched(cfg, "n/a", "main"), {name})
+
+    files = galley._branch_files(cfg, "main", "n/a", cfg.root)
+    eq("galley._branch_files: the branch's file as itself", files, [name])
+    eq("...so touches_ui sees a UI change under `lib/`", galley.touches_ui(cfg, files), [name])
+
+    # A directory whose only tracked file has a non-ASCII name: its quoted spelling starts with
+    # `"`, so splitting it at "/" gave `"onlyq`, not `onlyq`.
+    sh(["git", "merge", "-q", "--no-edit", "n/a"], cfg.root)
+    for path in ("onlyq/é.txt", ".game_loop/é.txt"):
+        full = os.path.join(cfg.root, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write("x\n")
+        sh(["git", "add", "--", ":(literal)" + path], cfg.root)
+    eq("gates.staged_files: the staged files as themselves", gates.staged_files(cfg),
+       {"onlyq/é.txt", ".game_loop/é.txt"})
+    sh(["git", "commit", "-qm", "dirs"], cfg.root)
+    ok("collide.tracked_files: tracked files as themselves",
+       {name, "onlyq/é.txt"} <= set(collide.tracked_files(cfg.root)),
+       collide.tracked_files(cfg.root))
+    ok("harness.tracked_top_levels: a directory whose only file is non-ASCII is tracked",
+       {"onlyq", ".game_loop"} <= harness.tracked_top_levels(cfg),
+       harness.tracked_top_levels(cfg))
+    eq("worktree.harness_gap: a .game_loop whose only tracked file is non-ASCII is no gap",
+       worktree.harness_gap(cfg), None)
+
+    # idle.last_active: the newest edit in the tree is a non-ASCII file, and it is counted.
+    from showrunner import idle
+    edited = os.path.join(cfg.root, "ñew.txt")
+    with open(edited, "w") as fh:
+        fh.write("recent\n")
+    future = int(time.time()) + 100000
+    os.utime(edited, (future, future))
+    eq("idle.last_active: an untracked non-ASCII file's mtime is the tree's newest",
+       idle.last_active(cfg.root), future)
+    os.unlink(edited)
+
+    # A NAME THAT IS NOT UTF-8 is read, not raised on, and round-trips back to git.
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=cfg.root,
+                          input=b"latin\n", capture_output=True).stdout.decode().strip()
+    subprocess.run(["git", "update-index", "--index-info"], cwd=cfg.root, check=True,
+                   input=b"100644 " + blob.encode() + b"\tlat\xe9.txt\n")
+    try:
+        got = [f for f in collide.tracked_files(cfg.root) if f.startswith("lat")]
+    except Exception as e:   # a raise is the bug under test: fail the assertion, keep the group running
+        got = ["raised %s" % type(e).__name__]
+    eq("a name that is not UTF-8 is listed, its byte kept as a surrogate escape", got,
+       ["lat\udce9.txt"])
+    rc = subprocess.run(["git", "ls-files", "--error-unmatch", "--", got[0] if got else "x"],
+                        cwd=cfg.root, capture_output=True).returncode
+    eq("...which names the same path when passed back to git", rc, 0)
+
+
 def test_gc_sees_a_squash_merge():
     group("`gc` reclaimed 0 of 48 trees in a squash-merging repo, and the reason it printed was "
           "false (#79)")
@@ -23632,7 +23812,7 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
         "symlink": run_(lambda wt: os.unlink(os.path.join(wt, "ln")),
                         lambda wt: os.symlink("target.txt", os.path.join(wt, "ln"))),  # False
         "spaced": adds("a b.txt"),                                # False
-        "quoted": adds("été.txt"),                       # per-record
+        "quoted": adds("été.txt"),                                # False (#137)
         "glob": adds("a*b.txt"),                                  # per-record
         "dirswap": run_(lambda wt: os.unlink(os.path.join(wt, "sw")),
                         lambda wt: write(wt, "sw/x", "x\n")),     # per-record (a tree differs)
@@ -23703,13 +23883,10 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
     want = {"plain": False, "squash": True, "both-edit": False, "del-both": True,
             "del-branch": False, "mode": False, "mode-landed": True, "symlink": False,
             "spaced": False, "glob": False, "dirswap": False, "gitlink": False,
-            "revert": None, "gitlink-landed": True, "orphan": None, "plain-again": False}
+            "revert": None, "gitlink-landed": True, "orphan": None, "plain-again": False,
+            "quoted": False}
     eq("the fixture holds: the per-record answers are the expected ones",
-       {k[2:]: v for k, v in ref.items() if k[2:] != "quoted"}, want)
-    # THE PER-RECORD PATH'S OWN ANSWER for a quoted path, kept as is: git quotes it, the quoted
-    # spelling is passed as a pathspec, matches nothing, and `diff --quiet` exits 0.
-    eq("...and a quoted path reads True on the per-record path, whatever its bytes",
-       ref["c-quoted"], True)
+       {k[2:]: v for k, v in ref.items()}, want)
 
     # THE BATCH ITSELF, branch by branch, against the per-record answer.
     pairs = [(b, "main") for b in set(branches.values())]
@@ -23721,9 +23898,9 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
     byb = {e["branch"]: e["crawler"] for e in campaign.load(cfg)["crawlers"]}
     eq("the batch answers every literal branch with the per-record answer",
        {b: v for b, v in ans.items()}, {b: ref[byb[b]] for b in ans})
-    eq("...and leaves out exactly the quoted, globbing, retyped and gitlink-changed ones",
+    eq("...and leaves out exactly the globbing, retyped and gitlink-changed ones",
        sorted(b.split("/")[1] for b in set(branches.values()) - set(ans)),
-       ["dirswap", "gitlink", "glob", "quoted"])
+       ["dirswap", "gitlink", "glob"])
     ok("...answering True, False and None among them", {True, False, None} <= set(ans.values()),
        ans)
 
@@ -23751,7 +23928,7 @@ def test_reconcile_batches_content_in_base_and_skips_live_status():
     def names(calls):
         return [c for c in calls if c[:2] == ["diff", "--name-only"]]
 
-    fallback = 4      # quoted, glob, dirswap, gitlink
+    fallback = 3      # glob, dirswap, gitlink (a quoted name is listed raw since #137)
     eq("THE COST: `diff --quiet` runs only for the branches the batch left out",
        len(quiet(calls)), fallback)
     eq("...and one cat-file answers all the others", len(lookups(calls)), 1)
@@ -30831,7 +31008,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

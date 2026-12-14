@@ -32,7 +32,7 @@ import re
 import subprocess
 import time
 
-from .util import git, now
+from .util import git, git_names, now
 
 # DOCTOR'S BOUND ON CLASSIFYING (#136). Each tree costs a `git log` and a `git status`: about
 # 0.2 s on a 2,000-file tree, and seconds on a monorepo with build output. Doctor asks only to
@@ -99,12 +99,17 @@ def last_active(path):
                 continue
     # --no-optional-locks: a plain `git status` REFRESHES the index and so rewrites its mtime —
     # the act of asking whether a tree is idle would make it look active, on every later look.
-    rc, out, _ = git(["--no-optional-locks", "status", "--porcelain"], cwd=path)
+    # -z (#137): without it a non-ASCII name is C-quoted, names no file, and the newest edit in
+    # the tree is skipped. Under -z a rename or copy is followed by its source as its own entry.
+    rc, entries = git_names(["--no-optional-locks", "status", "--porcelain", "-z"], cwd=path)
     if rc == 0:
-        for line in out.splitlines():
-            p = line[3:].strip().strip('"')
-            if " -> " in p:
-                p = p.split(" -> ", 1)[1]
+        source = False
+        for entry in entries:
+            if source:
+                source = False
+                continue
+            source = "R" in entry[:2] or "C" in entry[:2]
+            p = entry[3:]
             try:
                 times.append(int(os.path.getmtime(os.path.join(path, p))))
             except OSError:
