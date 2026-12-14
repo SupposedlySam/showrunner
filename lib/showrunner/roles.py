@@ -704,7 +704,7 @@ def crawler_entry(cfg):
 # The verbs a Crawler runs AS A LEAD resolve to the campaign it leads; everything about its own
 # leaf (close, park, show, brief, its hooks) stays in the campaign that dispatched it.
 LEAD_VERBS = ("add", "spawn", "ready", "status", "reconcile", "integrate", "plan", "dep",
-              "list", "edit", "resume", "role claim", "role release", "role roster")
+              "list", "edit", "carry", "resume", "role claim", "role release", "role roster")
 
 
 def sub_campaign_name(parent, leaf):

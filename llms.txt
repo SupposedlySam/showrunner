@@ -510,14 +510,27 @@ showrunner gc                        # remove worktrees whose branch is MERGED a
                                      # removes the same way and prints the same FAILED line
 showrunner gc --online               # also asks GitHub (gh) about a tree held ONLY for not being
                                      # integrated: one call per head ref (the upstream branch,
-                                     # else the branch name). INTEGRATED when the PR is merged AND
-                                     # its merge commit is reachable from the base AND the tip is
-                                     # an ancestor of its head (fetched from refs/pull/<n>/head if
-                                     # missing). Owner/repo from the base remote's configured URL.
+                                     # else the branch name) of the leaf's own branch, its `carry`
+                                     # branch, and any OTHER local branch carrying it exactly
+                                     # (found offline). INTEGRATED when the PR is merged AND its
+                                     # merge commit is reachable from the base AND the work is on
+                                     # its head (fetched from refs/pull/<n>/head if missing): the
+                                     # tip is an ancestor, OR every commit in merge-base..tip is
+                                     # patch-id-equal to one on it (`git cherry`, no `+`; not when
+                                     # the leaf's range holds a merge). No diff containment.
+                                     # Owner/repo from the base remote's configured URL.
                                      # FAILS CLOSED, saying which: gh missing or failing, remote
-                                     # not GitHub, head unfetchable, ancestry false. A PR-proved
-                                     # leaf anchors the leaf-ancestor rule too. The reclaim line
-                                     # names the PR number and its head and merge SHAs
+                                     # not GitHub, head unfetchable, branches unsearchable, test
+                                     # false. A PR-proved leaf anchors the leaf-ancestor rule too.
+                                     # The reclaim line names the PR, its head and merge SHAs and
+                                     # the test; through another branch: "carried via <b> (PR #n"
+showrunner carry <leaf> --into <b>   # record that a leaf's work was merged, cherry-picked or
+                                     # rebased onto local branch <b> (a ticket branch whose PR lands
+                                     # instead of the leaf's own). No network. REFUSED, recording
+                                     # nothing: no Crawler entry with a branch, <b> or the leaf's
+                                     # branch not local, <b> the leaf's own, or the work on <b> by
+                                     # neither exact test. A record is not a proof: gc --online
+                                     # still judges against <b>'s merged PR head
 showrunner gc --idle 24h             # EVERY registered worktree unused that long — campaign or not,
                                      # merged or not, dirty or not. KEPT, with the reason: locked,
                                      # `--keep <tree>`, a live Crawler, an in-progress claim, a held
