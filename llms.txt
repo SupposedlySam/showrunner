@@ -864,7 +864,10 @@ session parked at a prompt and one mid-computation alike, and `%CPU` is a lifeti
 Crawler that worked five minutes and stalled fifty still reads healthy. `heartbeat_ts` does not
 help either; it is written at claim time and nothing reads it. The signal that does work needs no
 new plumbing: a claim already carries `claim_tree` and `claim_session`, and the session transcript
-derived from those two has a frozen mtime beside a live pid.
+derived from those two has a frozen mtime beside a live pid. The mtime is the newest across
+`<session>.jsonl` and the `*.jsonl` files in its `subagents/` folder, because a session waiting on
+a foreground `Agent` call writes only there; when a subagent file is the newest, the stalled
+verdict names it. A missing `subagents/` folder is the normal case and changes nothing.
 
 `status` and `reap` print it as a third verdict — **live / stalled / abandoned** — and neither
 one acts on it, including `reap --apply`. That restraint is the point rather than an unfinished
@@ -1966,6 +1969,14 @@ A Crawler parked at a usage limit is **not dead** and its claim must survive:
 showrunner park <leaf> --reason "usage limit — window resets at <time>"
 showrunner unpark <leaf>
 ```
+
+`unpark` rewrites the claim's pid only when its recorded process is gone AND the caller is the
+claimant: the same session id, or, when either side has none, a caller standing in the claim's
+tree. A live claim pid is kept whoever unparks, and a lead unparking a dead Crawler's leaf leaves
+the recorded pid as it was, so no report ever names the lead's process as the Crawler. It prints
+which of the three it did: `kept`, the claimant's own session, or not the claimant. `claim`
+follows the same rule for a pid it was not handed: `spawn`, run from the lead, records no pid
+until the Crawler's own session rebinds it.
 
 When the limit resets, `showrunner resume <leaf>` restarts its recorded session in its own
 worktree. Do not respawn it: `spawn` cuts a NEW tree and abandons the uncommitted work.

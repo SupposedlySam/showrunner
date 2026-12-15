@@ -1282,6 +1282,182 @@ def test_stalled_sessions():
         shutil.rmtree(home, ignore_errors=True)
 
 
+
+class _AsCaller:
+    """Run graph verbs as a given caller: its session id (None clears every variable that names
+    one) and its working directory."""
+
+    VARS = ("SHOWRUNNER_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")
+
+    def __init__(self, session, cwd):
+        self.session, self.cwd = session, cwd
+
+    def __enter__(self):
+        self.saved = {k: os.environ.get(k) for k in self.VARS}
+        self.saved_cwd = os.getcwd()
+        for k in self.VARS:
+            os.environ.pop(k, None)
+        if self.session:
+            os.environ["SHOWRUNNER_SESSION"] = self.session
+        os.chdir(self.cwd)
+        return self
+
+    def __exit__(self, *exc):
+        os.chdir(self.saved_cwd)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_unpark_and_subagents_keep_the_claimants_liveness():
+    group("Unpark keeps the claimant's pid; a subagent's writes count as the session's")
+    cfg = make_repo()
+    g = new_graph(cfg)
+    crawler_tree = os.path.join(cfg.root, "tree-crawler")
+    os.makedirs(crawler_tree, exist_ok=True)
+    crawler = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        # A LEAD UNPARKING A LIVE CRAWLER'S LEAF. The lead's session is not the claim's, and
+        # the Crawler's process is alive: the claim must still name the Crawler afterwards.
+        g.add("a live crawler's leaf", leaf_id="u1")
+        g.claim("u1", "crawler-u1", pid=crawler.pid, tree=crawler_tree, session="SESS-CRAWLER")
+        g.park("u1", "waiting on a watcher that died")
+        with _AsCaller("SESS-LEAD", cfg.root):
+            res = g.unpark("u1")
+        eq("a lead unparking a LIVE Crawler's leaf keeps the Crawler's pid",
+           g.show("u1")["claim_pid"], crawler.pid)
+        eq("...and says it kept it", (res or {}).get("how"), "kept")
+        ok("...and the park is cleared, so the verb still did its job",
+           not g.show("u1")["parked"], g.show("u1"))
+        # Same verb, but the caller IS the claimant: still kept while alive.
+        g.park("u1", "again")
+        with _AsCaller("SESS-CRAWLER", crawler_tree):
+            res = g.unpark("u1")
+        eq("the claimant unparking its own live claim keeps the pid as well",
+           (g.show("u1")["claim_pid"], (res or {}).get("how")), (crawler.pid, "kept"))
+
+        # THE RECORDED PROCESS IS GONE. Only the claimant may put its own pid there.
+        dead = DeadPid()
+        g.add("a dead crawler's leaf", leaf_id="u2")
+        g.claim("u2", "crawler-u2", pid=dead.pid, tree=crawler_tree, session="SESS-CRAWLER")
+        g.park("u2", "usage limit")
+        with _AsCaller("SESS-LEAD", cfg.root):
+            res = g.unpark("u2")
+        eq("a lead unparking a DEAD Crawler's leaf leaves the claim's pid as recorded, never "
+           "its own", (g.show("u2")["claim_pid"], (res or {}).get("how")), (dead.pid, "untouched"))
+        g.park("u2", "usage limit")
+        with _AsCaller("SESS-CRAWLER", cfg.root):
+            res = g.unpark("u2")
+        eq("the claimant's own session (same session id, any directory) rebinds it to itself",
+           (g.show("u2")["claim_pid"], (res or {}).get("how")), (G._claim_pid(), "rebound"))
+
+        # NO SESSION ID ON EITHER SIDE: the tree decides.
+        g.add("a claim with no session id", leaf_id="u3")
+        g.claim("u3", "hand", pid=dead.pid, tree=crawler_tree)
+        g.park("u3", "x")
+        with _AsCaller(None, cfg.root):
+            res = g.unpark("u3")
+        eq("with no session id, a caller standing in another tree is not the claimant",
+           (g.show("u3")["claim_pid"], (res or {}).get("how")), (dead.pid, "untouched"))
+        g.park("u3", "x")
+        with _AsCaller(None, crawler_tree):
+            res = g.unpark("u3")
+        eq("...and a caller standing in the claim's tree is", (res or {}).get("how"), "rebound")
+        # A session id that DIFFERS outranks a tree that matches.
+        g.add("a lead standing in a crawler's tree", leaf_id="u4")
+        g.claim("u4", "c", pid=dead.pid, tree=crawler_tree, session="SESS-CRAWLER")
+        g.park("u4", "x")
+        with _AsCaller("SESS-LEAD", crawler_tree):
+            res = g.unpark("u4")
+        eq("a different session id is not the claimant even inside the claim's tree",
+           (res or {}).get("how"), "untouched")
+
+        # THE SAME SHAPE IN `claim`: `spawn` claims for a Crawler from the lead's session.
+        g.add("spawned for a crawler", leaf_id="u5")
+        with _AsCaller("SESS-LEAD", cfg.root):
+            g.claim("u5", "crawler-u5", tree=crawler_tree, session="SESS-CRAWLER-5")
+        eq("a claim taken FOR another session records no pid rather than the caller's",
+           g.show("u5")["claim_pid"], None)
+        g.add("claimed for myself", leaf_id="u6")
+        with _AsCaller(None, cfg.root):
+            g.claim("u6", "me")
+        eq("...and a claim taken for the caller itself still records the caller's session",
+           g.show("u6")["claim_pid"], G._claim_pid())
+
+        # THROUGH THE VERB, so the CLI prints what it did.
+        g.park("u1", "for the CLI")
+        env = {k: v for k, v in os.environ.items() if k not in _AsCaller.VARS}
+        env["SHOWRUNNER_SESSION"] = "SESS-LEAD"
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner"), "unpark",
+                            "u1"], capture_output=True, text=True, cwd=cfg.root, env=env)
+        ok("`showrunner unpark` says it kept the live claimant's pid",
+           p.returncode == 0 and ("pid %d is alive; kept" % crawler.pid) in p.stdout,
+           (p.returncode, p.stdout, p.stderr))
+        eq("...and the record agrees", new_graph(cfg).show("u1")["claim_pid"], crawler.pid)
+    finally:
+        crawler.kill()
+        crawler.wait()
+
+    # A FOREGROUND SUBAGENT. The parent file is frozen; only subagents/agent-*.jsonl moves.
+    home = tempfile.mkdtemp(prefix="sr-subagent-")
+    prev = os.environ.get("CLAUDE_CONFIG_DIR")
+    os.environ["CLAUDE_CONFIG_DIR"] = home
+    try:
+        tree = os.path.join(cfg.root, "tree-sub")
+        live = os.getpid()
+
+        def subagent(session, name, idle):
+            parent = util.transcript_path(tree, session)
+            d = os.path.join(parent[:-len(".jsonl")], "subagents")
+            os.makedirs(d, exist_ok=True)
+            f = os.path.join(d, name)
+            with open(f, "w") as fh:
+                fh.write("{}\n")
+            t = time.time() - idle
+            os.utime(f, (t, t))
+            return f
+
+        g.add("busy in a foreground subagent", leaf_id="v1")
+        g.claim("v1", "busy", pid=live, tree=tree, session="SESS-SUB")
+        parent = _fake_transcript(home, tree, "SESS-SUB", idle=3600)
+        fresh = subagent("SESS-SUB", "agent-a1.jsonl", idle=5)
+        act = util.transcript_activity(tree, "SESS-SUB")
+        ok("a fresh subagent file makes the session recent", (act["idle"] or 0) < 60, act)
+        eq("...and names the subagent as the file that kept it alive", act.get("source"), fresh)
+        eq("...while `path` stays the session file callers parse", act["path"], parent)
+
+        g.add("frozen, no subagents", leaf_id="v2")
+        g.claim("v2", "wedged", pid=live, tree=tree, session="SESS-NOSUB")
+        _fake_transcript(home, tree, "SESS-NOSUB", idle=3600)
+        g.add("frozen parent, frozen subagent, fresh metadata", leaf_id="v3")
+        g.claim("v3", "wedged-too", pid=live, tree=tree, session="SESS-OLDSUB")
+        _fake_transcript(home, tree, "SESS-OLDSUB", idle=3600)
+        old = subagent("SESS-OLDSUB", "agent-b2.jsonl", idle=1800)
+        subagent("SESS-OLDSUB", "agent-b2.meta.json", idle=1)
+
+        stalled = dict((l["id"], why) for l, why in g.stalled_claims())
+        ok("a frozen parent with a FRESH subagent file is not stalled", "v1" not in stalled,
+           stalled)
+        ok("a frozen parent with NO subagents folder still is", "v2" in stalled, stalled)
+        eq("...and its activity names the session file as the source",
+           util.transcript_activity(tree, "SESS-NOSUB").get("source"),
+           util.transcript_path(tree, "SESS-NOSUB"))
+        ok("a subagent that went quiet too is stalled, and only .jsonl counts: a fresh "
+           ".meta.json does not keep it alive", "v3" in stalled, stalled)
+        ok("...and the verdict names the subagent file as the newest",
+           "v3" in stalled and ("newest: subagent %s" % old) in stalled["v3"], stalled)
+        ok("a session file with no newer subagent is reported without a subagent note",
+           "v2" in stalled and "newest: subagent" not in stalled["v2"], stalled)
+    finally:
+        if prev is None:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            os.environ["CLAUDE_CONFIG_DIR"] = prev
+        shutil.rmtree(home, ignore_errors=True)
+
+
 # =========================================================== CORE: gates
 def test_close_gate():
     group("Proof-of-done gate (issues #6, #12)")
@@ -12659,10 +12835,16 @@ def test_publishable():
     # reads as recycled. An unreadable start time does not count. It reports a verdict that can
     # only quiet a watchdog while that exact process runs, and nothing acts on it.
     #
+    # `graph._claim_live` is the tenth: `unpark` asks it whether the claimant is still there.
+    # A claim proved to be from another boot reads as NOT live; a boot that cannot be told falls
+    # through to the pid, as in `stale_claims`. Its only effect is which pid `unpark` writes, and
+    # a wrong "live" KEEPS the claim's own recorded pid, never writing another session's.
+    # `stale_claims` still adjudicates that pid afterwards with its own boot check.
+    #
     # Every one of them must decide what a pid means ACROSS A BOOT before it trusts the answer.
     # If this number changes, the new reader is the thing to look at — not this assertion.
     eq("pid_alive has exactly the readers that were audited for boot scoping; a new one must "
-       "justify itself rather than inherit the audit", len(readers), 9)
+       "justify itself rather than inherit the audit", len(readers), 10)
 
     # INTERNAL TOOLING MUST NOT REACH A PUBLIC CLONE. The package manager used to dogfood
     # these repos is ours; a stranger has never heard of it, cannot install it, and should
@@ -31549,7 +31731,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

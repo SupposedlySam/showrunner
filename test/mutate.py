@@ -312,6 +312,23 @@ TARGETS = [
     ("the pid a claim records", "graph._claim_pid", "lib/showrunner/graph.py",
      r"(def _claim_pid\(\):\n)",
      "    return None\ndef _neutered_claim_pid():\n"),
+    # Answering True always IS the reported defect: every caller is the claimant, so a lead
+    # unparking a Crawler's dead claim, and `spawn` claiming for a Crawler, stamp the lead's pid.
+    ("is the caller the claim's own session", "graph._caller_is_claimant",
+     "lib/showrunner/graph.py",
+     r"(def _caller_is_claimant\(tree, session\):\n)",
+     "    return True\ndef _neutered_caller_is_claimant(tree, session):\n"),
+    # Answering False always makes unpark treat a live claimant as gone: the claimant rebinds to
+    # whatever session runs the verb, and a lead's unpark no longer reports "kept".
+    ("is the recorded claim pid alive", "graph._claim_live", "lib/showrunner/graph.py",
+     r"(def _claim_live\(leaf\):\n)",
+     "    return False\ndef _neutered_claim_live(leaf):\n"),
+    # The subagent scan sees nothing: a Crawler busy in a foreground Agent call reads as stalled
+    # again. Anchored after the folder listing so only the subagent half dies.
+    ("a foreground subagent's writes count as activity", "util.transcript_activity",
+     "lib/showrunner/util.py",
+     r"(        names = os\.listdir\(subdir\)\n    except OSError:\n        names = \[\]\n)",
+     "    names = []\n"),
     # #77. Answering True always restores the exact reported hole: `spawn --launch` stops asking
     # whether the seat may dispatch, so a seat announcing "may dispatch: NOTHING" launches
     # Crawlers and nothing says otherwise — which is how two went out and the operator found

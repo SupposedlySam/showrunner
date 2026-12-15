@@ -27,8 +27,8 @@ import sqlite3
 import time
 import urllib.parse
 
-from .util import (Refused, boot_token, die, eprint, now, pid_alive, pid_readable, run,
-                   session_pid,
+from .util import (Refused, boot_token, caller_session, caller_tree, die, eprint, now,
+                   pid_alive, pid_readable, run, same_session, session_pid,
                    same_boot, slug, transcript_activity)
 
 # How long a LIVE claim's transcript must sit unchanged before `stalled_claims` says so.
@@ -154,6 +154,39 @@ def _claim_pid():
     # ONLY THE STRONG BASIS. `ppid-fallback` can be the very shell that is about to exit, which
     # is the defect wearing a different hat.
     return pid if basis == "ancestor-claude" else None
+
+
+def _caller_is_claimant(tree, session):
+    """Is the process running this verb the claim's own session? Answered from the claim.
+
+    `_claim_pid` resolves WHOEVER RUNS THE VERB, which is the claimant only when the claimant is
+    the one running it. A lead unparking a Crawler's leaf, or `spawn` claiming a leaf for a
+    Crawler that does not exist yet, is a different session, and stamping its pid onto the claim
+    makes every liveness report name the lead: the waker then calls the Crawler stalled at the
+    lead's pid, and killing that pid takes down the lead.
+
+    THE SESSION ID DECIDES when both sides carry one, because it names the session and the tree
+    does not. Otherwise the TREE decides: one tree has one lease holder, and a lead stands in its
+    own checkout rather than a Crawler's worktree. Neither known means not proved, and the
+    answer is no.
+    """
+    mine = caller_session()
+    if session and mine:
+        return same_session(mine, session)
+    if not tree:
+        return False
+    here = {os.path.realpath(os.getcwd()), caller_tree()}
+    return os.path.realpath(str(tree)) in here
+
+
+def _claim_live(leaf):
+    """The recorded claim pid is alive on this boot. A boot that cannot be compared does not
+    decide against it, the same reading `stale_claims` uses."""
+    pid = leaf.get("claim_pid")
+    if not pid_readable(pid) or not pid_alive(pid):
+        return False
+    boot = leaf.get("claim_boot")
+    return not (boot and same_boot(boot, boot_token()) is False)
 
 
 class SqliteGraph:
@@ -341,9 +374,13 @@ class SqliteGraph:
                 continue
             if act["idle"] < idle_seconds:
                 continue
+            # THE NEWEST FILE IS NAMED, which is the session file unless a subagent wrote
+            # later: a reader then sees the subagent went quiet too, not just the parent.
+            src = act.get("source") or act["path"]
             out.append((leaf, "process %s is alive, but its transcript has not changed for "
-                              "%dm (threshold %dm) — %s"
-                              % (pid, act["idle"] // 60, idle_seconds // 60, act["path"])))
+                              "%dm (threshold %dm) — %s%s"
+                              % (pid, act["idle"] // 60, idle_seconds // 60, act["path"],
+                                 "" if src == act["path"] else " (newest: subagent %s)" % src)))
         for leaf, why in unreadable:
             eprint("note: %s holds a live claim whose activity cannot be measured — %s"
                    % (leaf["id"], why))
@@ -441,7 +478,8 @@ class SqliteGraph:
             "UPDATE leaves SET status=?, actor=?, claim_pid=?, claim_boot=?, claim_host=?, "
             "claim_tree=?, claim_session=?, claim_ts=?, heartbeat_ts=?, parked=0, park_reason=NULL, park_watch=NULL "
             "WHERE id=? AND status=?",
-            (IN_PROGRESS, actor, pid if pid is not None else _claim_pid(), boot_token(),
+            (IN_PROGRESS, actor, pid if pid is not None else self._default_claim_pid(tree, session),
+             boot_token(),
              os.uname().nodename,
              # A CLAIM WITH NO TREE CANNOT BE ATTRIBUTED, and the turn-end gate is scoped by
              # exactly this column — so an unrecorded tree is a leaf nobody can be gated on.
@@ -477,6 +515,14 @@ class SqliteGraph:
                     "%s pid=%s tree=%s" % (actor, self.show(leaf_id).get("claim_pid"), tree))
         self.db.commit()
         return self.show(leaf_id)
+
+    @staticmethod
+    def _default_claim_pid(tree, session):
+        """The pid a claim records when the caller named none: this session's, only if this
+        session IS the claimant. `spawn` claims for a Crawler whose session does not exist yet,
+        from the lead's session; that claim records None (unprovable, never released) until the
+        Crawler's own session rebinds it, rather than the lead's pid."""
+        return _claim_pid() if _caller_is_claimant(tree or os.getcwd(), session) else None
 
     def claim_next(self, actor, pid=None, tree=None, session=None, prefer=None):
         """Atomically take ANY ready leaf. Returns the leaf, or None if none is available.
@@ -602,24 +648,39 @@ class SqliteGraph:
         self.db.commit()
 
     def unpark(self, leaf_id):
-        """Return a parked leaf to its claim — with a pid that names a SESSION, not this process.
+        """Return a parked leaf to its claim. Returns {"pid", "how", "detail"}.
 
-        THE FOURTH PLACE THE SAME RULE APPLIES, found by enumerating rather than by reading.
-        `claim` was fixed to discover the pid instead of recording `os.getpid()`; this method
-        REWRITES the same column and kept the old default, so a leaf parked at a usage limit and
-        unparked came back holding the pid of the `showrunner unpark` process — gone the instant
-        the command returned. The bug would have reappeared on the exact workflow parking exists
-        for, in a sibling method, days after the fix.
+        THE CLAIM'S PID IS A FACT ABOUT THE CLAIMANT, so unpark rewrites it only when the caller
+        IS the claimant and the recorded process is gone. Three cases:
 
-        A consumer named the shape after hitting it twice in one day: a rule that holds in three
-        places and not the fourth is invisible to REVIEW, because every file you open is correct.
-        What finds it is asking where else the rule applies and enumerating the answers.
+            kept        the recorded pid is alive on this boot: the claimant is still there,
+                        whoever is unparking, so nothing about its process changes
+            rebound     the recorded pid is gone and the caller is the claimant's own session
+                        (by session id, else by tree): it records its own session pid, so a
+                        Crawler resumed after a usage limit does not keep naming a dead process
+            untouched   the recorded pid is gone and the caller is somebody else: the claim
+                        keeps what it recorded. A lead clearing a dead watcher's park is not
+                        the Crawler, and its pid must not become the Crawler's.
+
+        Writing the caller's session unconditionally put a lead's pid on a live Crawler's claim:
+        the stall report then named the lead's process as the stalled Crawler.
         """
+        leaf = self.show(leaf_id)
+        pid, boot = leaf.get("claim_pid"), leaf.get("claim_boot")
+        if _claim_live(leaf):
+            how, detail = "kept", "claim pid %s is alive; kept" % pid
+        elif _caller_is_claimant(leaf.get("claim_tree"), leaf.get("claim_session")):
+            pid, boot = _claim_pid(), boot_token()
+            how, detail = "rebound", "claimant's own session; claim pid is now %s" % pid
+        else:
+            how, detail = "untouched", ("claim pid %s is not alive and this caller is not the "
+                                        "claimant, so the claim keeps it" % pid)
         self.db.execute(
-            "UPDATE leaves SET parked=0, park_reason=NULL, park_watch=NULL, claim_pid=?, claim_boot=?, heartbeat_ts=? "
-            "WHERE id=?", (_claim_pid(), boot_token(), now(), leaf_id))
-        self._event(leaf_id, "unpark", "")
+            "UPDATE leaves SET parked=0, park_reason=NULL, park_watch=NULL, claim_pid=?, "
+            "claim_boot=?, heartbeat_ts=? WHERE id=?", (pid, boot, now(), leaf_id))
+        self._event(leaf_id, "unpark", detail)
         self.db.commit()
+        return {"pid": pid, "how": how, "detail": detail}
 
     def release(self, leaf_id, reason=""):
         self.db.execute(

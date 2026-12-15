@@ -1534,7 +1534,8 @@ resource** you have configured. Both refuse loudly instead of waiting silently, 
 multi-minute silent wait is indistinguishable from a hang.
 
 `showrunner waiting` answers in three codes: **0** waiting, **1** not waiting, **3** a Crawler is
-BLOCKED or STALLED — alive with a frozen transcript, wedged mid-tool-call or looping, reported
+BLOCKED or STALLED — alive with a frozen transcript (the session file and every `*.jsonl` under
+its `subagents/` folder, since a foreground subagent writes only there), wedged mid-tool-call or looping, reported
 with how long it has been quiet and its last action, so a watchdog wired to `waiting` rings for a
 stall with no cron of your own. That is the recomputable fact an idle watchdog needs, since it cannot see a subagent. A
 Crawler refused at a turn-end is live and is deliberately counted as NEITHER waiting nor parked:
@@ -1572,6 +1573,10 @@ BLOCKED with the dead watcher named, and its own turn-end is refused. `park` ref
 own claim pid and the calling session's pid. It also refuses `--until` on a Crawler's leaf, because
 a Crawler waits on a process it started, not on a deadline it declares. A Crawler park without a
 watcher is a usage-limit pause and is excused as before.
+
+`unpark` keeps the claim's pid while that process is alive, whoever runs it. Only the claimant's
+own session (same session id, or the claim's tree when no session id is known) may record its pid
+in place of a dead one; a lead unparking a Crawler's leaf never puts its own pid on the claim.
 
 Processes a dead Crawler left running in its worktree — a test runner, a build daemon — are found
 by working directory and listed by `status` and `reconcile`. `gc` will not remove a tree with one

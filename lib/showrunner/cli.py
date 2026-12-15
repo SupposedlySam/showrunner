@@ -1657,9 +1657,10 @@ def cmd_park(args):
 
 def cmd_unpark(args):
     cfg = _cfg(args)
-    _graph(cfg).unpark(args.id)
-    events.emit(cfg, "leaf.unparked", {"leaf": args.id})
-    print("unparked %s" % args.id)
+    res = _graph(cfg).unpark(args.id)
+    events.emit(cfg, "leaf.unparked", {"leaf": args.id, "claim_pid": res["pid"],
+                                       "how": res["how"]})
+    print("unparked %s — %s" % (args.id, res["detail"]))
     return 0
 
 
@@ -4232,7 +4233,9 @@ def cmd_resume(args):
     if not out["launched"]:
         print("  command  %s" % " ".join(out["cmd"][:2] + ["<prompt>"] + out["cmd"][3:]))
         return 0
-    if leaf.get("status") == "in_progress" and leaf.get("claim_pid"):
+    # NOT GATED ON A RECORDED PID: a claim `spawn` took for a Crawler whose session never
+    # entered its tree records none, and the launched process is exactly what it lacks.
+    if leaf.get("status") == "in_progress":
         g.rebind_claim(leaf["id"], out["pid"])
     print("  pid      %s" % out["pid"])
     print("  log      %s" % out["log"])
