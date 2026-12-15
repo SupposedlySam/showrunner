@@ -581,9 +581,9 @@ def acted_after_refusal(path, refused):
 
 
 def transcript_activity(tree, session):
-    """When this session last wrote anything: {"path", "idle", "mtime", "why"}.
+    """When this session last wrote anything: {"path", "idle", "mtime", "source", "why"}.
 
-    `idle` is seconds since the transcript last changed, and it is **None whenever the file
+    `idle` is seconds since the session last wrote, and it is **None whenever the session file
     could not be read** -- with `why` naming which failure it was. A FAILED READ IS NOT A FACT
     ABOUT THE WORLD: "the session has been silent for an hour" and "the host stores transcripts
     somewhere this derivation does not reach" are indistinguishable to `stat`, and only the
@@ -591,23 +591,48 @@ def transcript_activity(tree, session):
     manufacture a stalled verdict for every consumer whose host does not match the rule above
     -- a false positive on healthy runs, which is how a report stops being read.
 
+    A FOREGROUND SUBAGENT WRITES ELSEWHERE. While the parent waits on an `Agent` call the host
+    appends only to `<session>/subagents/agent-*.jsonl`, and `<session>.jsonl` stays frozen for
+    as long as the subagent runs. So `mtime` is the newest across the session file and those
+    files, and `source` names the file that supplied it: a reader can see a subagent was what
+    kept the claim alive. `path` stays the session file, which is what callers parse. A missing
+    or unreadable `subagents/` folder is the normal case and changes nothing; a subagent file
+    is only ever a reason to call a session MORE recent, never less.
+
     Nothing here decides anything. It reports a measurement; the threshold lives with the
     caller that has to choose when to speak.
     """
     path = transcript_path(tree, session)
     if not path:
         missing = "worktree" if not tree else "session id"
-        return {"path": None, "idle": None, "mtime": None,
+        return {"path": None, "idle": None, "mtime": None, "source": None,
                 "why": "the claim carries no %s, so no transcript can be derived for it"
                        % missing}
     try:
         mtime = int(os.path.getmtime(path))
     except OSError as exc:
-        return {"path": path, "idle": None, "mtime": None,
+        return {"path": path, "idle": None, "mtime": None, "source": None,
                 "why": "could not read %s (%s) -- NOT evidence that the session is silent, "
                        "only that nothing was readable where showrunner looked"
                        % (path, exc.__class__.__name__)}
-    return {"path": path, "idle": max(0, now() - mtime), "mtime": mtime, "why": ""}
+    source = path
+    subdir = os.path.join(path[:-len(".jsonl")], "subagents")
+    try:
+        names = os.listdir(subdir)
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        sub = os.path.join(subdir, name)
+        try:
+            sub_mtime = int(os.path.getmtime(sub))
+        except OSError:
+            continue
+        if sub_mtime > mtime:
+            mtime, source = sub_mtime, sub
+    return {"path": path, "idle": max(0, now() - mtime), "mtime": mtime, "source": source,
+            "why": ""}
 
 
 SESSION_PROCESS = "claude"
