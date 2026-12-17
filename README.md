@@ -1415,6 +1415,66 @@ resource and rule it routed each leaf to.
   instead, because `--no-verify` starts looking reasonable exactly when an agent is stuck under a
   mandate to finish.
 
+## Design notes and the lead's ack
+
+A Crawler can be asked to write down its design and get the lead's ack before it writes product
+code. showrunner keeps the note's location, the ack, and one read-only question a tool can ask.
+It does not decide what a note must contain.
+
+**The note** lives at one fixed path per leaf: `<the Crawler's scratch dir>/design.md`. spawn's
+brief names that path. showrunner does not check the note's headings or any other content: the
+tool that gates on the ack decides what it requires and checks it itself, which is why `status`
+returns the note's absolute path.
+
+**The ack** is written from the lead's seat only:
+
+```
+showrunner design ack <leaf> [--who <name>]
+showrunner design unack <leaf>
+```
+
+`design ack` is refused (exit 3) when there is no note at that path yet, and from a Crawler's seat:
+a caller standing in any leaf's `claim_tree` or any recorded Crawler's worktree, or carrying the
+session of any open claim (from `--session`, the session's own id, or `SHOWRUNNER_CRAWLER`). That
+check holds with no roles configured. When roles are configured, the seat must also pass the check
+`spawn --launch` uses: its role's `may_create` must allow dispatch. Run from a Crawler's
+worktree, `design ack` resolves to the campaign that Crawler leads, and naming its own leaf there
+is refused as well. The ack
+records who, when, the session and the note's sha256 in the campaign record (`campaign.json`,
+under `design_acks`), as a graph event (`design_acked`) and as a journal event (`design.acked`).
+Editing the note afterwards withdraws the ack, because `status` compares hashes rather than
+reading a flag. `design unack` removes it.
+
+**The question** is read-only and takes no lock:
+
+```
+showrunner design status --tree <path> [--json]
+```
+
+It answers for the leaf whose OPEN claim owns the worktree containing `<path>`, matched the way
+`stop-gate --tree` matches. With no `--tree` it uses `$GAME_LOOP_REPO`, then the working
+directory, so a Crawler can ask from inside its own worktree.
+
+| answer    | exit | when |
+|-----------|------|------|
+| `yes`     | 0    | an ack exists and the note's current sha256 equals the acked one |
+| `no`      | 1    | no note yet; a note but no ack; or the note changed since the ack (the reason names both hashes) |
+| `none`    | 3    | not a leaf's tree: the main checkout, the lead's tree, a worktree no open claim owns, a repo with no showrunner config. Said only after every campaign's graph was read |
+| `unknown` | 4    | could not tell: an unreadable graph, a tree git cannot resolve, two open claims on one tree, any exception |
+
+Exit 2 stays argparse's usage error, so no answer exits 2. It never crashes: every failure is
+`unknown`, never `none`. A caller whose environment carries `SHOWRUNNER_CRAWLER` gets `unknown`
+where it would otherwise get `none`, because a Crawler must not read as an ordinary session.
+
+`--json` prints exactly four keys: `{"answer", "leaf", "note", "why"}`. `leaf` and `note` are
+`null` when there is no owning leaf; `note` is the absolute path where the note goes, present even
+before it exists.
+
+**Finding the binary.** spawn exports `SHOWRUNNER_BIN` into each Crawler's environment: the
+absolute path of the showrunner that spawned it, whenever that file is executable. A guard
+running inside a Crawler calls `"$SHOWRUNNER_BIN" design status --tree "$PWD" --json` and needs
+no PATH lookup.
+
 ## Integration commits and provenance
 
 A provenance check that compares a commit's staged files against the set *this session* edited fires

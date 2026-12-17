@@ -14,8 +14,8 @@ import subprocess
 import sys
 import time
 
-from . import (__version__, brief, campaign, collide, config, dispatch, events, galley,
-               gates, reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
+from . import (__version__, brief, campaign, collide, config, design, dispatch, events,
+               galley, gates, reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
                worktree)
 from .util import (RESOLVED_BASIS, Refused, caller_session, die, eprint, git, now,
                    package_root,
@@ -1762,6 +1762,58 @@ def cmd_stop_gate(args):
             ok, msg = gates.stop_gate(cfg, _graph(cfg), leaf_id=args.leaf, tree=tree, jobs=jobs)
     (print if ok else eprint)(msg)
     return 0 if ok else 2
+
+
+# ----------------------------------------------------------------- design
+def _design_caller(args, cfg):
+    """(sessions, trees, may) for an ack: every id the caller could be, where it stands, and
+    the `spawn --launch` seat check's answer."""
+    me = getattr(args, "session", None) or caller_session()
+    sessions = [x for x in (getattr(args, "session", None), caller_session(),
+                            os.environ.get("SHOWRUNNER_CRAWLER")) if x]
+    trees = [getattr(cfg, "tree", None), os.getcwd()]
+    _reseat_before_dispatch(cfg, me)
+    ok_, role, seat, _ = dispatch.may_dispatch(cfg, me)
+    return sessions, trees, (ok_, role, seat)
+
+
+def cmd_design_ack(args):
+    cfg = _cfg(args, lead=True)
+    sessions, trees, may = _design_caller(args, cfg)
+    entry = design.ack(cfg, _graph(cfg), args.leaf, sessions, trees, who=args.who, may=may)
+    print("acked the design note for %s" % args.leaf)
+    print("  note    %s" % entry["note"])
+    print("  sha256  %s" % entry["sha256"])
+    print("  by      %s" % entry["by"])
+    print("Editing the note withdraws this ack: `design status` compares the hash, not a flag.")
+    return 0
+
+
+def cmd_design_unack(args):
+    cfg = _cfg(args, lead=True)
+    sessions, trees, may = _design_caller(args, cfg)
+    removed = design.unack(cfg, _graph(cfg), args.leaf, sessions, trees, who=args.who, may=may)
+    print("withdrew the design ack for %s" % args.leaf if removed is not None
+          else "%s had no design ack; nothing changed" % args.leaf)
+    return 0
+
+
+def cmd_design_status(args):
+    """Read-only, never raises: every failure is `unknown` (exit 4), never `none` (exit 3)."""
+    tree = args.tree or os.environ.get("GAME_LOOP_REPO") or os.getcwd()
+    out = design.status(tree)
+    try:
+        if args.json:
+            print(json.dumps(out, sort_keys=True))
+        else:
+            print("%s — %s" % (out["answer"], out["why"]))
+            if out.get("leaf"):
+                print("  leaf  %s" % out["leaf"])
+            if out.get("note"):
+                print("  note  %s" % out["note"])
+    except BrokenPipeError:
+        pass
+    return design.EXIT.get(out.get("answer"), design.EXIT[design.UNKNOWN])
 
 
 # ------------------------------------------------------------------- lock
@@ -5319,6 +5371,37 @@ def build_parser():
     s.add_argument("--tree", help="the caller's tree, matched against claim_tree "
                                   "(default: $GAME_LOOP_REPO, then cwd)")
     s.set_defaults(func=cmd_stop_gate)
+
+    s = sub.add_parser("design", help="a leaf's design note: the lead's ack, and the read-only "
+                                      "question a tool asks before a Crawler's product writes")
+    dsub = s.add_subparsers(dest="designcmd", required=True)
+    d = dsub.add_parser("ack", help="record the lead's ack of a leaf's design note (lead's seat "
+                                    "only; records who, when and the note's sha256)")
+    _guide(d, "Use from the lead's seat once you have read a Crawler's design note and agree "
+              "with it; editing the note afterwards withdraws the ack.",
+           "showrunner design ack login-redirect --who lead")
+    d.add_argument("leaf")
+    d.add_argument("--who", help="who is acking, recorded on the ack (default: lead)")
+    d.add_argument("--session", help="the calling session, for the seat check")
+    d.set_defaults(func=cmd_design_ack)
+    d = dsub.add_parser("unack", help="withdraw the lead's ack of a leaf's design note "
+                                      "(lead's seat only)")
+    _guide(d, "Use from the lead's seat to withdraw an ack you gave, so the Crawler's gated "
+              "writes stop until you ack again.",
+           "showrunner design unack login-redirect")
+    d.add_argument("leaf")
+    d.add_argument("--who", help="who is withdrawing it, recorded on the event")
+    d.add_argument("--session", help="the calling session, for the seat check")
+    d.set_defaults(func=cmd_design_unack)
+    d = dsub.add_parser("status", help="read-only: is the design acked for the leaf owning this "
+                                       "tree? yes 0, no 1, none 3, unknown 4")
+    _guide(d, "Ask before a Crawler's write under product paths: yes means acked and unchanged; "
+              "a gate refuses on no and unknown and lets none through.",
+           "showrunner design status --tree . --json", worker=True)
+    d.add_argument("--tree", help="the tree to answer for (default: $GAME_LOOP_REPO, then cwd)")
+    d.add_argument("--json", action="store_true",
+                   help='print {"answer", "leaf", "note", "why"}; the JSON is the contract')
+    d.set_defaults(func=cmd_design_status)
 
     # locks
     s = sub.add_parser("lease", help="worktree leases — one session per tree")
