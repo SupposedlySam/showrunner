@@ -1306,7 +1306,7 @@ def cmd_add(args):
     from .collide import NO_INTEGRATE
     leaf_id = g.add(args.title, body=body, kind=args.kind, leaf_id=args.id,
                     labels=(args.label or []) + ([NO_INTEGRATE] if args.no_integrate else []),
-                    paths=_path_args(args.path))
+                    paths=_path_args(args.path), matches=_path_args(args.matches))
     for parent in args.after or []:
         g.dep(leaf_id, parent)
     if args.body_file and args.body_file != "-" and os.path.isfile(args.body_file):
@@ -1672,7 +1672,7 @@ def cmd_close(args):
         cfg, g, args.id, args.proof, args.reason, refuted=args.refuted,
         evidence=args.evidence, stale_proof_reason=args.stale_proof_reason,
         premise=args.premise, premise_read=args.premise_read,
-        unreachable=args.unreachable)
+        unreachable=args.unreachable, matches_waived=args.matches_waived)
     _outcome = ("refuted" if args.refuted else
                 ("unreachable" if args.unreachable else "closed"))
     events.emit(cfg, "leaf.closed", {"leaf": leaf["id"], "outcome": _outcome,
@@ -1692,14 +1692,19 @@ def cmd_close(args):
                                  "NOT announced, so the orchestrator was not woken — ")
                                 + done["announce_detail"], OFF))
     for n in notes:
+        if n.startswith(gates.MATCHES_WAIVED_NOTE):
+            # LOUD, like the other overrides: a waived check is a decision somebody should see.
+            eprint("%s%s%s" % (YEL, n, OFF))
+            continue
         print("  %s%s%s" % (DIM, n, OFF))
     if galley.enabled(cfg):
         # SAID, NOT ENFORCED. Close is the Crawler's verdict on its own work; approval is a
         # reviewer's, and often arrives after the Crawler's last round. `integrate` owns the
         # galley gate, so a leaf closed before approval waits there instead of being refused here.
         try:
-            verdict, why = galley.gate(cfg, _closed, worktree.branch_for(leaf["id"]),
-                                       campaign.base_branch(cfg), campaign.trunk(cfg))
+            from . import matches as _matches
+            _base, _branch, _cwd = _matches.leaf_range(cfg, leaf["id"])
+            verdict, why = galley.gate(cfg, _closed, _branch, _base, _cwd)
         except Exception as exc:                                    # noqa: BLE001
             verdict, why = "unknown", "could not be read: %s" % exc
         print("  %s%s%s" % (DIM if verdict in ("pass", "opt-out") else YEL,
@@ -4263,6 +4268,7 @@ def cmd_edit(args):
             body = fh.read()
     leaf = g.edit(args.id, title=args.title, body=body,
                   paths=(_path_args(args.path) or None),
+                  matches=(_path_args(args.matches) or None),
                   labels=(args.label.split(",") if args.label else None),
                   add_labels=(args.add_label or []) + (
                       ["no-integrate"] if getattr(args, "no_integrate", False) else []),
@@ -5137,7 +5143,8 @@ def build_parser():
     # graph
     s = sub.add_parser("add", help="add a leaf")
     _guide(s, "Use while decomposing work into the leaf graph, a leaf per unit a Crawler can "
-              "finish and prove on its own.",
+              "finish and prove on its own, with --matches naming code it must share rather than "
+              "copy.",
               "showrunner add 'Fix the login redirect' --id login-redirect --path 'lib/auth/**'")
     s.add_argument("title")
     s.add_argument("--id")
@@ -5147,6 +5154,10 @@ def build_parser():
     s.add_argument("--label", action="append")
     s.add_argument("--path", action="append",
                    help="a path glob this leaf touches; repeat the flag or separate with commas")
+    s.add_argument("--matches", action="append",
+                   help="a symbol or path this leaf must SHARE CODE with (not copy); repeat the "
+                        "flag or separate with commas. The brief states it and close checks it "
+                        "against the diff, text-level and approximate")
     s.add_argument("--after", action="append", help="leaf id that must close first")
     s.add_argument("--no-integrate", action="store_true",
                    help="this leaf's branch is NEVER integrated (an A/B evaluation arm): live "
@@ -5183,6 +5194,9 @@ def build_parser():
     s.add_argument("--body-file")
     s.add_argument("--path", action="append",
                    help="REPLACE the leaf's paths; repeat the flag or separate with commas")
+    s.add_argument("--matches", action="append",
+                   help="REPLACE the leaf's --matches values; repeat the flag or separate with "
+                        "commas")
     s.add_argument("--label", help="REPLACE the label set (comma-separated). Labels pick the "
                                    "lane, so a typo queues the leaf against the default lane's "
                                    "resource")
@@ -5271,7 +5285,8 @@ def build_parser():
     s = sub.add_parser("close", help="the proof-of-done gate")
     _guide(s, "Use to finish a leaf through the proof-of-done gate, naming an artifact newer "
               "than the claim and the premise verdict, or closing it refuted or unreachable with "
-              "evidence.",
+              "evidence; a leaf added with --matches must also share code with each value, or "
+              "say why in --matches-waived.",
               "showrunner close login-redirect --proof test/run.py --premise holds "
               "--premise-read lib/auth/redirect.py --reason 'the redirect keeps the query "
               "string'", worker=True)
@@ -5290,6 +5305,10 @@ def build_parser():
     s.add_argument("--premise", choices=list(gates.PREMISE_VERDICTS))
     s.add_argument("--premise-read", help="the real file you checked the premise against")
     s.add_argument("--stale-proof-reason", help="why an artifact older than the claim is the proof")
+    s.add_argument("--matches-waived",
+                   help="close although the leaf's shared-code check (set at add) found "
+                        "nothing: how the code is shared, or why it must not be. Recorded "
+                        "on the close and printed")
     s.set_defaults(func=cmd_close)
 
     s = sub.add_parser("stop-gate", help="refuse a turn-end while YOUR claimed leaf is open")
@@ -5970,7 +5989,7 @@ def build_parser():
 # DERIVED, NOT ENUMERATED. The twins are generated by walking the parser, so an option added
 # later gets one without anybody remembering — the same move game_loop used, and the reason a
 # reader grepping for a specific twin name finds nothing and concludes wrongly that none exists.
-PROSE_OPTS = ("reason", "title", "who", "stale-proof-reason", "note", "prompt")
+PROSE_OPTS = ("reason", "title", "who", "stale-proof-reason", "matches-waived", "note", "prompt")
 
 # Long prose on a command line is the shape that invites a heredoc, and a heredoc is where
 # backticks live. Bounded so the refusal arrives before the damage rather than after it.

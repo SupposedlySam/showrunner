@@ -290,6 +290,28 @@ fixes a bug that is not there is indistinguishable from one that did the work â€
 green tests, same satisfied gate â€” because the gate checks that work *happened*, not that it was
 *needed*. `--refuted` is a first-class successful outcome, distinct from done and from failed.
 
+**Shared-code check (`--matches`).** `showrunner add <title> --matches <symbol or path>` (repeat
+the flag or separate with commas; `edit --matches` replaces the values) names a component the leaf
+must share code with, not copy. The brief states each value as a requirement and says that close
+checks it. `close` then reads the leaf's diff, base to branch tip (`base...branch`, committed work
+only), and refuses unless each value passes one of these text-level tests:
+
+- a path passes when the diff changes the file, or an added line names the path or its basename,
+  or an import-shaped added line names its module name, or a symbol the diff defines is used in
+  that file at the tip;
+- a symbol passes when an added line references it on a word boundary, or the diff changes the
+  file that defines it and an added line in another file references a name defined in that file.
+
+A definition is not a reference, so a lookalike that declares the same class again does not pass.
+The check is approximate: it parses no language and resolves no import, so a pass means the diff
+touches the component, not that it shares it well. The refusal names each value that failed, the
+tests tried, the range and the files in the diff. When the sharing is real and the tests cannot
+see it, `close --matches-waived "<how the code is shared>"` (or `--matches-waived-file PATH`)
+closes anyway, records the reason on the close and prints it on stderr. A refuted or unreachable
+close skips the check, `--leave-children` does not waive it, and a waiver on a leaf without
+`--matches` is refused. The `br` backend refuses `--matches`, because it has nowhere to keep the
+value for close to check.
+
 **Dependency-gated fan-out.** Blocked work is hidden, so a shared prerequisite gates everything behind
 it; the moment it closes, its dependents become ready and fan out together.
 

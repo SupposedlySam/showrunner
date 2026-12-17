@@ -1857,6 +1857,31 @@ showrunner close <leaf> --proof <path> --premise holds|partial|refuted|unverifia
 A reason over 400 characters goes on STDIN — `--reason-file - <<'EOF' ... EOF` — so closing needs
 no file written anywhere.
 
+**Closing a `--matches` leaf.** When the leaf was added with `--matches`, close also reads its diff
+from base to branch tip (`base...branch`, committed work only) and refuses unless EACH value passes
+one text-level test:
+
+- path: the diff changes the file (or a file under a directory value); or an added line names the
+  path or its basename, or an import-shaped added line names its module name; or a symbol the
+  diff defines is used in that file at the tip, and the file does not define that name itself;
+- symbol: an added line references it on a word boundary; or the diff changes the file that
+  defines it and an added line in another file references a name defined in that file.
+
+A definition never counts as a reference: re-declaring `class FeedCard` in a copy names it without
+using it. The check is approximate. It parses no language and follows no import, so a pass says the
+diff touches the component, not that the sharing is good. The refusal names each failed value,
+the tests tried, the range and the files in the diff; a diff that cannot be read is refused, never
+passed. When the sharing is real and invisible to these tests, add
+`--matches-waived "<how the code is shared, or why it must not be>"` (or `--matches-waived-file
+PATH`): the close goes through, the reason is recorded on it and printed loudly on stderr. A
+refuted or unreachable close skips the check. `--leave-children` does not waive it, because it
+answers a different question. A waiver on a leaf without `--matches` is refused.
+
+```
+showrunner close <leaf> --proof <path> --premise holds --premise-read <path> \
+    --matches-waived "<how the code is shared>"      # or --matches-waived-file <path>
+```
+
 A RELATIVE PATH IS RESOLVED AGAINST THE TREE YOU ARE STANDING IN, so the artifact you just wrote
 in your own worktree is the one read. Joined against the main checkout instead, it would find
 that checkout's stale copy of the same relative path and refuse the close as proof older than the
@@ -2166,9 +2191,10 @@ mistake this paragraph exists to prevent.
 ## The work graph
 
 ```
-showrunner add "<title>" [--id X] [--body-file F] [--label L] [--path P ...] [--after <blocking-leaf>]
+showrunner add "<title>" [--id X] [--body-file F] [--label L] [--path P ...] [--matches M ...]
+               [--after <blocking-leaf>]
 showrunner dep <child> <parent>      # child is blocked by parent
-showrunner edit <leaf> [--title T] [--body-file F] [--path P ...]
+showrunner edit <leaf> [--title T] [--body-file F] [--path P ...] [--matches M ...]
                        [--label L] [--add-label L] [--remove-label L]
 showrunner list|show|ready|claim|release|park|unpark
 ```
@@ -2190,6 +2216,11 @@ cannot rewrite the instructions under a Crawler already working from them. Fix t
 you spawn. `edit --path` REPLACES the leaf's paths with every one it is given; on both verbs,
 repeat the flag or separate paths with commas. A path may be a glob (`--path 'mobile/**'`), matched
 against the tracked files for the collision estimate.
+
+**`--matches <symbol or path>` names a component the leaf must SHARE CODE with, not copy.** Repeat
+the flag or separate values with commas; `edit --matches` replaces them. The brief prints each value
+as a requirement and says close checks it. The `br` backend refuses the flag, since it cannot keep
+the value for close to read. See "Closing a `--matches` leaf" below.
 
 Backend is `auto`: an existing `br` graph is used when present, otherwise a vendored `sqlite3` graph.
 Everything else in showrunner talks to one interface and never learns which it got. Note that `br`

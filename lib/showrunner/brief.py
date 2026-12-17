@@ -29,7 +29,7 @@ TEMPLATE = """\
 ## The leaf
 **{leaf_id}** — {title}
 
-{body}
+{body}{matches_block}
 
 ## Lane
 {lane_line}
@@ -514,6 +514,7 @@ def build(cfg, leaf, spawn_record, decision=None, orchestrator_findings=None,
         leaf_id=leaf["id"],
         title=leaf.get("title", ""),
         body=(leaf.get("body") or "_(no description on the leaf)_").strip(),
+        matches_block=_matches_block(cfg, leaf),
         sr=sr_bin(cfg), chat_block=chat_block + galley.brief_block(cfg, leaf, spawn_record),
         lane_line=lane_line,
         lock_block=lock_block,
@@ -541,6 +542,31 @@ def build(cfg, leaf, spawn_record, decision=None, orchestrator_findings=None,
         scratch=cfg.abspath(spawn_record["scratch"]),
         cone_block=_cone_block(spawn_record) + _drift_block(spawn_record),
     )
+
+
+def _matches_block(cfg, leaf):
+    """Each `--matches` value as a requirement, and that `close` checks it (#141).
+
+    Beside the body rather than among the boilerplate, because it is part of what the leaf IS:
+    a Crawler told only "make it look like the feed card" can build a lookalike and close.
+    """
+    values = [x for x in (leaf.get("matches") or "").split(",") if x]
+    if not values:
+        return ""
+    lines = ["", "", "## Required: share code with",
+             "", "This leaf must SHARE CODE with each of these, not rebuild a lookalike of it:", ""]
+    lines += ["- `%s`" % v for v in values]
+    lines += ["",
+              "**`close` checks it.** It refuses unless, for EACH value, your committed diff "
+              "(base to branch tip) changes that file, imports it, references the symbol, or "
+              "uses a symbol from the file that defines it. The check is text-level and "
+              "approximate. If the code is shared in a way it cannot see, close with",
+              "",
+              "    %s close %s ... --matches-waived \"<how the code is shared>\""
+              % (sr_bin(cfg), leaf["id"]),
+              "",
+              "and it is recorded on the close."]
+    return "\n".join(lines)
 
 
 def _cone_block(spawn_record):

@@ -2984,6 +2984,27 @@ TARGETS = [
     ("galley doctor: .galley must be git-ignored", "galley.doctor", "lib/showrunner/galley.py",
      r"(        p = subprocess.run\(\[\"git\", \"check-ignore\", \"-q\", rel \+ \"/\"\], cwd=cfg.root,\n                           capture_output=True, text=True\)\n)",
      "        p = subprocess.CompletedProcess([], 0)\n"),
+    # --matches. Each stub is the reassuring answer: the gate that passes everything.
+    # "" from the gate is "this leaf has nothing to match" — a lookalike copy closes clean.
+    ("--matches: close checks the diff", "gates._matches_gate", "lib/showrunner/gates.py",
+     r"(def _matches_gate\(cfg, leaf, leaf_id, not_done, waived, notes\):\n)",
+     "    return \"\"\ndef _neutered_matches_gate(cfg, leaf, leaf_id, not_done, waived, notes):\n"),
+    # Every path value passes as "changed": the lookalike that touches nothing closes.
+    ("--matches: a path value is tested", "matches.check_path", "lib/showrunner/matches.py",
+     r"(def check_path\(value, diff, branch, cwd\):\n)",
+     "    return \"changed\"\ndef _neutered_check_path(value, diff, branch, cwd):\n"),
+    # Every symbol value passes as "referenced".
+    ("--matches: a symbol value is tested", "matches.check_symbol", "lib/showrunner/matches.py",
+     r"(def check_symbol\(value, diff, branch, cwd\):\n)",
+     "    return \"referenced\"\ndef _neutered_check_symbol(value, diff, branch, cwd):\n"),
+    # No defining file found: the "shared" route goes dark and only "referenced" is left.
+    ("--matches: the file that defines a symbol", "matches._defining_files",
+     "lib/showrunner/matches.py", r"(def _defining_files\(symbol, branch, cwd\):\n)",
+     "    return []\ndef _neutered_defining_files(symbol, branch, cwd):\n"),
+    # The brief says nothing, so the Crawler learns the requirement only from a refusal.
+    ("--matches: the brief states the requirement", "brief._matches_block",
+     "lib/showrunner/brief.py", r"(def _matches_block\(cfg, leaf\):\n)",
+     "    return \"\"\ndef _neutered_matches_block(cfg, leaf):\n"),
 ]
 
 
@@ -3168,6 +3189,8 @@ def candidates():
 # list, is the gaming this whole family is about — so where the honest answer is "should be
 # swept, is not yet", it says that and stays visible instead of being excused.
 NOT_SWEPT = {
+    "matches.read_diff": "read only by matches.check, through the swept gate: a None makes every --matches close refuse as unreadable, which fails each pass route in the --matches group; an empty diff fails the same assertions",
+    "matches.check": "read only by gates._matches_gate, which is swept; a None refuses every pass route and an all-passed answer fails the refusal that names the value",
     "harness._load_local": "read only by local_drift_is_scratch_only and provision_scratch_root, both swept. Its reassuring answer is None (no file), which makes the drift excuse False and so fails the scratch group's 'showrunner reads that one difference as clean'; a None for main's file keeps a copied waiting probe, which fails 'holds exactly the Crawler's own scratch'",
     "ownstate._git_config": "read only by remote_repo, which is swept; the worktree and no-checkout cases assert both of its answers through it",
     "ownstate._opt": "read only by bash_calls, which is swept; the --repo, -R and --method shapes are asserted case by case",
