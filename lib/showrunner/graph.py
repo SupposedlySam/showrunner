@@ -85,6 +85,12 @@ class Leaf(dict):
     def paths_list(self):
         return [x for x in (self.get("paths") or "").split(",") if x]
 
+    @property
+    def matches_list(self):
+        """The components this leaf must share code with (`add --matches`). Stored like paths:
+        comma-joined. A row from a graph older than the column has no key and matches nothing."""
+        return [x for x in (self.get("matches") or "").split(",") if x]
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS leaves (
@@ -95,6 +101,7 @@ CREATE TABLE IF NOT EXISTS leaves (
   status        TEXT NOT NULL DEFAULT 'open',
   labels        TEXT NOT NULL DEFAULT '',
   paths         TEXT NOT NULL DEFAULT '',
+  matches       TEXT NOT NULL DEFAULT '',
   actor         TEXT,
   claim_pid     INTEGER,
   claim_boot    TEXT,
@@ -209,10 +216,13 @@ class SqliteGraph:
         self.db.executescript(SCHEMA)
         # A COLUMN ADDED AFTER A GRAPH EXISTED. `CREATE TABLE IF NOT EXISTS` leaves an older
         # table as it was, so the writer adds what it lacks. A read-only open never alters: a
-        # row from an older graph simply has no `park_watch`, which reads as "no watcher".
+        # row from an older graph simply has no `park_watch`, which reads as "no watcher", and
+        # no `matches`, which reads as "nothing to match".
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(leaves)").fetchall()}
         if "park_watch" not in cols:
             self.db.execute("ALTER TABLE leaves ADD COLUMN park_watch TEXT")
+        if "matches" not in cols:
+            self.db.execute("ALTER TABLE leaves ADD COLUMN matches TEXT NOT NULL DEFAULT ''")
         self.db.commit()
 
     @staticmethod
@@ -391,14 +401,15 @@ class SqliteGraph:
         self.db.execute("INSERT INTO events (ts, leaf, kind, detail) VALUES (?,?,?,?)",
                         (now(), leaf, kind, detail))
 
-    def add(self, title, body="", kind="task", labels=(), paths=(), leaf_id=None):
+    def add(self, title, body="", kind="task", labels=(), paths=(), leaf_id=None, matches=()):
         leaf_id = leaf_id or self._mint_id(title)
         if self.db.execute("SELECT 1 FROM leaves WHERE id = ?", (leaf_id,)).fetchone():
             die("leaf %s already exists" % leaf_id, code=2)
         self.db.execute(
-            "INSERT INTO leaves (id, title, body, kind, labels, paths, created_ts) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (leaf_id, title, body, kind, ",".join(labels), ",".join(paths), now()))
+            "INSERT INTO leaves (id, title, body, kind, labels, paths, matches, created_ts) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (leaf_id, title, body, kind, ",".join(labels), ",".join(paths), ",".join(matches),
+             now()))
         self._event(leaf_id, "add", title)
         self.db.commit()
         return leaf_id
@@ -548,7 +559,7 @@ class SqliteGraph:
         return None
 
     def edit(self, leaf_id, title=None, body=None, paths=None, labels=None,
-             add_labels=(), remove_labels=()):
+             add_labels=(), remove_labels=(), matches=None):
         """Correct a leaf's title, body or paths. The BODY IS THE BRIEF a Crawler is dispatched
         with, so a typo in it is not cosmetic — it is the whole instruction set for an agent.
 
@@ -585,6 +596,9 @@ class SqliteGraph:
         if paths is not None:
             sets.append("paths=?")
             args.append(",".join(paths))
+        if matches is not None:
+            sets.append("matches=?")
+            args.append(",".join(matches))
         if labels is not None or add_labels or remove_labels:
             current = list(labels) if labels is not None else leaf.labels_list
             for lb in add_labels:
@@ -600,7 +614,7 @@ class SqliteGraph:
             sets.append("labels=?")
             args.append(",".join(current))
         if not sets:
-            die("nothing to edit — pass --title, --body/--body-file, --path, --label, "
+            die("nothing to edit — pass --title, --body/--body-file, --path, --matches, --label, "
                 "--add-label or --remove-label", code=64)
         with self.db:
             self.db.execute("UPDATE leaves SET %s WHERE id=?" % ", ".join(sets),
@@ -838,6 +852,7 @@ class BrGraph:
             "status": rec.get("status") or OPEN,
             "labels": ",".join(labels),
             "paths": "",
+            "matches": "",
             "actor": rec.get("actor") or rec.get("assignee"),
             "claim_pid": None, "claim_boot": None, "claim_tree": None,
             "parked": 0, "outcome": None, "proof": None,
@@ -924,7 +939,14 @@ class BrGraph:
     def unpark(self, leaf_id):
         raise Refused("the br backend has no park state; park is vendored-only", code=3)
 
-    def add(self, title, body="", kind="task", labels=(), paths=(), leaf_id=None):
+    def add(self, title, body="", kind="task", labels=(), paths=(), leaf_id=None, matches=()):
+        # REFUSED, NOT DROPPED. br has nowhere to keep it, and `close` would then read a leaf
+        # with no --matches and skip the check: the requirement would vanish between add and
+        # close with nothing said. Paths are dropped here, but a missing path only loses a
+        # routing hint; a missing --matches loses the gate.
+        if matches:
+            raise Refused("the br backend has nowhere to store --matches, so close could not "
+                          "check it; --matches is vendored-only", code=3)
         out = self._br(["create", title, "-t", kind, "--json"])
         try:
             return json.loads(out)["id"]

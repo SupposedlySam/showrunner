@@ -40,10 +40,13 @@ DEFAULT_FAILURE_PATTERN = (
 
 # --------------------------------------------------------------- close gate
 PREMISE_VERDICTS = ("holds", "partial", "refuted", "unverifiable")
+# The note a waived --matches check returns. `close` prints it loudly rather than dimmed.
+MATCHES_WAIVED_NOTE = "MATCHES CHECK WAIVED"
 
 
 def close_gate(cfg, graph, leaf_id, proof, reason, refuted=False, evidence=None,
-               stale_proof_reason=None, premise=None, premise_read=None, unreachable=False):
+               stale_proof_reason=None, premise=None, premise_read=None, unreachable=False,
+               matches_waived=None):
     """Refuse to close unless a real, non-empty artifact is named. Returns (leaf, notes).
 
     `refuted` is a **first-class successful outcome**, not a failure: a run that correctly
@@ -146,11 +149,15 @@ def close_gate(cfg, graph, leaf_id, proof, reason, refuted=False, evidence=None,
                          "It is recorded in the close, not waved through.")
             notes.append("proof predates the claim; accepted with reason: %s" % stale_proof_reason)
 
+    matched = _matches_gate(cfg, leaf, leaf_id, refuted or unreachable, matches_waived, notes)
+
     outcome = "refuted" if refuted else ("unreachable" if unreachable else "closed")
     full_reason = reason or ("premise refuted" if refuted else "done")
     full_reason += " [premise: %s%s]" % (premise, "" if not premise_read else " vs %s" % premise_read)
     if stale_proof_reason:
         full_reason += " [stale-proof accepted: %s]" % stale_proof_reason
+    if matched:
+        full_reason += " [%s]" % matched
     if premise in ("partial", "refuted"):
         notes.append(
             "premise recorded as %r — this is a first-class outcome, not a failure. A run that "
@@ -172,6 +179,43 @@ def close_gate(cfg, graph, leaf_id, proof, reason, refuted=False, evidence=None,
         "checkable; relevance is not. The proof is recorded on the close so a reviewer can "
         "judge it later — that is the boundary, stated rather than papered over.")
     return graph.show(leaf_id), notes
+
+
+def _matches_gate(cfg, leaf, leaf_id, not_done, waived, notes):
+    """The `--matches` check (see matches.py). Returns the text recorded on the close, or "".
+
+    A leaf with no --matches is untouched, and so is a refuted or unreachable close: neither
+    claims code was written, so there is no diff to share anything. A waiver skips the diff and
+    is recorded instead; an unreadable diff REFUSES, because "could not look" is not "shared".
+    `--leave-children` does not waive it: the check reads the branch as it stands, without
+    whatever the children have not merged into it.
+    """
+    values = leaf.matches_list
+    if not values:
+        if waived:
+            raise Refused("REFUSED to close %s: --matches-waived waives nothing — the leaf was "
+                          "not added with --matches." % leaf_id,
+                          hint="Drop --matches-waived. A waiver recorded on a leaf with nothing "
+                               "to waive reads later as a check that was skipped.")
+        return ""
+    if not_done:
+        return ""
+    if waived:
+        notes.append("%s for %s: %s" % (MATCHES_WAIVED_NOTE, ", ".join(values), waived))
+        return "matches waived: %s" % waived
+    from . import matches
+    base, branch, cwd = matches.leaf_range(cfg, leaf_id)
+    result = matches.check(values, base, branch, cwd)
+    if result is None:
+        raise Refused("REFUSED to close %s: the leaf has --matches (%s) and its diff %s...%s "
+                      "could not be read, so whether it shares code is unknown."
+                      % (leaf_id, ", ".join(values), base, branch), hint=matches.HINT)
+    if result["failed"]:
+        raise Refused(matches.refusal(leaf_id, result), hint=matches.HINT)
+    shared = ", ".join("%s (%s: %s)" % (v, k, t) for v, (k, t) in result["passed"].items())
+    notes.append("--matches: the diff shares code with %s. Text-level and approximate: this "
+                 "found contact, it did not judge the design." % shared)
+    return "matches: %s" % shared
 
 
 def _looked_in(root):

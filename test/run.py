@@ -16955,6 +16955,286 @@ def test_cli():
 
 
 # ===================================================== OPTIONAL: br, tmux
+
+def test_a_leaf_added_with_matches_must_share_code_at_close():
+    group("`add --matches`: close refuses a leaf whose diff shares no code with the component it "
+          "was told to match, and says what it looked at")
+    if not have("git"):
+        skip("the --matches group", "git is not installed")
+        return
+    from showrunner import matches as matches_mod
+    seed = {"README.md": "seed\n",
+            "lib/feed_card.py": "class FeedCard:\n    def render(self):\n        return card_body()\n",
+            "lib/other.py": "def unrelated():\n    return 0\n"}
+    cfg = make_repo(files=seed)
+    g = new_graph(cfg)
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    env = dict(os.environ, NO_COLOR="1")
+
+    def sr(*argv):
+        return subprocess.run([sys.executable, exe] + list(argv), capture_output=True, text=True,
+                              cwd=cfg.root, stdin=subprocess.DEVNULL, env=env)
+
+    # STORAGE, through the real CLI: repeated and comma forms, shown back, replaced by edit.
+    p = sr("add", "promo card", "--id", "A1", "--matches", "lib/feed_card.py",
+           "--matches", "FeedCard,card_body")
+    eq("`add --matches` stores every value, repeated or comma-separated",
+       (p.returncode, new_graph(cfg).show("A1").matches_list),
+       (0, ["lib/feed_card.py", "FeedCard", "card_body"]))
+    shown = json.loads(sr("show", "A1").stdout or "{}")
+    eq("...and `show` prints it", shown.get("matches"), "lib/feed_card.py,FeedCard,card_body")
+    listed = json.loads(sr("list", "--json").stdout or "[]")
+    eq("...and so does `list --json`", [x.get("matches") for x in listed if x["id"] == "A1"],
+       ["lib/feed_card.py,FeedCard,card_body"])
+    sr("edit", "A1", "--matches", "FeedCard")
+    eq("`edit --matches` REPLACES the values, like `edit --path`",
+       new_graph(cfg).show("A1").matches_list, ["FeedCard"])
+    sr("edit", "A1", "--title", "renamed")
+    eq("...and an edit naming no --matches leaves them alone",
+       new_graph(cfg).show("A1").matches_list, ["FeedCard"])
+    sr("add", "plain", "--id", "A2")
+    eq("a leaf added without --matches has none", new_graph(cfg).show("A2").matches_list, [])
+
+    # THE BRIEF states it as a requirement, beside the body, and says close checks it.
+    rec = {"crawler": "crawler-a1", "worktree": "/nowhere", "branch": "b", "scratch": tmpdir("matches-scratch"),
+           "shares": [{"what": "x", "why": "y", "consequence": "z", "instead": "w"}]}
+    text = brief.build(cfg, new_graph(cfg).show("A1"), rec)
+    body_at, lane_at = text.find("## The leaf"), text.find("## Lane")
+    req_at = text.find("## Required: share code with")
+    ok("the brief prints each --matches value as a requirement, between the body and the lane",
+       body_at < req_at < lane_at and "- `FeedCard`" in text[req_at:lane_at], text[:900])
+    ok("...and says plainly that close checks it, and how to waive it",
+       "`close` checks it" in text and "--matches-waived" in text, text[req_at:lane_at])
+    block = brief._matches_block(cfg, {"id": "multi", "matches": "lib/feed_card.py,FeedCard"})
+    ok("...every value gets its own requirement line",
+       "- `lib/feed_card.py`" in block and "- `FeedCard`" in block, block)
+    ok("...and the waiver it prints names THIS leaf, so it can be run as given",
+       "close multi ... --matches-waived" in block, block)
+    plain = brief.build(cfg, new_graph(cfg).show("A2"), rec)
+    ok("a leaf without --matches gets no such section", "Required: share code" not in plain
+       and "--matches-waived" not in plain, plain[:600])
+
+    # THE GATE, against real branches.
+    n = [0]
+
+    def leaf_with(matches, files, commit=True):
+        n[0] += 1
+        leaf_id = "m%d" % n[0]
+        g.add("leaf %s" % leaf_id, leaf_id=leaf_id, matches=matches)
+        g.claim(leaf_id, "crawler")
+        tree = os.path.join(tmpdir("matches-tree"), "t")
+        sh(["git", "worktree", "add", "-q", "-b", worktree.branch_for(leaf_id), tree, "main"],
+           cfg.root)
+        for rel_path, content in files.items():
+            full = os.path.join(tree, rel_path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as fh:
+                fh.write(content)
+        if commit:
+            sh(["git", "add", "-A"], tree)
+            sh(["git", "commit", "-q", "-m", "work"], tree)
+        proof = os.path.join(cfg.root, "proof-%s.txt" % leaf_id)
+        with open(proof, "w") as fh:
+            fh.write("proof\n")
+        return leaf_id, proof
+
+    def close(leaf_id, proof, **kw):
+        """(status, close_reason, notes) or ("REFUSED", text, [])."""
+        try:
+            leaf, notes = gates.close_gate(cfg, g, leaf_id, proof, "done", premise="holds",
+                                           premise_read="README.md", **kw)
+            return leaf["status"], leaf.get("close_reason") or "", notes
+        except Refused as exc:
+            return "REFUSED", "%s\n%s" % (exc, getattr(exc, "hint", "") or ""), []
+
+    copy = {"lib/promo_card.py": "class PromoCard:\n    def render(self):\n"
+                                 "        return 'a lookalike'\n"}
+    lid, proof = leaf_with(["lib/feed_card.py", "FeedCard"], copy)
+    st, why, _ = close(lid, proof)
+    ok("a leaf whose diff shares NOTHING with its --matches values is refused",
+       st == "REFUSED", (st, why))
+    ok("...naming EACH value that found nothing, with how it was read and the tests tried",
+       "lib/feed_card.py  (read as a path; tried: changed, imported, used)" in why
+       and "FeedCard  (read as a symbol; tried: referenced, shared)" in why, why)
+    ok("...and listing what it looked at: the range and the files in the diff",
+       "main...showrunner/%s" % lid in why and "1 file(s) — lib/promo_card.py" in why, why)
+    ok("...and the refusal says the check is approximate and how to waive it",
+       "text-level and approximate" in why and "--matches-waived" in why, why)
+    eq("...and the leaf stays open for the Crawler to fix", g.show(lid)["status"], G.IN_PROGRESS)
+
+    st, why, notes = close(lid, proof, matches_waived="the copy is deliberate: a fork")
+    eq("the WAIVER closes it", st, G.CLOSED)
+    ok("...and is recorded on the close",
+       "[matches waived: the copy is deliberate: a fork]" in why, why)
+    ok("...and returned as the note `close` prints loudly",
+       any(x.startswith(gates.MATCHES_WAIVED_NOTE) and "the copy is deliberate" in x
+           for x in notes), notes)
+
+    def passes(label, matches, files, route):
+        lid, proof = leaf_with(matches, files)
+        st, why, notes = close(lid, proof)
+        ok(label, st == G.CLOSED and ("matches: %s" % route) in why, (st, why))
+
+    passes("PATH, changed: the diff changes the named file", ["lib/feed_card.py"],
+           {"lib/feed_card.py": seed["lib/feed_card.py"] + "\nBODY = 1\n"},
+           "lib/feed_card.py (path: changed)")
+    passes("PATH, changed: a directory value passes on a file under it", ["lib"],
+           {"lib/new.py": "x = 1\n"}, "lib (path: changed)")
+    passes("PATH, imported: an import line names its module name",
+           ["lib/feed_card.py"], {"lib/promo_card.py": "from lib.feed_card import thing\n"},
+           "lib/feed_card.py (path: imported)")
+    passes("PATH, imported: any added line naming its basename",
+           ["lib/feed_card.py"], {"lib/promo_card.py": "# layout follows feed_card.py\n"},
+           "lib/feed_card.py (path: imported)")
+    passes("PATH, used: a symbol the diff defines is referenced in that file at the tip",
+           ["lib/feed_card.py"], {"lib/body.py": "def card_body():\n    return 'x'\n"},
+           "lib/feed_card.py (path: used)")
+    passes("SYMBOL, referenced: an added line references it on a word boundary",
+           ["FeedCard"], {"lib/promo_card.py": "x = FeedCard()\n"},
+           "FeedCard (symbol: referenced)")
+    passes("SYMBOL, shared: the diff changes its defining file and another file uses a symbol "
+           "defined there", ["FeedCard"],
+           {"lib/feed_card.py": seed["lib/feed_card.py"] + "\ndef card_frame():\n    return 1\n",
+            "lib/promo_card.py": "x = card_frame()\n"},
+           "FeedCard (symbol: shared)")
+
+    # Where "shared" starts: the files that DEFINE a symbol at the tip, by definition shape.
+    lid, _ = leaf_with(["FeedCard"], {"web/card.js": "function cardFrame() {\n  return 1;\n}\n",
+                                      "lib/user.py": "x = FeedCard()\n"})
+    br_ = worktree.branch_for(lid)
+    eq("the file that defines a symbol is found by its definition line",
+       matches_mod._defining_files("FeedCard", br_, cfg.root), ["lib/feed_card.py"])
+    eq("...in another language's shape too",
+       matches_mod._defining_files("cardFrame", br_, cfg.root), ["web/card.js"])
+    eq("...and a file that only USES the name does not define it",
+       matches_mod._defining_files("FeedCard", br_, cfg.root).count("lib/user.py"), 0)
+    passes("SYMBOL, shared: a definition in another language's shape is found", ["cardFrame"],
+           {"web/card.js": "function cardFrame() {\n  return 2;\n}\nfunction cardEdge() {}\n",
+            "web/promo.js": "const x = cardEdge();\n"},
+           "cardFrame (symbol: shared)")
+
+    # COMPANIONS: the near misses each route must NOT take.
+    def refused(label, matches, files):
+        lid, proof = leaf_with(matches, files)
+        st, why, _ = close(lid, proof)
+        ok(label, st == "REFUSED", (st, why))
+
+    refused("a module name on a line that is NOT an import does not count",
+            ["lib/feed_card.py"], {"lib/promo_card.py": "feed_card = 1\n"})
+    refused("a lookalike that DEFINES the same name again does not reference it", ["FeedCard"],
+            {"lib/promo_card.py": "class FeedCard:\n    pass\n"})
+    refused("a lookalike defining a method the file also defines does not 'use' the file",
+            ["lib/feed_card.py"], {"lib/promo_card.py": "def render():\n    return 1\n"})
+    refused("a changed defining file plus another file that only DEFINES a name from it does "
+            "not count as shared", ["FeedCard"],
+            {"lib/feed_card.py": seed["lib/feed_card.py"] + "\nBODY = 1\n",
+             "lib/promo_card.py": "def render(self):\n    return 1\n"})
+    refused("a symbol inside a longer word does not count", ["FeedCard"],
+            {"lib/promo_card.py": "x = FeedCardCopy()\n"})
+    refused("changing the defining file with nothing elsewhere using it does not count",
+            ["FeedCard"],
+            {"lib/feed_card.py": seed["lib/feed_card.py"] + "\ndef card_frame():\n    return 1\n",
+             "lib/promo_card.py": "x = 2\n"})
+    refused("a symbol from an UNRELATED changed file does not count as sharing",
+            ["FeedCard"], {"lib/other.py": seed["lib/other.py"] + "\ndef frame():\n    return 1\n",
+                           "lib/promo_card.py": "x = frame()\n"})
+    lid, proof = leaf_with(["FeedCard"], {"lib/promo_card.py": "x = FeedCard()\n"}, commit=False)
+    st, why, _ = close(lid, proof)
+    ok("uncommitted work is not on the branch, so it does not count, and the refusal says the "
+       "branch has no committed change", st == "REFUSED"
+       and "has no committed change" in why, (st, why))
+
+    lid, proof = leaf_with(["lib/feed_card.py", "FeedCard"],
+                           {"lib/promo_card.py": "x = FeedCard()\n"})
+    st, why, _ = close(lid, proof)
+    ok("EACH value must pass: one sharing and one not is refused, naming only the one that "
+       "failed", st == "REFUSED" and "lib/feed_card.py  (read as a path" in why
+       and "ok  FeedCard  (symbol: referenced)" in why, (st, why))
+
+    # An unreadable diff is not a diff that shares nothing, and it is not a pass.
+    g.add("no branch", leaf_id="nb", matches=["FeedCard"])
+    g.claim("nb", "crawler")
+    nb_proof = os.path.join(cfg.root, "proof-nb.txt")
+    with open(nb_proof, "w") as fh:
+        fh.write("p\n")
+    st, why, _ = close("nb", nb_proof)
+    ok("a leaf whose diff cannot be read is REFUSED as unknown, never passed",
+       st == "REFUSED" and "could not be read" in why, (st, why))
+
+    # A refuted close claims no code was written, so there is nothing to share.
+    g.add("refuted", leaf_id="rf", matches=["FeedCard"])
+    g.claim("rf", "crawler")
+    try:
+        leaf, _ = gates.close_gate(cfg, g, "rf", None, "not true here", refuted=True,
+                                   evidence="README.md", premise="refuted",
+                                   premise_read="README.md")
+        got = leaf["status"]
+    except Refused as exc:
+        got = "REFUSED: %s" % exc
+    eq("a REFUTED close of a --matches leaf does not run the check", got, G.REFUTED)
+
+    # A LEAF WITH NO --matches CLOSES EXACTLY AS BEFORE.
+    g.add("plain", leaf_id="pl")
+    g.claim("pl", "crawler")
+    pl_proof = os.path.join(cfg.root, "proof-pl.txt")
+    with open(pl_proof, "w") as fh:
+        fh.write("p\n")
+    st, why, notes = close("pl", pl_proof)
+    eq("a leaf with no --matches closes with exactly the reason it always had",
+       (st, why), (G.CLOSED, "done [premise: holds vs README.md]"))
+    ok("...and no --matches note", not any("matches" in x.lower() for x in notes), notes)
+    g.add("plain2", leaf_id="pl2")
+    g.claim("pl2", "crawler")
+    with open(pl_proof, "w") as fh:
+        fh.write("p\n")
+    st, why, _ = close("pl2", pl_proof, matches_waived="nothing")
+    ok("a waiver on a leaf with no --matches is refused: it waives nothing",
+       st == "REFUSED" and "waives nothing" in why, (st, why))
+
+    # THE CLI: the file twin, and the waiver printed loudly.
+    lid, proof = leaf_with(["FeedCard"], copy)
+    wf = os.path.join(tmpdir("waive"), "why.txt")
+    with open(wf, "w") as fh:
+        fh.write("shared through the template, which this check cannot read")
+    p = sr("close", lid, "--proof", proof, "--premise", "holds", "--premise-read", "README.md",
+           "--reason", "done", "--matches-waived-file", wf)
+    ok("`close --matches-waived-file` closes and prints the waiver on stderr",
+       p.returncode == 0 and "MATCHES CHECK WAIVED for FeedCard: shared through the template"
+       in p.stderr, (p.returncode, p.stdout[-300:], p.stderr[-600:]))
+    ok("...and records it", "matches waived: shared through the template"
+       in (new_graph(cfg).show(lid).get("close_reason") or ""),
+       new_graph(cfg).show(lid).get("close_reason"))
+    lid, proof = leaf_with(["FeedCard"], copy)
+    p = sr("close", lid, "--proof", proof, "--premise", "holds", "--premise-read", "README.md",
+           "--reason", "done")
+    ok("`close` through the CLI refuses the lookalike and names the value",
+       p.returncode != 0 and "FeedCard  (read as a symbol" in p.stderr, p.stderr[-600:])
+
+    # br HAS NOWHERE TO KEEP IT, so it refuses rather than dropping the gate on the floor.
+    raises("the br backend REFUSES --matches instead of silently dropping it",
+           lambda: G.BrGraph(binary="br-not-installed").add("t", matches=["FeedCard"]),
+           "vendored-only")
+
+    # A GRAPH WRITTEN BEFORE THE COLUMN EXISTED.
+    import sqlite3
+    old = make_repo()
+    os.makedirs(os.path.dirname(old.graph_db), exist_ok=True)
+    db = sqlite3.connect(old.graph_db)
+    db.executescript(G.SCHEMA.replace("  matches       TEXT NOT NULL DEFAULT '',\n", ""))
+    db.execute("INSERT INTO leaves (id, title, created_ts) VALUES ('old', 'old leaf', 0)")
+    db.commit()
+    cols = {r[1] for r in db.execute("PRAGMA table_info(leaves)").fetchall()}
+    db.close()
+    ok("the fixture really is a graph without the column", "matches" not in cols, cols)
+    ro = G.SqliteGraph(old.graph_db, readonly=True)
+    eq("a READ-ONLY open of that graph reads its leaf as matching nothing",
+       ro.show("old").matches_list, [])
+    go = new_graph(old)
+    go.add("new leaf", leaf_id="new", matches=["FeedCard"])
+    eq("a WRITER migrates it: the column is added and a --matches leaf can be stored",
+       (go.show("new").matches_list, go.show("old").matches_list), (["FeedCard"], []))
+
+
 def test_optional():
     group("OPTIONAL — needs external tooling")
     if not have("br"):
@@ -31731,7 +32011,7 @@ def test_galley_doctor():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
