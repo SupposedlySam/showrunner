@@ -586,6 +586,21 @@ CRAWLER_ENV_DROPPED = ("SRCODE_HOST", "SRCODE_STATUSLINE")
 KEEP_TOKEN = object()
 
 
+def running_bin():
+    """The absolute path of the showrunner executable running this code, or None.
+
+    The entrypoint finds its library at `<root>/lib` (beside `bin/`) or at `bin/lib`, so the
+    executable is `<root>/bin/showrunner` or `<bin>/showrunner`. Only an existing, executable
+    file is returned: a path that does not run is worse than none, because a tool would trust it.
+    """
+    lib = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for cand in (os.path.join(os.path.dirname(lib), "bin", "showrunner"),
+                 os.path.join(os.path.dirname(lib), "showrunner")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
     """The environment a process acting AS a Crawler runs in: its own tree, its own session.
 
@@ -618,6 +633,12 @@ def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
     """
     env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,
                SHOWRUNNER_CRAWLER=session)
+    # SHOWRUNNER_BIN: the showrunner that owns this Crawler's session. A tool asking a question
+    # of it (`design status`) cannot find it by looking for `.showrunner/bin`, because a repo
+    # running showrunner centrally or from `.showrunner_self` has none, so it is handed over.
+    sr = running_bin()
+    if sr:
+        env["SHOWRUNNER_BIN"] = sr
     for name in CRAWLER_ENV_DROPPED:
         env.pop(name, None)
     # THE CAMPAIGN TRAVELS BY SESSION BINDING, NOT BY INHERITANCE. `spawn --launch` binds the

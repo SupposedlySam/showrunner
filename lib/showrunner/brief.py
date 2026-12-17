@@ -20,7 +20,7 @@ paragraph is a wish.
 
 import os
 
-from . import dispatch, galley, lanes, worktree
+from . import design, dispatch, galley, lanes, worktree
 from .util import rel
 
 TEMPLATE = """\
@@ -35,7 +35,7 @@ TEMPLATE = """\
 {lane_line}
 {chat_block}
 
-{lock_block}
+{lock_block}{design_block}
 ## FIRST, BEFORE YOU WRITE ANYTHING: verify the premise
 
 This issue was written from an incident. The incident may have happened in a different
@@ -359,6 +359,21 @@ waits for an answer, or posts into nothing and reads the silence back as agreeme
 
 """
 
+DESIGN_BLOCK = """\
+## Your design note
+
+Before your first change to product code, write a design note at:
+
+    {note}
+
+Then ask the lead to ack it. Only the lead's seat can (`{sr} design ack {leaf_id}`), and
+editing the note afterwards withdraws the ack until the lead acks it again. A tool may refuse
+your writes until the ack holds; `{sr} design status --tree <your worktree>` gives the answer it
+sees. showrunner does not check the note's headings. Whatever gates on the ack decides which
+headings it needs, so follow the ones your repo's config names.
+
+"""
+
 LOCK_BLOCK = """\
 This leaf is serialized behind the single-consumer resource **{resource}**. Do not run the
 consuming command directly. Run it through the lock so the lock is held by the process
@@ -518,6 +533,9 @@ def build(cfg, leaf, spawn_record, decision=None, orchestrator_findings=None,
         sr=sr_bin(cfg), chat_block=chat_block + galley.brief_block(cfg, leaf, spawn_record),
         lane_line=lane_line,
         lock_block=lock_block,
+        design_block=DESIGN_BLOCK.format(
+            note=os.path.join(cfg.abspath(spawn_record["scratch"]), design.NOTE_NAME),
+            sr=sr_bin(cfg), leaf_id=leaf["id"]),
         orchestrator_block=orchestrator_block,
         shared_block=shared_block,
         # Absolute for the same reason as scratch, and caught by the same rule the moment it

@@ -401,6 +401,11 @@ class SqliteGraph:
         self.db.execute("INSERT INTO events (ts, leaf, kind, detail) VALUES (?,?,?,?)",
                         (now(), leaf, kind, detail))
 
+    def record_event(self, leaf, kind, detail=""):
+        """A committed event from outside this class's own writes (the lead's design ack)."""
+        self._event(leaf, kind, detail)
+        self.db.commit()
+
     def add(self, title, body="", kind="task", labels=(), paths=(), leaf_id=None, matches=()):
         leaf_id = leaf_id or self._mint_id(title)
         if self.db.execute("SELECT 1 FROM leaves WHERE id = ?", (leaf_id,)).fetchone():

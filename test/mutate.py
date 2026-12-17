@@ -88,6 +88,49 @@ ROOT = os.path.dirname(HERE)
 # producer silently do nothing. The stub must PARSE — a syntax error would be caught by
 # import machinery rather than by the assertions, which is a different question.
 TARGETS = [
+    # THE DESIGN ACK'S SEAT CHECK. None is "this caller is not a Crawler", the answer that lets a
+    # Crawler ack its own design: every refusal by tree or by session disappears, no roles needed.
+    ("a Crawler's seat, by tree or by session", "design.seat_refusal", "lib/showrunner/design.py",
+     r"(def seat_refusal\(cfg, graph, sessions, trees, record=None\):\n)",
+     "    return None\ndef _neutered_seat_refusal(cfg, graph, sessions, trees, record=None):\n"),
+    ("the ack's seat check, role first", "design._refuse_seat", "lib/showrunner/design.py",
+     r"(def _refuse_seat\(cfg, graph, sessions, trees, may\):\n)",
+     "    return None\ndef _neutered_refuse_seat(cfg, graph, sessions, trees, may):\n"),
+    # None for every tree empties the set the seat check compares, so standing in a Crawler's
+    # tree stops being noticed.
+    ("the worktree a path is in", "design._toplevel", "lib/showrunner/design.py",
+     r"(def _toplevel\(path\):\n)",
+     "    return None\ndef _neutered_toplevel(path):\n"),
+    ("where a leaf's design note lives", "design.note_path", "lib/showrunner/design.py",
+     r"(def note_path\(cfg, leaf_id, record=None, tree=None\):\n)",
+     "    return None\ndef _neutered_note_path(cfg, leaf_id, record=None, tree=None):\n"),
+    # A Crawler session asking from an unowned tree must read `unknown`; ignoring the marker
+    # hands it `none`, which a gate lets through.
+    ("a Crawler session is never `none`", "design._crawler_or", "lib/showrunner/design.py",
+     r"(def _crawler_or\(kind, why, env\):\n)",
+     "    return answer(kind, why)\ndef _neutered_crawler_or(kind, why, env):\n"),
+    # The hash comparison IS the un-ack on edit. Skipping it reads an edited note as acked.
+    ("an edited note withdraws the ack", "design._status", "lib/showrunner/design.py",
+     r"(    if )(?=acked\.get\(\"sha256\"\) != current:\n)",
+     "False and "),
+    # The no-note refusal: without it the ack records the hash of a file that is not there.
+    ("no ack without a note", "design.ack", "lib/showrunner/design.py",
+     r"(        if )(?=not os\.path\.isfile\(path\):\n)",
+     "False and "),
+    # A failed lookup answering `none` instead of `unknown` is the quiet direction: the gate
+    # lets it through.
+    ("a failed lookup is unknown, never none", "design.status", "lib/showrunner/design.py",
+     r"(        return answer\()(?=UNKNOWN, \"the lookup failed)",
+     "NONE, \"x\")\n        return answer("),
+    # Two open claims on one tree must not resolve to whichever came first.
+    ("two owners are ambiguous", "design._status", "lib/showrunner/design.py",
+     r"(    if )(?=len\(owners\) > 1:\n)",
+     "False and "),
+    # Without SHOWRUNNER_BIN a guard inside a Crawler has to find showrunner on PATH.
+    ("the showrunner that spawned a Crawler", "dispatch.running_bin",
+     "lib/showrunner/dispatch.py",
+     r"(def running_bin\(\):\n)",
+     "    return None\ndef _neutered_running_bin():\n"),
     # Answering {} always is "nobody bound anything", which is the pre-binding world: every
     # agent in the monorepo falls back to the shared checkout default and they collide on
     # campaign resolution. It cannot fail loudly — an empty map is what a fresh checkout has.

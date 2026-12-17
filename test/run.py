@@ -158,7 +158,7 @@ def _fake_gh_stub(world_file):
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_github.py"))
 
 
-from showrunner import brief, campaign, collide, config, dispatch, gates, graph as G, harness, lanes, lease, locks, pin, reach, roles, util, worktree  # noqa: E402
+from showrunner import brief, campaign, collide, config, design, dispatch, gates, graph as G, harness, lanes, lease, locks, pin, reach, roles, util, worktree  # noqa: E402
 from showrunner.util import Refused, boot_token as boot_token_for_test  # noqa: E402
 
 # WHERE SHOWRUNNER WRITES CAMPAIGNS when it runs from this tree: the MAIN checkout, found through
@@ -16081,7 +16081,8 @@ def test_crawler_env():
            env.get("SHOWRUNNER_CRAWLER"), "sess-child")
         eq("...the same id CLAUDE_CODE_SESSION_ID carries, so lock guard and a probe agree",
            env.get("SHOWRUNNER_CRAWLER"), env.get("CLAUDE_CODE_SESSION_ID"))
-        own = {"CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "SHOWRUNNER_CRAWLER"}
+        own = {"CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "SHOWRUNNER_CRAWLER",
+               "SHOWRUNNER_BIN"}
         eq("with no SRCODE_* in the parent, every other variable is inherited unchanged",
            {k: v for k, v in env.items() if k not in own},
            {k: v for k, v in os.environ.items() if k not in own})
@@ -32009,6 +32010,317 @@ def test_galley_doctor():
        p.stdout[-800:])
 
 
+# ---------------------------------------------------------------- design note and ack
+_DESIGN_STRIP = ("SHOWRUNNER_CRAWLER", "SHOWRUNNER_CAMPAIGN", "SHOWRUNNER_SESSION",
+                 "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "GAME_LOOP_REPO",
+                 "SHOWRUNNER_BIN")
+
+
+def _design_env(home=None, **extra):
+    """The suite's own environment minus every id that would make the CALLER a Crawler.
+
+    The suite usually runs inside a Crawler session, so without this every CLI call below would
+    inherit that Crawler's markers and be refused, or answer `unknown`, for the wrong reason.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _DESIGN_STRIP}
+    env["XDG_CONFIG_HOME"] = home or tmpdir("design-home")
+    env.update(extra)
+    return env
+
+
+def _design_fixture():
+    """A repo with leaf d1 claimed by a spawned Crawler: (cfg, g, rec, note)."""
+    cfg = make_repo()
+    g = new_graph(cfg)
+    g.add("design work", leaf_id="d1", labels=["backend"])
+    rec = worktree.spawn(cfg, g.show("d1"), actor="crawler-d1")
+    campaign.record_spawn(cfg, rec, pid=os.getpid(), session="sess-crawler-d1")
+    g.claim("d1", "crawler-d1", pid=os.getpid(), tree=rec["worktree"], session="sess-crawler-d1")
+    note = os.path.join(os.path.realpath(rec["scratch"]), design.NOTE_NAME)
+    return cfg, g, rec, note
+
+
+def _design_cli(args, cwd, env):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "bin", "showrunner")] + list(args),
+                          capture_output=True, text=True, cwd=cwd, env=env)
+
+
+def _design_json(p):
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {"unparsed": p.stdout + p.stderr}
+
+
+def test_design_ack():
+    group("`design ack`: only the lead's seat records it, and only once the note exists")
+    if not have("git"):
+        skip("the design ack group", "git is not installed")
+        return
+    cfg, g, rec, note = _design_fixture()
+    wt = os.path.realpath(rec["worktree"])
+    env = _design_env()
+
+    def acks():
+        return (campaign.load(cfg).get(design.RECORD_KEY) or {})
+
+    # NO NOTE: refused, nothing recorded. The companion is the successful ack further down.
+    p = _design_cli(["design", "ack", "d1"], cfg.root, env)
+    eq("an ack with NO design note is refused (3)", p.returncode, 3)
+    ok("...saying the note does not exist, at its path", "does not exist" in p.stderr
+       and note in p.stderr, p.stderr[:400])
+    eq("...and nothing is recorded", acks(), {})
+
+    with open(note, "w") as fh:
+        fh.write("# design\nthe plan\n")
+
+    # A CRAWLER'S WORKTREE: refused by where it stands, with no roles configured at all.
+    p = _design_cli(["design", "ack", "d1"], wt, env)
+    eq("an ack run from inside the Crawler's worktree is refused (3), with no roles configured",
+       p.returncode, 3)
+    ok("...because the tree is a Crawler's seat", "Crawler's seat" in p.stderr, p.stderr[:400])
+    eq("...and nothing is recorded", acks(), {})
+    # From its worktree a lead verb resolves to the sub-campaign the Crawler leads; naming the
+    # parent campaign on purpose reaches its own leaf, and the tree check refuses it there.
+    p = _design_cli(["design", "ack", "d1"], wt,
+                    _design_env(env["XDG_CONFIG_HOME"], SHOWRUNNER_CAMPAIGN=cfg.campaign or ""))
+    eq("...and from the worktree with the parent campaign named, it is refused (3) too",
+       p.returncode, 3)
+    ok("...by the tree check", "you are standing in" in p.stderr, p.stderr[:400])
+    eq("...and nothing is recorded", acks(), {})
+
+    # A CRAWLER'S SESSION, standing in the main checkout.
+    for var in ("SHOWRUNNER_SESSION", "CLAUDE_CODE_SESSION_ID", "SHOWRUNNER_CRAWLER"):
+        p = _design_cli(["design", "ack", "d1"], cfg.root,
+                        _design_env(env["XDG_CONFIG_HOME"], **{var: "sess-crawler-d1"}))
+        eq("an ack from the main checkout carrying the open claim's session in %s is refused (3)"
+           % var, p.returncode, 3)
+        ok("...naming the open claim it holds", "holds the open claim on d1" in p.stderr,
+           p.stderr[:400])
+    p = _design_cli(["design", "ack", "d1", "--session", "sess-lead"], cfg.root,
+                    _design_env(env["XDG_CONFIG_HOME"], SHOWRUNNER_CRAWLER="sess-crawler-d1"))
+    eq("...and `--session <another id>` does not step around the Crawler's own", p.returncode, 3)
+    eq("...and still nothing is recorded", acks(), {})
+
+    # A SEAT THAT MAY NOT DISPATCH: the role check `spawn --launch` uses.
+    home = tmpdir("design-roles")
+    os.makedirs(os.path.join(home, "showrunner"))
+    with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+        json.dump({"roles": {"unassigned": {"acquire": "claim", "writes": {"deny": ["**"]}},
+                             "lead": {"acquire": "claim", "may_create": ["worker"]}},
+                   "fallback": "unassigned"}, fh)
+    p = _design_cli(["design", "ack", "d1"], cfg.root,
+                    _design_env(home, SHOWRUNNER_SESSION="sess-nobody"))
+    eq("an ack from a seat whose role may not create is refused (3)", p.returncode, 3)
+    ok("...as the dispatch check refuses it", "may not dispatch" in p.stderr, p.stderr[:400])
+    eq("...and nothing is recorded", acks(), {})
+    with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+        json.dump({"roles": {"unassigned": {"acquire": "claim", "may_create": ["worker"]}},
+                   "fallback": "unassigned"}, fh)
+    p = _design_cli(["design", "ack", "d1", "--who", "the-lead"], cfg.root,
+                    _design_env(home, SHOWRUNNER_SESSION="sess-lead"))
+    eq("an ack from a seat whose role MAY create is allowed (0)", p.returncode, 0)
+    design.unack(cfg, g, "d1", ["sess-lead"], [cfg.root])
+
+    # THE LEAD, no roles configured: allowed and recorded.
+    p = _design_cli(["design", "ack", "d1", "--who", "the-lead"], cfg.root,
+                    _design_env(env["XDG_CONFIG_HOME"], SHOWRUNNER_SESSION="sess-lead"))
+    eq("an ack from the lead's seat in the main checkout is allowed (0)", p.returncode, 0)
+    got = acks().get("d1") or {}
+    eq("...recording the note's sha256", got.get("sha256"), design.sha256_of(note))
+    eq("...who acked", got.get("by"), "the-lead")
+    eq("...the session", got.get("session"), "sess-lead")
+    ok("...and when", bool(got.get("ts")), got)
+    eq("...and the note's path", got.get("note"), note)
+    kinds = [e.get("kind") for e in g.events(limit=20) if e.get("leaf") == "d1"]
+    ok("...and as a graph event on the leaf", "design_acked" in kinds, kinds)
+    jr = os.path.join(cfg.state_dir, "events.jsonl")
+    ok("...and as a journal event", os.path.exists(jr) and "design.acked" in open(jr).read(), jr)
+    eq("unknown leaf: `design ack` exits 2 with a reason",
+       _design_cli(["design", "ack", "nope"], cfg.root,
+                   _design_env(env["XDG_CONFIG_HOME"])).returncode, 2)
+
+    # UNACK: refused from the Crawler's seat, allowed from the lead's, idempotent.
+    p = _design_cli(["design", "unack", "d1"], wt, env)
+    eq("`design unack` from the Crawler's worktree is refused (3)", p.returncode, 3)
+    ok("...and the ack is still there", "d1" in acks(), acks())
+    p = _design_cli(["design", "unack", "d1"], cfg.root, env)
+    eq("`design unack` from the lead's seat succeeds", p.returncode, 0)
+    eq("...and removes the ack", acks(), {})
+    kinds = [e.get("kind") for e in g.events(limit=20) if e.get("leaf") == "d1"]
+    ok("...writing a graph event", "design_unacked" in kinds, kinds)
+    p = _design_cli(["design", "unack", "d1"], cfg.root, env)
+    ok("a second unack changes nothing and says so", p.returncode == 0
+       and "nothing changed" in p.stdout, p.stdout + p.stderr)
+
+
+def test_design_status():
+    group("`design status --tree`: yes 0, no 1, none 3, unknown 4 — never 2, never a crash")
+    if not have("git"):
+        skip("the design status group", "git is not installed")
+        return
+    eq("no answer's exit code is 2, argparse's usage error", sorted(design.EXIT.values()),
+       [0, 1, 3, 4])
+    cfg, g, rec, note = _design_fixture()
+    wt = os.path.realpath(rec["worktree"])
+    env = _design_env()
+
+    def status(tree, cwd=None, **extra):
+        args = ["design", "status", "--json"] + (["--tree", tree] if tree else [])
+        p = _design_cli(args, cwd or cfg.root, _design_env(env["XDG_CONFIG_HOME"], **extra))
+        return p.returncode, _design_json(p)
+
+    rc, out = status(wt)
+    eq("no note: exit 1", rc, 1)
+    eq("...JSON with exactly answer, leaf, note, why", sorted(out),
+       ["answer", "leaf", "note", "why"])
+    eq("...answer no", out.get("answer"), "no")
+    eq("...for the leaf whose open claim owns the tree", out.get("leaf"), "d1")
+    eq("...naming where the note goes", out.get("note"), note)
+    ok("...and why", "no design note yet" in (out.get("why") or ""), out)
+
+    with open(note, "w") as fh:
+        fh.write("# design\nv1\n")
+    rc, out = status(wt)
+    eq("a note but no ack: exit 1, answer no", (rc, out.get("answer")), (1, "no"))
+    ok("...saying it is not acked, and how to ack it", "not acked" in (out.get("why") or "")
+       and "design ack d1" in out.get("why"), out)
+
+    def lead_ack():
+        # A refusal here is a FAILED assertion, not a crash: the group's later answers still run.
+        try:
+            return design.ack(cfg, g, "d1", ["sess-lead"], [cfg.root], who="lead")
+        except Refused as exc:
+            ok("the lead's ack is recorded", False, str(exc))
+            return {}
+
+    entry = lead_ack()
+    rc, out = status(wt)
+    eq("acked and unchanged: exit 0, answer yes", (rc, out.get("answer")), (0, "yes"))
+    eq("...for d1, at the note's path", (out.get("leaf"), out.get("note")), ("d1", note))
+
+    p = _design_cli(["design", "status", "--tree", wt], cfg.root, env)
+    ok("the text form leads with the answer", p.returncode == 0
+       and p.stdout.startswith("yes"), p.stdout)
+
+    # FROM INSIDE THE CRAWLER'S WORKTREE, no --tree, with the Crawler's own markers.
+    rc, out = status(None, cwd=wt, SHOWRUNNER_CRAWLER="sess-crawler-d1",
+                     CLAUDE_CODE_SESSION_ID="sess-crawler-d1")
+    eq("run from inside the Crawler's worktree with no --tree, it resolves its own leaf",
+       (rc, out.get("answer"), out.get("leaf")), (0, "yes", "d1"))
+    sub = os.path.join(wt, "deep", "er")
+    os.makedirs(sub)
+    rc, out = status(sub)
+    eq("...and a subdirectory of the tree answers for the same leaf", (rc, out.get("leaf")),
+       (0, "d1"))
+
+    with open(note, "a") as fh:
+        fh.write("edited after the ack\n")
+    rc, out = status(wt)
+    eq("a note edited after the ack: exit 1, answer no", (rc, out.get("answer")), (1, "no"))
+    why = out.get("why") or ""
+    ok("...naming the acked hash and the current one",
+       entry.get("sha256", "?") in why and design.sha256_of(note) in why, out)
+    lead_ack()
+    eq("a fresh ack of the edited note reads yes again", status(wt)[0], 0)
+
+    # NONE: only after the graph was read.
+    rc, out = status(cfg.root)
+    eq("the main checkout: exit 3, answer none", (rc, out.get("answer")), (3, "none"))
+    eq("...with no leaf and no note", (out.get("leaf"), out.get("note")), (None, None))
+    rc, out = status(None, cwd=cfg.root)
+    eq("...the same with no --tree from the lead's tree", (rc, out.get("answer")), (3, "none"))
+    unowned = os.path.join(tmpdir("design-unowned"), "wt")
+    sh(["git", "worktree", "add", "-q", "-b", "unowned", unowned], cfg.root)
+    rc, out = status(unowned)
+    eq("a worktree no open claim owns: exit 3, answer none", (rc, out.get("answer")), (3, "none"))
+    ok("...saying no claim owns it", "no open claim" in out.get("why", ""), out)
+    bare = tmpdir("design-plain")
+    sh(["git", "init", "-q"], bare)
+    rc, out = status(bare)
+    eq("a git repo with no showrunner config: exit 3, answer none", (rc, out.get("answer")),
+       (3, "none"))
+
+    # UNKNOWN.
+    for label, tree in (("the main checkout", cfg.root), ("an unowned worktree", unowned),
+                        ("a repo with no config", bare)):
+        rc, out = status(tree, SHOWRUNNER_CRAWLER="sess-x")
+        eq("SHOWRUNNER_CRAWLER set in %s: exit 4, answer unknown, never none" % label,
+           (rc, out.get("answer")), (4, "unknown"))
+    rc, out = status(tmpdir("design-notgit"))
+    eq("a directory git cannot resolve: exit 4, answer unknown", (rc, out.get("answer")),
+       (4, "unknown"))
+    rc, out = status(os.path.join(cfg.root, "no", "such", "dir"))
+    eq("a path that does not exist: exit 4, answer unknown", (rc, out.get("answer")),
+       (4, "unknown"))
+
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+    out = design.status(wt, env={}, load=boom)
+    eq("an exception in the lookup is unknown, not a crash", out.get("answer"), "unknown")
+    ok("...naming the exception", "RuntimeError: injected" in out.get("why", ""), out)
+
+    # TWO OPEN CLAIMS ON ONE TREE: ambiguous, so unknown.
+    g.add("second", leaf_id="d2", labels=["backend"])
+    g.claim("d2", "crawler-d2", pid=os.getpid(), tree=wt, session="sess-d2")
+    rc, out = status(wt)
+    eq("two open claims owning one tree: exit 4, answer unknown", (rc, out.get("answer")),
+       (4, "unknown"))
+    eq("...with no leaf picked, since either could be wrong", (out.get("leaf"), out.get("note")),
+       (None, None))
+    why = out.get("why") or ""
+    ok("...naming both claims", "d1" in why and "d2" in why and "ambiguous" in why, out)
+    p = _design_cli(["design", "status", "--tree", wt], cfg.root, env)
+    ok("...and the text form leads with unknown", p.returncode == 4
+       and p.stdout.startswith("unknown"), p.stdout)
+    g.release("d2")
+
+    # AN UNREADABLE GRAPH: the read never finished, so the answer is unknown, not none.
+    cfg2, g2, rec2, _ = _design_fixture()
+    other = os.path.join(tmpdir("design-unowned2"), "wt")
+    sh(["git", "worktree", "add", "-q", "-b", "unowned2", other], cfg2.root)
+    del g2
+    with open(cfg2.graph_db, "wb") as fh:
+        fh.write(b"this is not a sqlite database" * 64)
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(cfg2.graph_db + suffix):
+            os.remove(cfg2.graph_db + suffix)
+    rc, out = status(other)
+    eq("an unreadable graph: exit 4, answer unknown — never none", (rc, out.get("answer")),
+       (4, "unknown"))
+    rc, out = status(os.path.realpath(rec2["worktree"]))
+    eq("...for the claimed tree too", (rc, out.get("answer")), (4, "unknown"))
+
+
+def test_design_bin_and_brief():
+    group("a Crawler can find the showrunner that spawned it, and its brief names the note")
+    if not have("git"):
+        skip("the design bin group", "git is not installed")
+        return
+    cfg, g, rec, note = _design_fixture()
+    wt = os.path.realpath(rec["worktree"])
+    env = dispatch.crawler_env(wt, "sess-crawler-d1")
+    sr = env.get("SHOWRUNNER_BIN") or ""
+    ok("crawler_env exports SHOWRUNNER_BIN as an absolute path", os.path.isabs(sr), sr)
+    ok("...to an executable file", os.path.isfile(sr) and os.access(sr, os.X_OK), sr)
+    eq("...the showrunner this code runs from", os.path.realpath(sr),
+       os.path.realpath(os.path.join(ROOT, "bin", "showrunner")))
+    if os.path.isfile(sr) and os.access(sr, os.X_OK):
+        p = subprocess.run([sr, "design", "status", "--tree", wt, "--json"], capture_output=True,
+                           text=True, cwd=wt, env=_design_env(SHOWRUNNER_CRAWLER="sess-crawler-d1"))
+        out = _design_json(p)
+        got = (p.returncode, out.get("answer"), out.get("leaf"))
+    else:
+        got = "no executable to run: %r" % sr
+    eq("...which answers `design status` for the Crawler's tree", got, (1, "no", "d1"))
+
+    recorded = [c for c in campaign.load(cfg)["crawlers"] if c.get("leaf") == "d1"][-1]
+    text = brief.build(cfg, g.show("d1"), recorded)
+    ok("the brief names the note's fixed path", note in text, note)
+    ok("...and how to ask for the ack", "design ack d1" in text, "")
+    ok("...and that showrunner does not check headings", "does not check" in text, "")
+
+
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
     for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close,
@@ -32090,7 +32402,8 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_crawler_srcode_token, test_cli, test_optional):
+               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_design_ack, test_design_status, test_design_bin_and_brief,
+               test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001
