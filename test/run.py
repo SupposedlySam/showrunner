@@ -142,6 +142,27 @@ if _AMBIENT_CAMPAIGN:
     print("note: SHOWRUNNER_CAMPAIGN=%s cleared for this run — the suite asserts the repo-wide "
           "layout, and the campaign-scoped tests select their own campaign explicitly"
           % _AMBIENT_CAMPAIGN)
+
+# THE CRAWLER'S OWN ENVIRONMENT, NOT CLEARED: the suite is a Crawler's own gate, so it runs
+# under `dispatch.crawler_env`. That adds four variables. Unlike SHOWRUNNER_CAMPAIGN above, they
+# are NOT cleared for the whole run, because several groups read CLAUDE_PROJECT_DIR and
+# CLAUDE_CODE_SESSION_ID on purpose. A fixture whose premise is "nothing can be found" strips
+# them itself, through this helper. Measured: a full run inside a Crawler gave 4905 passed and
+# 1 failed, and the failure was the gate-blind fixture. `inert-crawler-gate.sh` reads
+# SHOWRUNNER_BIN before it looks anywhere else, so in a Crawler that fixture found the real
+# binary. test_hook_fixtures_hold_under_a_crawlers_environment keeps this list equal to what
+# crawler_env adds.
+CRAWLER_ENV_VARS = ("SHOWRUNNER_BIN", "SHOWRUNNER_CRAWLER", "CLAUDE_CODE_SESSION_ID",
+                    "CLAUDE_PROJECT_DIR")
+
+
+def env_without_crawler(base=None, **overrides):
+    """`base` (default: os.environ) minus every variable a Crawler's launch adds, then `overrides`."""
+    env = {k: v for k, v in (os.environ if base is None else base).items()
+           if k not in CRAWLER_ENV_VARS}
+    env.update(overrides)
+    return env
+
 import atexit
 import shutil as _shutil
 for _leaky in (_HB_ROOT, _CFG_HOME):
@@ -5556,8 +5577,10 @@ def test_worktree_lease():
     # knowing, and narrating every non-event trains a reader to skim the one that matters.
     _blind_root = tmpdir("gate-blind")
     sh(["git", "init", "-q", "."], _blind_root)          # a REPO, or it exits on jurisdiction
+    # A Crawler's launch exports SHOWRUNNER_BIN, which this hook reads before it looks anywhere
+    # else. Inherited, the hook finds the real binary and this fixture's premise is gone.
     blind = subprocess.run(["bash", trig], cwd=_blind_root, capture_output=True,
-                           text=True, input="{}")
+                           text=True, input="{}", env=env_without_crawler())
     eq("a gate that cannot find showrunner still ALLOWS -- a turn-end hook that hard-fails on "
        "its own plumbing blocks the write that would repair it", blind.returncode, 0)
     ok("...but SAYS it allowed without checking, because an allow nobody is told about is "
@@ -16130,6 +16153,87 @@ esac
 
 HOOK_SETTINGS = json.dumps({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{
     "type": "command", "command": '"$SRCODE_CLI" ask-first --crawler', "timeout": 3900}]}]}})
+
+
+def test_hook_fixtures_hold_under_a_crawlers_environment():
+    group("hook fixtures give the same answer inside a Crawler as outside one")
+    # The suite is a Crawler's own gate, so it runs under `dispatch.crawler_env`. A fixture that
+    # inherits that environment can test something other than what its assertion describes.
+    # Measured: the gate-blind fixture found the real showrunner through SHOWRUNNER_BIN, and was
+    # red in every Crawler. This group runs every shipped hook in the two shapes a "nothing can
+    # be found" fixture uses: a fresh repo with no showrunner, and a directory outside any repo.
+    # Each runs once with a clean environment and once with a real Crawler's. Only the declared
+    # readers below may change their answer. A new hook, or a new variable a hook starts reading,
+    # fails here until somebody decides whether its fixtures must strip it.
+    base = env_without_crawler()
+    crawler_tree = tmpdir("crawler-env-tree")
+    sh(["git", "init", "-q", "."], crawler_tree)
+    crawler = dispatch.crawler_env(crawler_tree, "sess-crawler-env-probe")
+    added = sorted(k for k in crawler if crawler[k] != base.get(k))
+    eq("every variable a Crawler's launch adds is one env_without_crawler strips, so a fixture "
+       "using it cannot inherit a Crawler's answer",
+       [k for k in added if k not in CRAWLER_ENV_VARS], [])
+    eq("...and the probe environment carries all of them, so the comparisons below run against "
+       "what a Crawler really has rather than a subset", sorted(set(CRAWLER_ENV_VARS) - set(added)),
+       [])
+
+    hooks_dir = os.path.join(ROOT, ".showrunner", "hooks")
+    hooks = sorted(h for h in os.listdir(hooks_dir) if h.endswith((".sh", ".py")))
+    ok("the hooks under test are the shipped set, not an empty listing that compares nothing",
+       len(hooks) >= 10, hooks)
+
+    repo = tmpdir("crawler-env-repo")
+    sh(["git", "init", "-q", "."], repo)
+    shapes = {"repo": repo, "norepo": tmpdir("crawler-env-norepo")}
+
+    def run(hook, cwd, env):
+        path = os.path.join(hooks_dir, hook)
+        cmd = ["bash", path] if hook.endswith(".sh") else [sys.executable, path]
+        try:
+            p = subprocess.run(cmd, cwd=cwd, input="{}", capture_output=True, text=True,
+                               env=env, timeout=60)
+        except subprocess.TimeoutExpired:
+            return ("timeout",)
+        out = []
+        for text in (p.stdout, p.stderr):
+            for d in (os.path.realpath(cwd), cwd, os.path.realpath(crawler_tree), crawler_tree):
+                text = text.replace(d, "<DIR>")
+            out.append(text)
+        return (p.returncode,) + tuple(out)
+
+    # Readers BY DESIGN, each with the variable that moves it. The inert-Crawler gate takes the
+    # spawning showrunner from SHOWRUNNER_BIN. The three PreToolUse guards anchor on
+    # CLAUDE_PROJECT_DIR when the cwd is not a repo, because a session's Bash may stand anywhere.
+    # Any fixture of theirs that expects "not found" strips the variable.
+    by_design = {("repo", "inert-crawler-gate.sh"): "SHOWRUNNER_BIN",
+                 ("norepo", "dispatch-guard.sh"): "CLAUDE_PROJECT_DIR",
+                 ("norepo", "worktree-guard.sh"): "CLAUDE_PROJECT_DIR",
+                 ("norepo", "write-guard.sh"): "CLAUDE_PROJECT_DIR"}
+    clean, moved = {}, []
+    for shape, cwd in sorted(shapes.items()):
+        for hook in hooks:
+            clean[(shape, hook)] = run(hook, cwd, base)
+            if run(hook, cwd, crawler) != clean[(shape, hook)]:
+                moved.append((shape, hook))
+    eq("of %d hook runs in each environment, the ones a Crawler's environment changes are exactly "
+       "the declared readers, so no other hook result in a fixture depends on who runs the suite"
+       % (len(hooks) * len(shapes)), sorted(moved), sorted(by_design))
+    for (shape, hook), var in sorted(by_design.items()):
+        cwd = shapes[shape]
+        ok("...%s (%s) is moved by %s on its own, so the table names the real cause"
+           % (hook, shape, var),
+           run(hook, cwd, dict(base, **{var: crawler[var]})) != clean[(shape, hook)])
+        eq("...and run through env_without_crawler from inside a Crawler it gives the clean answer",
+           run(hook, cwd, env_without_crawler(crawler)), clean[(shape, hook)])
+
+    # THE PAIR for the gate-blind fixture: the Crawler environment really silences the notice, so
+    # the stripped run that still prints it is evidence the strip worked.
+    blind = run("inert-crawler-gate.sh", repo, crawler)
+    ok("a Crawler's own environment hides the blind gate's notice: SHOWRUNNER_BIN finds a real "
+       "binary", "WITHOUT BEING CHECKED" not in blind[2], blind[2][:160])
+    stripped = run("inert-crawler-gate.sh", repo, env_without_crawler(crawler))
+    ok("...and with env_without_crawler the same call says ALLOWED WITHOUT BEING CHECKED, as the "
+       "gate-blind fixture asserts", "WITHOUT BEING CHECKED" in stripped[2], stripped[2][:160])
 
 
 def test_crawler_srcode_token():
@@ -32614,7 +32718,7 @@ def main():
                test_live_claims_are_visible_before_a_commit,
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
-               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_design_ack, test_design_status, test_design_bin_and_brief,
+               test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_hook_fixtures_hold_under_a_crawlers_environment, test_design_ack, test_design_status, test_design_bin_and_brief,
                test_crawler_srcode_token, test_cli, test_optional):
         try:
             fn()
