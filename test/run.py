@@ -24068,7 +24068,10 @@ def test_a_launched_crawler_runs_as_its_own_tree():
         gone.wait()
         campaign.set_state(cfg, rec["crawler"], "running", pid=gone.pid, dispatched_at=1)
         entry = [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == rec["crawler"]][0]
-        dispatch.resume(cfg, entry, {"rule": "pure-logic", "lane": "headless"}, "carry on")
+        try:
+            dispatch.resume(cfg, entry, {"rule": "pure-logic", "lane": "headless"}, "carry on")
+        except Refused:
+            pass                  # a refused resume starts nothing, which the lines below catch
         lines = started_lines(2)
         got = parse(lines[1]) if len(lines) > 1 else ("", "")
         eq("a RESUMED Crawler's CLAUDE_PROJECT_DIR is its worktree too", got[0], wt)
@@ -24125,7 +24128,10 @@ def test_a_resumed_crawler_carries_this_boot():
         before = entry_of(r1["crawler"])
         ok("before the resume, the previous boot's record reads as dead",
            campaign.live(before) is False, before)
-        out = dispatch.resume(cfg, before, {"rule": "pure-logic", "lane": "headless"}, "go on")
+        try:
+            out = dispatch.resume(cfg, before, {"rule": "pure-logic", "lane": "headless"}, "go on")
+        except Refused as exc:
+            out = {"refused": str(exc)}   # fails the assertions below rather than raising
         started.append(out.get("pid"))
         after = entry_of(r1["crawler"])
         eq("a RESUMED Crawler's record carries this boot's token", after.get("boot"),
@@ -24467,12 +24473,16 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
         stop(out["pid"])
 
         # ---- a later plain resume keeps the key
-        out2 = dispatch.resume(cfg, entry_of(rec["crawler"]), decision, "carry on")
+        try:
+            out2 = dispatch.resume(cfg, entry_of(rec["crawler"]), decision, "carry on")
+        except Refused as exc:
+            out2 = {"refused": str(exc)}  # fails the assertion below rather than raising
         started.append(out2.get("pid"))
         got2 = parse(env_lines(2)[1]) if len(env_lines(2)) > 1 else {}
         eq("a later plain `resume` keeps key funding by re-reading the file",
            (got2.get("API"), got2.get("KS")), (key, "S-K1"))
-        stop(out2["pid"])
+        if out2.get("pid"):
+            stop(out2["pid"])
         os.rename(keyfile, keyfile + ".gone")
         try:
             dispatch.resume(cfg, entry_of(rec["crawler"]), decision, "carry on")
@@ -24570,6 +24580,8 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
         ok("a Crawler that IGNORES SIGTERM is refused, and the refusal says so",
            refused is not None and "SIGTERM" in refused and str(stubborn) in refused, refused)
         ok("...the process is left running (never SIGKILL)", util.pid_alive(stubborn))
+        ok("...and the refusal is relaunch's own, saying it is never sent SIGKILL",
+           refused is not None and "never sent SIGKILL" in refused, refused)
         time.sleep(0.3)
         eq("...and no second process starts on the session", len(env_lines(0)), n_before)
         after2 = entry_of(rec2["crawler"])
@@ -24594,8 +24606,12 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
            refused)
         time.sleep(0.3)
         eq("...and nothing starts", len(env_lines(0)), n_before)
-        os.kill(unproved, 9)
+        try:
+            os.kill(unproved, 9)
+        except ProcessLookupError:
+            pass                  # it was signalled after all, which the assertion above caught
         time.sleep(0.2)
+        n_before = len(env_lines(0))
 
         # ---- a resume or relaunch already in progress holds the Crawler's lock
         import fcntl
@@ -24691,6 +24707,9 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
             ok("the prompt NAMES the call that was in flight and says it did not complete",
                "Bash: python3 test/run.py" in pr and "did not complete" in pr, pr)
             ok("...and not the call that DID complete", "done.py" not in pr, pr)
+            eq("...and relaunch returns it as the in-flight call, for the CLI to print",
+               (out3.get("in_flight_state"), out3.get("in_flight")),
+               ("in_flight", "Bash: python3 test/run.py"))
             stop(out3["pid"])
             with open(tpath, "a") as fh:
                 fh.write(json.dumps({"type": "user", "message": {"content": [
@@ -24700,6 +24719,8 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
             pr4 = out4.get("prompt") or ""
             ok("with every call answered the prompt says NO call was in flight",
                "No tool call was in flight" in pr4 and "did not complete" not in pr4, pr4)
+            eq("...and returns state none with no call",
+               (out4.get("in_flight_state"), out4.get("in_flight")), ("none", None))
             stop(out4["pid"])
         finally:
             try:
@@ -24713,6 +24734,7 @@ def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
         pr5 = out5.get("prompt") or ""
         ok("with NO transcript readable the prompt says it could not tell — never 'none'",
            "could not" in pr5 and "No tool call was in flight" not in pr5, pr5)
+        eq("...and returns state unknown, not none", out5.get("in_flight_state"), "unknown")
     finally:
         for k_, v in saved.items():
             if v is None:
