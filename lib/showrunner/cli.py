@@ -4881,8 +4881,15 @@ def cmd_check(args):
 
 def cmd_integrate(args):
     cfg = _cfg(args, lead=True)
+    accepts = list(getattr(args, "accepts", None) or [])
+    if getattr(args, "accepts_file", None):
+        from . import copyphrases
+        try:
+            accepts += copyphrases.read_accepts_file(args.accepts_file)
+        except OSError as e:
+            die("--accepts-file %s could not be read: %s" % (args.accepts_file, e), code=2)
     results, ok = campaign.integrate(cfg, _graph(cfg), base=args.base, only=args.only or None,
-                                     dry_run=args.dry_run)
+                                     dry_run=args.dry_run, accepts=accepts)
     if not results:
         # Only reachable unfiltered: under --only an unmatched value refuses and every matched
         # entry comes back as a row, so this whole-campaign sentence is never said about a filter.
@@ -4900,17 +4907,30 @@ def cmd_integrate(args):
             print("    NEXT: %s" % r["next"])
         if r.get("note"):
             print("    %s%s%s" % (YEL, r["note"], OFF))
+        for a in r.get("accepted_copy") or ():
+            # LOUD, like close's other overrides: a waiver is a decision somebody will read back.
+            print("    %sCOPY PHRASE ACCEPTED: %r — %s%s" % (RED, a["phrase"], a["reason"], OFF))
+    matched = [(r["crawler"], r["matches"]) for r in results
+               if r["status"] == "integrated" and r.get("matches")]
+    if matched:
+        print("--matches at close: %s" % ", ".join("%s %s" % m for m in matched))
     if not ok:
         held = [r for r in results if r["status"].startswith("galley-")]
         if held:
             eprint("\nHELD BY GALLEY: %d branch(es) were not merged because their newest round "
                    "is not clear or could not be read. The others were judged on their own."
                    % len(held))
+        copy = [r for r in results if r["status"] in ("copy-phrase", "could-not-scan")]
+        if copy:
+            eprint("\nHELD FOR A COPY PHRASE: %d branch(es) were not merged because a handback "
+                   "or commit message says something was copied, or could not be read. The "
+                   "others were judged on their own." % len(copy))
         # A never-integrated row is reported above with its own reason; it stops nothing.
         others = [r for r in results if r["status"] not in (
-            "integrated", "would-merge", "skipped", "never-integrated")
+            "integrated", "would-merge", "skipped", "never-integrated", "copy-phrase",
+            "could-not-scan")
             and not r["status"].startswith("galley-")]
-        if others or not held:
+        if others or not (held or copy):
             eprint("\nSTOPPED on the first failure rather than stacking branches onto a broken "
                    "trunk. A branch is integrated only when the checks pass on the MERGED result.")
         return 2
@@ -6018,14 +6038,22 @@ def build_parser():
 
     s = sub.add_parser("integrate", help="merge Crawler branches serially, checks after each")
     _guide(s, "Use after Crawlers close, to merge their branches serially with the checks run on "
-              "each merged result, stopping at the first failure.",
-              "showrunner integrate --dry-run")
+              "each merged result, holding any branch whose handback or commit messages say "
+              "something was copied until --accepts answers each phrase.",
+              "showrunner integrate --accepts 'card-local: the badge is specific to this card'")
     s.add_argument("--base")
     s.add_argument("--only", action="append",
                    help="integrate only these Crawler or leaf ids; repeat it, or comma-join them")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--keep-trees", action="store_true",
                    help="do not reclaim merged, clean worktrees after integrating")
+    s.add_argument("--accepts", action="append", metavar="'PHRASE: REASON'",
+                   help="accept a copy phrase the scan found in a handback or commit message, "
+                        "with the reason the copy is right; repeatable. It must name a phrase "
+                        "that hit, or the whole run is refused before any merge")
+    s.add_argument("--accepts-file", metavar="PATH",
+                   help="read --accepts values from this file, one 'PHRASE: REASON' per line "
+                        "(blank lines and # comments skipped); no shell touches it")
     s.set_defaults(func=cmd_integrate)
 
     s = sub.add_parser("integration-commit",

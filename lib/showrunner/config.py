@@ -135,6 +135,8 @@ DEFAULTS = {
     # `park --until` (#115): the furthest a lead may declare its own deadline. 26 h covers a daily
     # job plus slack; a self-declared deadline with no bound silences the watchdog at will.
     "park": {"until_max_sec": 26 * 3600},
+    # `integrate`'s copy-phrase scan (copyphrases.py): extra patterns beside the built-in list.
+    "copy_phrases": {"extra": []},
     # The GitHub waker: what to watch. Empty means the hook exits at once (see waker.py).
     "waker": {"repos": [], "upstream": [], "trusted_logins": [],
               "signature": "", "poll_sec": 300, "budget_sec": 604740,
@@ -640,6 +642,14 @@ class Config:
             out.append(("warn",
                         "no checks configured — integration cannot tell a merged trunk that "
                         "still works from one that does not (issue #9)."))
+
+        # An extra copy phrase that does not compile would be dropped, and a dropped phrase is a
+        # check that is quietly a no-op, so it refuses here rather than at the integrate it skips.
+        from . import copyphrases as _copy
+        try:
+            _copy.compiled(_copy.extra_from(self))
+        except ValueError as e:
+            out.append(("error", str(e)))
         return out
 
     def require_valid(self):

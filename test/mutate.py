@@ -88,6 +88,35 @@ ROOT = os.path.dirname(HERE)
 # producer silently do nothing. The stub must PARSE — a syntax error would be caught by
 # import machinery rather than by the assertions, which is a different question.
 TARGETS = [
+    # THE COPY-PHRASE HOLD AT INTEGRATE. Each "nothing" answer is the clean verdict: no phrase
+    # compiled, no hit found, no commit read, no accepts parsed. A stub that answers it lets a
+    # leaf whose handback says it copied merge without a word.
+    ("the copy phrases, compiled", "copyphrases.compiled", "lib/showrunner/copyphrases.py",
+     r"(def compiled\(extra=\(\)\):\n)",
+     "    return []\ndef _neutered_compiled(extra=()):\n"),
+    ("the configured extra copy phrases", "copyphrases.extra_from",
+     "lib/showrunner/copyphrases.py", r"(def extra_from\(cfg\):\n)",
+     "    return ()\ndef _neutered_extra_from(cfg):\n"),
+    ("the copy phrases found in one text", "copyphrases.scan", "lib/showrunner/copyphrases.py",
+     r"(def scan\(text, where, phrases\):\n)",
+     "    return []\ndef _neutered_scan(text, where, phrases):\n"),
+    # [] is "the branch has no commits", which reads as clean; None is the held could-not-scan.
+    ("the commit messages a leaf's branch carries", "copyphrases.commit_messages",
+     "lib/showrunner/copyphrases.py", r"(def commit_messages\(base, branch, cwd\):\n)",
+     "    return []\ndef _neutered_commit_messages(base, branch, cwd):\n"),
+    ("one leaf's copy-phrase hits", "copyphrases.leaf_hits", "lib/showrunner/copyphrases.py",
+     r"(def leaf_hits\(leaf, branch, base, cwd, phrases\):\n)",
+     "    return [], None\ndef _neutered_leaf_hits(leaf, branch, base, cwd, phrases):\n"),
+    # [] drops every --accepts, so a blind one is no longer refused and a real one waives nothing.
+    ("the --accepts values, parsed", "copyphrases.parse_accepts",
+     "lib/showrunner/copyphrases.py", r"(def parse_accepts\(values\):\n)",
+     "    return []\ndef _neutered_parse_accepts(values):\n"),
+    ("which leaves carried --matches and how close judged it", "campaign._matches_state",
+     "lib/showrunner/campaign.py", r"(def _matches_state\(leaf\):\n)",
+     "    return None\ndef _neutered_matches_state(leaf):\n"),
+    ("the copy phrases an --accepts waived on a row", "campaign._accepted_rows",
+     "lib/showrunner/campaign.py", r"(def _accepted_rows\(entry\):\n)",
+     "    return None\ndef _neutered_accepted_rows(entry):\n"),
     # THE DESIGN ACK'S SEAT CHECK. None is "this caller is not a Crawler", the answer that lets a
     # Crawler ack its own design: every refusal by tree or by session disappears, no roles needed.
     ("a Crawler's seat, by tree or by session", "design.seat_refusal", "lib/showrunner/design.py",

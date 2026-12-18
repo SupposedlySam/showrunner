@@ -1021,6 +1021,8 @@ def test_every_rule_can_fail():
          cfg_with(resources=[{"name": "x", "match": ["x"], "capacity": 0}]), "capacity 0"),
         ("a resource scope that is neither repo nor machine",
          cfg_with(resources=[{"name": "x", "match": ["x"], "scope": "planet"}]), "must be one of"),
+        ("a copy_phrases.extra pattern that does not compile",
+         cfg_with(copy_phrases={"extra": ["(unclosed"]}), "copy_phrases.extra"),
     ]
     reached = set()
     for label, c, needle in cases:
@@ -1041,7 +1043,10 @@ def test_every_rule_can_fail():
     #
     # 9 -> 10 with resource capacity and scope: one branch reporting `locks.spec_problem`, the
     # check `LockSet.spec` refuses on at acquire time. Both of its messages have a case above.
-    EXPECTED_ERROR_BRANCHES = 10
+    #
+    # 10 -> 11 with `copy_phrases.extra`: an extra pattern that does not compile, which would
+    # otherwise be dropped from integrate's scan. Its case is above.
+    EXPECTED_ERROR_BRANCHES = 11
     with open(os.path.join(ROOT, "lib", "showrunner", "config.py")) as fh:
         branches = fh.read().count('"error"') - 1        # -1: the require_valid() filter
     eq("the validator has exactly the error branches this group accounts for — a new one must "
@@ -16957,6 +16962,213 @@ def test_cli():
 
 # ===================================================== OPTIONAL: br, tmux
 
+def test_integrate_holds_a_leaf_whose_handback_says_it_copied():
+    group("integrate holds a leaf whose close reason or commit messages say something was "
+          "copied, merges the others, and takes a waiver only for a phrase that hit")
+    from showrunner import copyphrases as CP
+    P = CP.compiled()
+
+    def phrases(text):
+        return [h["phrase"] for h in CP.scan(text, "x", P)]
+
+    # THE MATCH RULES, both directions of each.
+    eq("'mirrors' hits", phrases("this mirrors FeedCard"), ["mirrors"])
+    eq("...and 'mirrorset' does not: word boundaries", phrases("the mirrorset table"), [])
+    eq("case does not matter", phrases("It MIRRORS the feed"), ["MIRRORS"])
+    eq("any X-local hits, not just card-local", phrases("kept it badge-local"), ["badge-local"])
+    eq("'localize' alone is not X-local", phrases("we localize strings"), [])
+    for text in ("stays local to the card", "not shared yet", "copied from feed.py",
+                 "a copy of the header", "the code is duplicated", "kept separate on purpose",
+                 "an inline copy of render"):
+        ok("%r hits" % text, phrases(text), phrases(text))
+    eq("a clean handback hits nothing", phrases("Shared the frame through FeedCard. Tests pass."),
+       [])
+    hit = CP.scan("Tests pass. The badge stays card-local for now. Next step.", "close reason", P)
+    eq("a hit carries its sentence, not the whole text",
+       [h["sentence"] for h in hit if h["phrase"] == "card-local"],
+       ["The badge stays card-local for now."])
+    ok("the known misses are written beside the list",
+       "kept it self-contained" in CP.KNOWN_MISSES and "its own version" in CP.KNOWN_MISSES)
+    eq("...and really are misses", phrases("kept it self-contained, its own version"), [])
+    eq("an extra configured pattern is matched too",
+       [h["phrase"] for h in CP.scan("a twin of X", "x", CP.compiled(["twin of"]))], ["twin of"])
+    try:
+        CP.compiled(["(unclosed"])
+        ok("an extra pattern that does not compile is refused", False)
+    except ValueError as e:
+        ok("an extra pattern that does not compile is refused", "unclosed" in str(e), e)
+    _r, msg = attempt_message(lambda: CP.parse_accepts(["mirrors"]))
+    ok("an --accepts with no reason is refused", "<phrase>: <reason>" in msg, msg)
+    eq("...and a well-formed one splits on the first colon",
+       CP.parse_accepts([" card-local : it is: specific "]), [("card-local", "it is: specific")])
+
+    if not have("git"):
+        skip("the integrate half of the copy-phrase group", "git is not installed")
+        return
+    cfg = make_repo(files={"README.md": "seed\n"})
+    g = new_graph(cfg)
+
+    def crawler(leaf_id, msg, reason):
+        g.add("work %s" % leaf_id, leaf_id=leaf_id, labels=["backend"])
+        rec = worktree.spawn(cfg, g.show(leaf_id), actor=leaf_id)
+        campaign.record_spawn(cfg, rec, pid=DeadPid().pid)
+        with open(os.path.join(rec["worktree"], "%s.txt" % leaf_id), "w") as fh:
+            fh.write("%s\n" % leaf_id)
+        sh(["git", "add", "-A"], rec["worktree"])
+        sh(["git", "commit", "-q", "-m", msg], rec["worktree"])
+        g.claim(leaf_id, leaf_id)
+        proof = os.path.join(cfg.root, "proof-%s.txt" % leaf_id)
+        with open(proof, "w") as fh:
+            fh.write("ok\n")
+        gates.close_gate(cfg, g, leaf_id, os.path.basename(proof), reason, premise="holds",
+                         premise_read="README.md")
+        return rec
+
+    def rows(res):
+        return {r["crawler"]: r for r in res}
+
+    clean = crawler("c1", "add c1", "Shared the frame through FeedCard. Tests pass.")
+    handback = crawler("c2", "add c2", "Tests pass. The badge stays card-local for now.")
+    commit = crawler("c3", "add c3\n\nThe header mirrors FeedCard.", "done")
+
+    res, ok_ = campaign.integrate(cfg, g, base="main")
+    by = rows(res)
+    r2 = by.get(handback["crawler"], {})
+    text2 = "\n".join(r2.get("report") or [])
+    ok("a close reason with a copy phrase is HELD, not merged",
+       r2.get("status") == "copy-phrase" and not campaign.is_merged(cfg, handback["branch"],
+                                                                     "main"), r2)
+    ok("...and the report names the phrase, its sentence and that it was the close reason",
+       "'card-local'" in text2 and "The badge stays card-local for now." in text2
+       and "close reason" in text2, text2)
+    r3 = by.get(commit["crawler"], {})
+    text3 = "\n".join(r3.get("report") or [])
+    sha3 = sh(["git", "rev-parse", commit["branch"]], cfg.root).stdout.strip()[:10]
+    ok("a commit message with a copy phrase is held, naming the commit's sha",
+       r3.get("status") == "copy-phrase" and "'mirrors'" in text3
+       and ("commit %s" % sha3) in text3, text3)
+    r1 = by.get(clean["crawler"], {})
+    ok("...while the clean leaf integrates in the same run",
+       r1.get("status") == "integrated" and campaign.is_merged(cfg, clean["branch"], "main"), r1)
+    ok("...exactly as before: no accepted copy on its row or its record",
+       r1.get("accepted_copy") is None and all(
+           i.get("accepted_copy") is None for i in campaign.load(cfg).get("integrated", [])), r1)
+    eq("...and the run is not ok", ok_, False)
+
+    head = sh(["git", "rev-parse", "main"], cfg.root).stdout.strip()
+    raises("an --accepts naming a phrase that did not hit is refused",
+           lambda: campaign.integrate(cfg, g, base="main", accepts=["copied from: no reason"]),
+           contains="hit in no branch")
+    eq("...before any merge: the trunk did not move",
+       sh(["git", "rev-parse", "main"], cfg.root).stdout.strip(), head)
+    raises("an --accepts that is not '<phrase>: <reason>' is refused",
+           lambda: campaign.integrate(cfg, g, base="main", accepts=["card-local"]),
+           contains="<phrase>: <reason>")
+
+    res, ok_ = attempt(lambda: campaign.integrate(
+        cfg, g, base="main", accepts=["card-local: the badge is genuinely card-specific"]),
+        ([], None))
+    by = rows(res)
+    r2 = by.get(handback["crawler"], {})
+    ok("an --accepts naming the phrase that hit lets that branch merge",
+       r2.get("status") == "integrated" and campaign.is_merged(cfg, handback["branch"], "main"),
+       r2)
+    eq("...and the waiver is on its row",
+       r2.get("accepted_copy"), [{"phrase": "card-local",
+                                  "reason": "the badge is genuinely card-specific"}])
+    rec2 = [i for i in campaign.load(cfg).get("integrated", [])
+            if i["crawler"] == handback["crawler"]]
+    eq("...and on its integration record",
+       [i.get("accepted_copy") for i in rec2],
+       [[{"phrase": "card-local", "reason": "the badge is genuinely card-specific"}]])
+    evs = [e for e in g.events(200) if e["leaf"] == "c2" and e["kind"] == "copy-accepted"]
+    ok("...and on the leaf, as a graph event", evs and "genuinely card-specific" in evs[0]["detail"],
+       evs)
+    eq("...while the leaf it did not cover stays held",
+       by.get(commit["crawler"], {}).get("status"), "copy-phrase")
+
+    # THE VERB: --accepts-file, the loud line, and a git failure no waiver clears.
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    env = dict(os.environ, NO_COLOR="1")
+    af = os.path.join(tmpdir("accepts"), "accepts.txt")
+    with open(af, "w") as fh:
+        fh.write("# waivers\n\nmirrors: the header is a deliberate fork\n")
+    p = subprocess.run([sys.executable, exe, "integrate", "--base", "main", "--accepts-file", af],
+                       capture_output=True, text=True, cwd=cfg.root, stdin=subprocess.DEVNULL,
+                       env=env)
+    ok("`integrate --accepts-file` merges the branch it waives",
+       p.returncode == 0 and campaign.is_merged(cfg, commit["branch"], "main"),
+       p.stdout + p.stderr)
+    ok("...and prints the waiver loudly", "COPY PHRASE ACCEPTED: 'mirrors' — the header is a "
+       "deliberate fork" in p.stdout, p.stdout)
+
+    held = crawler("c4", "add c4", "The loader is copied from feed.py.")
+    leaf4 = g.show("c4")
+    hits, err = CP.leaf_hits(leaf4, "showrunner/no-such-branch", "main", cfg.root, P)
+    ok("commit messages git cannot read are an error, never a clean scan",
+       err and "could not be read" in err, (hits, err))
+    orig = CP.commit_messages
+    CP.commit_messages = lambda *a: None
+    try:
+        res, ok_ = attempt(lambda: campaign.integrate(
+            cfg, g, base="main", only=["c4"],
+            accepts=["copied from: a waiver for the PHRASE only"]), ([], None))
+    finally:
+        CP.commit_messages = orig
+    r4 = rows(res).get(held["crawler"], {})
+    ok("integrate holds that leaf as could-not-scan, and an --accepts for its phrase does not "
+       "clear it", r4.get("status") == "could-not-scan"
+       and not campaign.is_merged(cfg, held["branch"], "main") and ok_ is False, r4)
+    res, ok_ = attempt(lambda: campaign.integrate(
+        cfg, g, base="main", only=["c4"],
+        accepts=["copied from: the loader really is separate"]), ([], None))
+    ok("...and once git can read it, the same --accepts merges it",
+       rows(res).get(held["crawler"], {}).get("status") == "integrated" and ok_, res)
+
+    # --matches: one line naming the merged leaves that carried it, and what close recorded.
+    g.add("work c5", leaf_id="c5", labels=["backend"], matches=["lib/feed_card.py"])
+    rec5 = worktree.spawn(cfg, g.show("c5"), actor="c5")
+    campaign.record_spawn(cfg, rec5, pid=DeadPid().pid)
+    with open(os.path.join(rec5["worktree"], "c5.txt"), "w") as fh:
+        fh.write("c5\n")
+    sh(["git", "add", "-A"], rec5["worktree"])
+    sh(["git", "commit", "-q", "-m", "add c5"], rec5["worktree"])
+    g.claim("c5", "c5")
+    with open(os.path.join(cfg.root, "proof-c5.txt"), "w") as fh:
+        fh.write("ok\n")
+    gates.close_gate(cfg, g, "c5", "proof-c5.txt", "done", premise="holds",
+                     premise_read="README.md", matches_waived="shared through a mixin")
+    p = subprocess.run([sys.executable, exe, "integrate", "--base", "main"],
+                       capture_output=True, text=True, cwd=cfg.root, stdin=subprocess.DEVNULL,
+                       env=env)
+    ok("integrate names the merged leaves that carried --matches, and what close recorded",
+       p.returncode == 0 and ("--matches at close: %s waived" % rec5["crawler"]) in p.stdout,
+       p.stdout + p.stderr)
+
+    eq("a leaf whose close recorded a --matches pass reads as passed",
+       campaign._matches_state({"matches": ["lib/a.py"], "close_reason": "ok [matches: a]"}),
+       "passed")
+    eq("...one whose close recorded a waiver reads as waived, not passed",
+       campaign._matches_state({"matches": ["lib/a.py"],
+                                "close_reason": "ok [matches waived: a mixin]"}), "waived")
+    eq("...and a leaf that never carried --matches reads as nothing, whatever its reason says",
+       campaign._matches_state({"matches": [], "close_reason": "ok [matches: a]"}), None)
+
+    # copy_phrases.extra reaches integrate, not only the validator: a project's own phrase holds.
+    twin = crawler("c6", "add c6", "The loader is a twin of the feed loader.")
+    eq("a clean config adds no extra phrase", CP.extra_from(cfg), ())
+    cfg.data["copy_phrases"] = {"extra": [r"twin\s+of"]}
+    try:
+        eq("...and a configured one is read", CP.extra_from(cfg), (r"twin\s+of",))
+        res, _ok = attempt(lambda: campaign.integrate(cfg, g, base="main", only=["c6"],
+                                                      dry_run=True), ([], None))
+    finally:
+        del cfg.data["copy_phrases"]
+    r6 = rows(res).get(twin["crawler"], {})
+    ok("a phrase from copy_phrases.extra holds a leaf at integrate like a built-in one",
+       r6.get("status") == "copy-phrase" and "twin of" in "\n".join(r6.get("report") or []), r6)
+
+
 def test_a_leaf_added_with_matches_must_share_code_at_close():
     group("`add --matches`: close refuses a leaf whose diff shares no code with the component it "
           "was told to match, and says what it looked at")
@@ -32323,7 +32535,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
