@@ -680,6 +680,37 @@ name, and releases any lock that Crawler held whose holder is proved dead, namin
 `showrunner resume <leaf> --prompt-file -` says what to tell it, and
 `showrunner resume <leaf> --dry-run` shows the command.
 
+**A Crawler moves between plan and key funding by relaunch.**
+`showrunner relaunch <leaf> --funding key --env-file <path>` and
+`showrunner relaunch <leaf> --funding plan` stop the Crawler's live process with SIGTERM and
+resume the same session in the same worktree, keeping its claim and room. A process that is still
+alive after SIGTERM is never sent SIGKILL: relaunch refuses and changes nothing, so two writers
+never share a tree. A Crawler that is not running is simply resumed on the new funding. The seat
+check is `resume`'s, so a Crawler cannot relaunch itself or another Crawler.
+
+The env-file holds `NAME=value` lines and may set only `ANTHROPIC_API_KEY`. It must be readable
+by its owner alone (`chmod 600`); a group- or world-readable file is refused with the reason. It
+is read at every launch, and only its path is recorded. The key is never put in argv, the
+campaign record, graph events, the journal or any output. Key funding also sets
+`SRCODE_KEY_SESSION` to the Crawler's own session id, which is the session a key-funded check
+compares against. Plan funding removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+`SRCODE_KEY_SESSION`, including values the launcher inherited.
+
+Every later `resume`, including the ones the waker and watchdog suggest, keeps the recorded
+funding. If a key-funded Crawler's env-file is gone or loosened, `resume` refuses rather than
+starting the session on the plan. `spawn --launch` starts a Crawler on `inherited` funding: the
+launcher's environment, unchanged. The Crawler's `funding` (`plan`, `key` or `inherited`) and
+`funding_changed_at` appear in the campaign record, `showrunner status --json` and
+`showrunner show <leaf>`. Each change writes a `crawler.funding` event. The resumed session is
+told that it was relaunched to change funding, and it is given the tool call that had not
+returned when it was stopped, or told that none was in flight.
+`showrunner relaunch <leaf> --funding plan --prompt "<text>"` (or
+`showrunner relaunch <leaf> --funding plan --prompt-file -`) adds what to tell it after that
+notice. `showrunner relaunch <leaf> --funding key --env-file <path> --dry-run` checks the
+env-file and shows the command without signalling or starting anything.
+`showrunner relaunch <leaf> --funding plan --session <id>` names the calling session for the
+seat check when the caller's own cannot be found.
+
 **What a compacted agent gets back.** An agent several compactions deep can lose which campaign
 it is on and what verbs exist, and stop using the tool at all — doing the work by hand in a repo
 carrying a live campaign. `whoami`, which runs on SessionStart — compaction included — carries the

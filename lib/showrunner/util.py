@@ -454,6 +454,13 @@ def process_ppid_command(pid):
         return None, None
 
 
+def _tool_call_text(part):
+    """A transcript `tool_use` part as "Tool: detail", one line, at most 160 characters."""
+    inp = part.get("input") or {}
+    detail = inp.get("command") or inp.get("file_path") or inp.get("description") or ""
+    return ("%s: %s" % (part.get("name"), str(detail).replace("\n", " ")))[:160]
+
+
 def transcript_last_action(path):
     """The last tool call a transcript records, as "Tool: detail", or None.
 
@@ -476,11 +483,42 @@ def transcript_last_action(path):
         content = ((rec.get("message") or {}).get("content")) if isinstance(rec, dict) else None
         for part in reversed(content if isinstance(content, list) else []):
             if isinstance(part, dict) and part.get("type") == "tool_use":
-                inp = part.get("input") or {}
-                detail = inp.get("command") or inp.get("file_path") or inp.get("description") \
-                    or ""
-                return ("%s: %s" % (part.get("name"), str(detail).replace("\n", " ")))[:160]
+                return _tool_call_text(part)
     return None
+
+
+def transcript_in_flight(path):
+    """(state, text): the LAST tool call the transcript shows with no result.
+
+    state "in_flight" with "Tool: detail"; "none" when every call has a result; None when the
+    transcript could not be read, with `text` saying where it was looked for. An unreadable
+    transcript is never reported as "none" — that is the answer a broken read would also give.
+    Read whole: a call's result can sit far from the call, and a tail could split the pair.
+    """
+    import json as _json
+    calls, answered = [], set()
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                try:
+                    rec = _json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                msg = rec.get("message") if isinstance(rec, dict) else None
+                content = msg.get("content") if isinstance(msg, dict) else None
+                for part in content if isinstance(content, list) else []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "tool_use" and part.get("id"):
+                        calls.append(part)
+                    elif part.get("type") == "tool_result" and part.get("tool_use_id"):
+                        answered.add(part["tool_use_id"])
+    except (OSError, TypeError) as exc:
+        return None, "%s: %s" % (path, getattr(exc, "strerror", None) or exc)
+    for part in reversed(calls):
+        if part["id"] not in answered:
+            return "in_flight", _tool_call_text(part)
+    return "none", None
 
 
 STOP_FEEDBACK = "Stop hook feedback"

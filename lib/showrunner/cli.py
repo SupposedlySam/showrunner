@@ -1177,11 +1177,35 @@ def cmd_doctor(args):
 
 
 # ----------------------------------------------------------------- status
+def crawler_funding(entry):
+    """A Crawler's funding as `status --json` and `show` print it. A record from before funding
+    was recorded inherited its launcher's environment, so it reads `inherited`."""
+    return {"funding": entry.get("funding") or dispatch.FUNDING_INHERITED,
+            "funding_changed_at": entry.get("funding_changed_at"),
+            "funding_env_file": entry.get("funding_env_file")}
+
+
+def _status_json(cfg, ready, in_prog):
+    crawlers = []
+    for c in campaign.load(cfg).get("crawlers") or []:
+        row = {k: c.get(k) for k in ("crawler", "leaf", "state", "session", "pid", "worktree")}
+        row["live"] = bool(c.get("pid")) and campaign.live(c)
+        row.update(crawler_funding(c))
+        crawlers.append(row)
+    print(json.dumps({"ready": [x["id"] for x in ready],
+                      "in_progress": [{"id": x["id"], "actor": x.get("actor"),
+                                       "parked": bool(x.get("parked"))} for x in in_prog],
+                      "crawlers": crawlers}, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_status(args):
     cfg = _cfg(args, lead=True)
     g = _graph(cfg, readonly=True)
     ready = g.ready()
     in_prog = [x for x in g.list(status=G.IN_PROGRESS) if not x.is_epic]
+    if getattr(args, "json", False):
+        return _status_json(cfg, ready, in_prog)
     print("%s%s%s — graph %s" % (BOLD, cfg.project_name, OFF, g.name))
     print("  ready: %d   in progress: %d   done: %d   refuted: %d"
           % (len(ready), len(in_prog), len(g.list(status=G.CLOSED)), len(g.list(status=G.REFUTED))))
@@ -1546,6 +1570,7 @@ def cmd_show(args):
                                 "sha": entry.get("base_sha"),
                                 "branch": entry.get("branch"),
                                 "crawler": entry.get("crawler")}
+        leaf["crawler_funding"] = crawler_funding(entry)
     print(json.dumps(leaf, indent=2, sort_keys=True))
     return 0
 
@@ -4229,13 +4254,8 @@ def _first_turn_verdict(g, leaf, out, park=True):
     return 2
 
 
-def cmd_resume(args):
-    """Restart a stopped Crawler's recorded session in its existing worktree (#97)."""
-    if getattr(args, "launch", False):
-        eprint("note: resume starts the Crawler by default, so --launch is not needed; "
-               "it changes nothing here.")
-    cfg = _cfg(args, lead=True)
-    g = _graph(cfg)
+def _resume_target(args, cfg, g, verb):
+    """(leaf, entry) for `resume` and `relaunch`, after the seat check both must pass."""
     crawlers = campaign.load(cfg).get("crawlers", [])
     # THE CRAWLER'S NAME IS ACCEPTED TOO (#108). Every watcher message names the Crawler, so the
     # natural copy-paste was refused as "no such leaf". A leaf id is looked up first; a name that
@@ -4248,31 +4268,43 @@ def cmd_resume(args):
     entries = [c for c in crawlers if c.get("leaf") == leaf["id"]]
     if not entries:
         die("no Crawler was ever spawned for %s in this campaign, so there is no session or "
-            "tree to resume. `showrunner spawn %s --launch` starts one." % (leaf["id"], leaf["id"]),
-            code=2)
-    entry = entries[-1]
+            "tree to %s. `showrunner spawn %s --launch` starts one."
+            % (leaf["id"], verb, leaf["id"]), code=2)
     # THE SAME SEAT CHECK AS `spawn --launch`: resuming starts a session, and a restriction
     # enforced on one sanctioned path and not the other restricts nothing.
     _me = args.session or caller_session()
     _reseat_before_dispatch(cfg, _me)
     _ok, _role, _seat, _ = dispatch.may_dispatch(cfg, _me)
     if not _ok and not args.dry_run:
-        die("resuming %s would START a session, and this seat may not (role %s)."
-            % (leaf["id"], _role), code=3)
-    prompt = args.prompt or (
-        "Continue your leaf %s from where you stopped. Your brief is %s; your uncommitted work "
-        "is still in this worktree — read `git status` before doing anything else."
-        % (leaf["id"], os.path.join(cfg.abspath(entry["scratch"]), "BRIEF.md")))
-    out = dispatch.resume(cfg, entry, lanes.route(cfg, leaf), prompt,
-                          dry_run=bool(args.dry_run))
-    print("%sResume %s%s%s" % (BOLD, entry["crawler"], OFF,
-                               " (dry run — nothing started)" if args.dry_run else ""))
+        die("%s %s would START a session, and this seat may not (role %s)."
+            % ("resuming" if verb == "resume" else "relaunching", leaf["id"], _role), code=3)
+    return leaf, entries[-1]
+
+
+def _default_resume_prompt(cfg, leaf, entry):
+    return ("Continue your leaf %s from where you stopped. Your brief is %s; your uncommitted "
+            "work is still in this worktree — read `git status` before doing anything else."
+            % (leaf["id"], os.path.join(cfg.abspath(entry["scratch"]), "BRIEF.md")))
+
+
+def _resume_report(cfg, g, leaf, entry, out, title):
+    """Print what `resume` or `relaunch` did, release the Crawler's own stale locks, rebind the
+    claim and give the first-turn verdict. Returns the exit code."""
+    print("%s%s %s%s%s" % (BOLD, title, entry["crawler"], OFF,
+                           " (dry run — nothing started)" if not out["launched"] else ""))
     print("  leaf     %s — %s (%s)" % (leaf["id"], leaf.get("title", ""), leaf.get("status")))
     print("  worktree %s" % rel(out["worktree"], cfg.root))
     for _line in out.get("provisioned") or []:
         print("  provision %s" % _line)
     print("  session  %s" % out["session"])
     print("  model    %s" % (out["model"] or "(inherited)"))
+    print("  funding  %s" % (out.get("funding") or dispatch.FUNDING_INHERITED))
+    if "stopped" in out:
+        print("  stopped  %s" % ("yes — its live process was sent SIGTERM" if out["stopped"]
+                                 else "no — it was not running"))
+        print("  in flight %s" % (out.get("in_flight") or {
+            "none": "none — every tool call had returned"}.get(out.get("in_flight_state"),
+                                                              "unknown — transcript unreadable")))
     # ITS OWN DEAD LOCKS, released and named (#108). A Crawler that exited holding a lock left it
     # STALE; the next acquire would reclaim it, but the lead cannot tell that from `status` and
     # cleared it by hand. Matched on the holder or session it recorded, and PROVED DEAD only.
@@ -4297,6 +4329,36 @@ def cmd_resume(args):
     print("  pid      %s" % out["pid"])
     print("  log      %s" % out["log"])
     return _first_turn_verdict(g, leaf, out, park=leaf.get("status") == "in_progress")
+
+
+def cmd_resume(args):
+    """Restart a stopped Crawler's recorded session in its existing worktree (#97)."""
+    if getattr(args, "launch", False):
+        eprint("note: resume starts the Crawler by default, so --launch is not needed; "
+               "it changes nothing here.")
+    cfg = _cfg(args, lead=True)
+    g = _graph(cfg)
+    leaf, entry = _resume_target(args, cfg, g, "resume")
+    prompt = args.prompt or _default_resume_prompt(cfg, leaf, entry)
+    out = dispatch.resume(cfg, entry, lanes.route(cfg, leaf), prompt,
+                          dry_run=bool(args.dry_run))
+    return _resume_report(cfg, g, leaf, entry, out, "Resume")
+
+
+def cmd_relaunch(args):
+    """Stop a live Crawler and resume its session on another funding (plan or API key)."""
+    if args.funding == dispatch.FUNDING_KEY and not args.env_file:
+        die("--funding key needs --env-file <path>, a file holding ANTHROPIC_API_KEY=<key> "
+            "that only you can read (chmod 600)", code=2)
+    if args.funding == dispatch.FUNDING_PLAN and args.env_file:
+        die("--env-file goes with --funding key; plan funding reads no file", code=2)
+    cfg = _cfg(args, lead=True)
+    g = _graph(cfg)
+    leaf, entry = _resume_target(args, cfg, g, "relaunch")
+    prompt = args.prompt or _default_resume_prompt(cfg, leaf, entry)
+    out = dispatch.relaunch(cfg, entry, lanes.route(cfg, leaf), args.funding, args.env_file,
+                            prompt=prompt, dry_run=bool(args.dry_run))
+    return _resume_report(cfg, g, leaf, entry, out, "Relaunch")
 
 
 def _path_args(values):
@@ -5210,6 +5272,9 @@ def build_parser():
     _guide(s, "Run to see the campaign at a glance, its leaves by state with their claims and "
               "Crawlers, before deciding what to do next.",
               "showrunner status", worker=True)
+    s.add_argument("--json", action="store_true",
+                   help='print {"ready", "in_progress", "crawlers"}; each Crawler carries its '
+                        'state, session, pid, live and funding fields')
     s.set_defaults(func=cmd_status)
 
     # graph
@@ -5862,6 +5927,28 @@ def build_parser():
                    help="accepted for symmetry with `spawn --launch`; resume starts the Crawler "
                         "by default, so this changes nothing")
     s.set_defaults(func=cmd_resume)
+
+    s = sub.add_parser("relaunch",
+                       help="stop a Crawler's live process and resume its SAME session in its "
+                            "tree on another funding: --funding plan, or --funding key with an "
+                            "--env-file. Later resumes keep that funding")
+    _guide(s, "Use when the host moves a Crawler between the subscription plan and an API key "
+              "(the plan's limit hit, or it reset); the claim, tree and room are kept.",
+              "showrunner relaunch login-redirect --funding key --env-file ~/.config/srcode/key.env")
+    s.add_argument("id")
+    s.add_argument("--funding", required=True, choices=["plan", "key"],
+                   help="plan: strip ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and "
+                        "SRCODE_KEY_SESSION. key: set ANTHROPIC_API_KEY from --env-file and "
+                        "SRCODE_KEY_SESSION to the Crawler's own session id")
+    s.add_argument("--env-file",
+                   help="key funding only: NAME=value lines, ANTHROPIC_API_KEY only, mode 600. "
+                        "Read at every launch; only its path is recorded")
+    s.add_argument("--prompt", help="appended to the relaunch notice; defaults to 'continue, "
+                                    "read git status'")
+    s.add_argument("--session", help="the calling session, for the may-dispatch check")
+    s.add_argument("--dry-run", action="store_true",
+                   help="check the env-file and show the command; signal and start nothing")
+    s.set_defaults(func=cmd_relaunch)
 
     s = sub.add_parser("waker",
                        help="Stop hook (asyncRewake): poll the GitHub repos in `waker` config while "
