@@ -313,7 +313,15 @@ showrunner spawn <leaf> --launch     # ...and STARTS a real Claude Code session 
                                      # crawler-settings it is a Crawler-scoped token (ask-first
                                      # and GET /resources only), never the orchestrator's. A
                                      # failed mint drops it, or refuses the spawn when
-                                     # dispatch.claude_args registers the ask-first hook.
+                                     # the settings it launches with register the ask-first hook.
+                                     # A non-empty `settings` path in that answer is merged
+                                     # into the last --settings of dispatch.claude_args and the
+                                     # Crawler gets ONE --settings (Claude Code applies only the
+                                     # last): objects merge by key, arrays keep both without
+                                     # repeats, the host wins anything else. Written 0600 to
+                                     # <scratch>/crawler-settings.json. An unreadable or
+                                     # non-object file refuses; none leaves the command as is.
+                                     # resume and relaunch ask and merge again.
 showrunner spawn <leaf> --sparse app audio
                                      # a SPARSE tree: only these top-level dirs (plus root files)
                                      # are ever written. Same as sparse_by_label in config, which

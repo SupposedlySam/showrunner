@@ -16136,8 +16136,14 @@ def test_crawler_env():
 
 
 FAKE_SRCODE = """#!/bin/bash
-# A fake srcode. FAKE_SRCODE_MODE: ok mints, fail refuses, old has no crawler-settings.
+# A fake srcode. FAKE_SRCODE_MODE: ok mints, fail refuses, old has no crawler-settings, notoken
+# answers settings with an empty token. `settings` is FAKE_SRCODE_SETTINGS or null, the shape the
+# real CLI answers. Each crawler-settings call appends a line to FAKE_SRCODE_LOG when it is set.
 mode="${FAKE_SRCODE_MODE:-ok}"
+[ "$1" = crawler-settings ] && [ -n "$FAKE_SRCODE_LOG" ] && echo minted >> "$FAKE_SRCODE_LOG"
+settings=null
+q='"'
+[ -n "$FAKE_SRCODE_SETTINGS" ] && settings="$q$FAKE_SRCODE_SETTINGS$q"
 case "$1" in
   capabilities)
     echo "decide --file decision.json"
@@ -16146,7 +16152,8 @@ case "$1" in
   crawler-settings)
     [ "$mode" = old ] && { echo "srcode: unknown command" >&2; exit 2; }
     [ "$mode" = fail ] && { echo "srcode: this token cannot mint a Crawler token" >&2; exit 1; }
-    echo '{"settings":{"hooks":{}},"token":"crawler-scoped"}' ;;
+    [ "$mode" = notoken ] && { printf '{"settings":%s,"token":""}\n' "$settings"; exit 0; }
+    printf '{"settings":%s,"token":"crawler-scoped"}\n' "$settings" ;;
   *) exit 2 ;;
 esac
 """
@@ -16349,6 +16356,189 @@ def test_crawler_srcode_token():
         eq("...and no Crawler process ever started", got, None)
     finally:
         dcfg.pop("claude_args", None)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_crawler_per_session_settings():
+    group("the settings file the host made for a Crawler's session is merged into its ONE --settings")
+    # Claude Code applies only the last --settings it is given, so the host's file is merged with
+    # the project's rather than appended, and the merge is what the Crawler is launched with.
+    eq("merge: objects by key, arrays keep both sides without repeats, a scalar takes the host's",
+       dispatch.merge_settings(
+           {"hooks": {"Pre": [1]}, "env": {"A": "a", "X": "a"}, "k": 1, "t": {"x": 1}},
+           {"hooks": {"Pre": [1, 2], "Stop": [3]}, "env": {"B": "b", "X": "b"}, "k": 2, "t": 5}),
+       {"hooks": {"Pre": [1, 2], "Stop": [3]}, "env": {"A": "a", "X": "b", "B": "b"}, "k": 2,
+        "t": 5})
+    if not have("git"):
+        skip("the launch half", "git is not installed")
+        return
+    cfg = make_repo()
+    d = tmpdir("srcode-settings")
+    cli = os.path.join(d, "srcode")
+    with open(cli, "w") as fh:
+        fh.write(FAKE_SRCODE)
+    os.chmod(cli, 0o755)
+    mint_log = os.path.join(d, "mints")
+    project = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "project-hook"}]}]}, "env": {"SR_PROJECT": "p",
+                                                                     "SR_BOTH": "project"}}
+    project_file = os.path.join(d, "project.json")
+    with open(project_file, "w") as fh:
+        json.dump(project, fh)
+    host_file = os.path.join(d, "host.json")
+
+    def host(value, extra_hook="host-hook"):
+        with open(host_file, "w") as fh:
+            json.dump({"hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [
+                {"type": "command", "command": extra_hook}]}]},
+                "env": {"SR_HOST": value, "SR_BOTH": "host"}, "apiKeyHelper": "helper"}, fh)
+    host("1")
+    argv_out = os.path.join(d, "argv")
+    fake_claude = os.path.join(d, "claude")
+    with open(fake_claude, "w") as fh:
+        fh.write("#!/bin/bash\nprintf '%%s\\n' \"$@\" > \"%s\"\n" % argv_out)
+    os.chmod(fake_claude, 0o755)
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    conf_path = os.path.join(cfg.root, ".showrunner", "config.json")
+    with open(conf_path) as fh:
+        conf = json.load(fh)
+    conf.setdefault("dispatch", {}).update(claude_bin=fake_claude,
+                                           claude_args=["--settings", project_file])
+    with open(conf_path, "w") as fh:
+        json.dump(conf, fh)
+    names = ("SRCODE_CLI", "SRCODE_SERVER", "SRCODE_TOKEN", "FAKE_SRCODE_MODE",
+             "FAKE_SRCODE_SETTINGS", "FAKE_SRCODE_LOG")
+    saved = {k: os.environ.get(k) for k in names}
+
+    def wait_argv():
+        for _ in range(100):
+            if os.path.exists(argv_out) and os.path.getsize(argv_out):
+                break
+            time.sleep(0.1)
+        return open(argv_out).read().splitlines() if os.path.exists(argv_out) else None
+
+    def run(*argv, **env):
+        if os.path.exists(argv_out):
+            os.remove(argv_out)
+        p = subprocess.run([sys.executable, sr] + list(argv), cwd=cfg.root, capture_output=True,
+                           text=True, env=dict(os.environ, NO_COLOR="1", **env))
+        return p, (wait_argv() if p.returncode == 0 else
+                   (open(argv_out).read().splitlines() if os.path.exists(argv_out) else None))
+
+    def spawn(leaf, **env):
+        subprocess.run([sys.executable, sr, "add", "leaf " + leaf, "--id", leaf], cwd=cfg.root,
+                       capture_output=True)
+        return run("spawn", leaf, "--actor", "me", "--launch", **env)
+
+    def settings_of(argv):
+        i = [n for n, a in enumerate(argv) if a == "--settings" or a.startswith("--settings=")]
+        if len(i) != 1 or argv[i[0]] != "--settings":
+            return len(i), None
+        try:
+            with open(argv[i[0] + 1]) as fh:
+                return 1, json.load(fh)
+        except (OSError, ValueError, IndexError):
+            return 1, None
+
+    try:
+        os.environ.update(SRCODE_CLI=cli, SRCODE_SERVER="http://127.0.0.1:1",
+                          SRCODE_TOKEN="orchestrator", FAKE_SRCODE_MODE="ok",
+                          FAKE_SRCODE_LOG=mint_log)
+        os.environ.pop("FAKE_SRCODE_SETTINGS", None)
+
+        p, argv = spawn("PS0")
+        ok("no settings in the host's answer: the launch passes claude_args exactly as given",
+           p.returncode == 0 and argv is not None and argv[-2:] == ["--settings", project_file]
+           and argv.count("--settings") == 1, p.stderr[-300:] + repr(argv))
+
+        p, argv = spawn("PS1", FAKE_SRCODE_SETTINGS=host_file)
+        n, merged = settings_of(argv or [])
+        eq("a host settings path: the launch carries exactly ONE --settings", n, 1)
+        hooks = json.dumps((merged or {}).get("hooks"))
+        ok("...whose file holds the project's hook AND the host's",
+           "project-hook" in hooks and "host-hook" in hooks, hooks)
+        eq("...and both files' env, the host's winning a name both set",
+           (merged or {}).get("env"), {"SR_PROJECT": "p", "SR_HOST": "1", "SR_BOTH": "host"})
+        eq("...and the host's scalars", (merged or {}).get("apiKeyHelper"), "helper")
+        path = argv[argv.index("--settings") + 1] if argv and "--settings" in argv[:-1] else ""
+        ok("...written in the Crawler's scratch, by absolute path",
+           os.path.isabs(path) and os.sep + "scratch" + os.sep in path, path)
+        eq("...readable by its owner only", (os.stat(path).st_mode & 0o777) if os.path.isfile(path) else None,
+           0o600)
+
+        p, argv = spawn("PS2", FAKE_SRCODE_SETTINGS=project_file)
+        n, merged = settings_of(argv or [])
+        eq("the host naming the project's own file (SRCode does today): no hook is doubled",
+           merged, project)
+
+        p, argv = spawn("PS3", FAKE_SRCODE_SETTINGS=os.path.join(d, "missing.json"))
+        ok("an unreadable host settings path REFUSES the spawn", p.returncode != 0,
+           p.stdout[-200:] + p.stderr[-300:])
+        ok("...naming the file and why", "missing.json" in p.stderr
+           and "not launched on the project-wide settings alone" in p.stderr, p.stderr[-400:])
+        eq("...and no Crawler process ever started", argv, None)
+        bad = os.path.join(d, "bad.json")
+        with open(bad, "w") as fh:
+            fh.write("[1, 2]")
+        raises("...and so does one that parses to something other than an object",
+               lambda: dispatch.read_session_settings(bad, cfg.root), "not a JSON object")
+        raises("...or a settings value that is not a path",
+               lambda: dispatch.read_session_settings({"hooks": {}}, cfg.root), "not a path")
+        for empty in (None, ""):
+            eq("...while settings=%r is no settings at all" % (empty,),
+               dispatch.read_session_settings(empty, cfg.root), None)
+
+        # registers_ask_first reads what is PASSED: a hook that arrives only via the host's file.
+        hooked = {"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": '"$SRCODE_CLI" ask-first --crawler'}]}]}}
+        ok("registers_ask_first sees an ask-first hook that only the host's settings carry",
+           dispatch.registers_ask_first(cfg, cfg.root, hooked))
+        ok("...and not when neither carries it",
+           not dispatch.registers_ask_first(cfg, cfg.root, {"hooks": {}}))
+        hooked_file = os.path.join(d, "hooked.json")
+        with open(hooked_file, "w") as fh:
+            json.dump(hooked, fh)
+        os.environ.update(FAKE_SRCODE_MODE="notoken", FAKE_SRCODE_SETTINGS=hooked_file)
+        raises("a token-less answer whose settings register the hook refuses, as claude_args would",
+               lambda: dispatch.crawler_srcode(cfg, cfg.root), "did not mint")
+        _, said = attempt_message(lambda: dispatch.crawler_srcode(cfg, cfg.root))
+        ok("...saying the ask-first hook is why", "ask-first hook" in said, said[:200])
+        os.environ["FAKE_SRCODE_SETTINGS"] = host_file
+        eq("...while settings without it drop the token and keep the settings",
+           dispatch.crawler_srcode(cfg, cfg.root)[0], None)
+        os.environ.update(FAKE_SRCODE_MODE="ok")
+        os.environ.pop("FAKE_SRCODE_SETTINGS", None)
+
+        # resume and relaunch re-ask: funding may have flipped since the spawn.
+        host("2", extra_hook="host-hook-now")
+        def mints():
+            return (len(open(mint_log).read().splitlines()) if os.path.exists(mint_log) else 0)
+        before = mints()
+        p, argv = run("resume", "PS1", FAKE_SRCODE_SETTINGS=host_file)
+        ok("`resume` asks the host again", p.returncode == 0 and mints() == before + 1,
+           p.stdout[-200:] + p.stderr[-300:])
+        n, merged = settings_of(argv or [])
+        ok("...and launches on the host's CURRENT settings, merged afresh, in one --settings",
+           n == 1 and (merged or {}).get("env", {}).get("SR_HOST") == "2"
+           and "host-hook-now" in json.dumps(merged) and "project-hook" in json.dumps(merged),
+           json.dumps(merged)[:300])
+        ok("...holding the host's hook as it is NOW, not the one from the spawn",
+           "host-hook-now" in json.dumps(merged) and "\"host-hook\"" not in json.dumps(merged),
+           json.dumps(merged)[:300])
+        eq("...and the host's env as it is now", (merged or {}).get("env"),
+           {"SR_PROJECT": "p", "SR_HOST": "2", "SR_BOTH": "host"})
+        ok("...and it is still a resume", argv is not None and "--resume" in argv, repr(argv))
+        eq("...whose one --settings is the merged file in its scratch, rewritten, not the project's",
+           [x for x in (argv or []) if x.endswith(os.sep + "crawler-settings.json")], [path])
+        os.remove(host_file)
+        p, argv = run("resume", "PS1", FAKE_SRCODE_SETTINGS=host_file)
+        ok("a resume whose host file has gone refuses rather than starting on the project file",
+           p.returncode != 0 and argv is None, p.stderr[-300:])
+    finally:
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -33167,7 +33357,7 @@ def main():
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
                test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_hook_fixtures_hold_under_a_crawlers_environment, test_design_ack, test_design_status, test_design_bin_and_brief,
-               test_crawler_srcode_token, test_cli, test_optional):
+               test_crawler_srcode_token, test_crawler_per_session_settings, test_cli, test_optional):
         try:
             fn()
         except (Exception, SystemExit) as exc:  # noqa: BLE001

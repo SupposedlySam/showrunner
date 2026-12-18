@@ -319,15 +319,59 @@ TARGETS = [
     # The inherited SRCODE_TOKEN is the orchestrator's own: with it a Crawler can `srcode decide`,
     # `pin` or `forward` as the orchestrator. Keeping it is the defect, and it looks healthy,
     # because the ask-first hook works with either token.
-    ("a Crawler carrying the orchestrator's SRCode token", "dispatch.crawler_srcode_token",
+    ("a Crawler carrying the orchestrator's SRCode token", "dispatch.crawler_srcode",
      "lib/showrunner/dispatch.py",
-     r"(def crawler_srcode_token\(cfg, wt\):\n)",
-     "    return KEEP_TOKEN\n"),
+     r"(def crawler_srcode\(cfg, wt\):\n)",
+     "    return KEEP_TOKEN, None\n"),
+    # The host's per-session settings dropped: the Crawler launches on the project file alone,
+    # which is the case that hands an agent's Crawler a key helper its agent must not have.
+    ("a Crawler launching without the host's per-session settings", "dispatch.apply_session_settings",
+     "lib/showrunner/dispatch.py",
+     r"(def apply_session_settings\(cfg, record, wt, cmd, extra\):\n)",
+     "    return cmd\n"),
+    # Appending instead of merging: Claude Code applies only the last --settings, so the
+    # project's hooks (ask-first among them) silently stop applying.
+    ("the host's settings appended as a second --settings", "dispatch.apply_session_settings",
+     "lib/showrunner/dispatch.py",
+     r"(def apply_session_settings\(cfg, record, wt, cmd, extra\):\n)",
+     "    if extra is not None:\n"
+     "        p = os.path.join(cfg.abspath(record['scratch']), SESSION_SETTINGS_FILE)\n"
+     "        os.makedirs(os.path.dirname(p), exist_ok=True)\n"
+     "        open(p, 'w').write(json.dumps(extra))\n"
+     "        return cmd + ['--settings', p]\n"),
+    # Finding no --settings in claude_args: the project's flag stays beside the merged one, and
+    # the merge starts from nothing, so the project's hooks are dropped twice over.
+    ("the project's --settings not found for the merge", "dispatch._settings_values",
+     "lib/showrunner/dispatch.py",
+     r"(def _settings_values\(args\):\n)",
+     "    return []\n"),
+    # The host's file wins wholesale: the project's hooks are lost.
+    ("a merge that keeps only the host's settings", "dispatch.merge_settings",
+     "lib/showrunner/dispatch.py",
+     r"(def merge_settings\(base, extra\):\n)",
+     "    return extra\n"),
+    # An unreadable host file treated as no file: the project's key helper reaches the Crawler.
+    ("an unreadable host settings file read as none", "dispatch.read_session_settings",
+     "lib/showrunner/dispatch.py",
+     r"(def read_session_settings\(value, wt\):\n)",
+     "    try:\n        return json.load(open(value)) if value else None\n"
+     "    except Exception:\n        return None\n"),
     # Skipping the refusal launches a Crawler whose ask-first hook denies every call.
     ("a failed mint launching past the ask-first hook", "dispatch.registers_ask_first",
      "lib/showrunner/dispatch.py",
-     r"(def registers_ask_first\(cfg, wt\):\n)",
+     r"(def registers_ask_first\(cfg, wt, extra=None\):\n)",
      "    return False\n"),
+    # A resume launching on the settings from the spawn rather than re-merging: funding can flip
+    # between the two, and the resumed Crawler would keep a key helper its agent has lost.
+    ("a resume that does not re-merge the host's settings", "dispatch._resume",
+     "lib/showrunner/dispatch.py",
+     r"(def _resume\(cfg, entry, decision, prompt[^)]*\):\n)",
+     "    apply_session_settings = lambda cfg, record, wt, cmd, extra: cmd\n"),
+    # The ask-first check reading claude_args only, not the settings actually passed.
+    ("an ask-first check blind to the host's settings", "dispatch.registers_ask_first",
+     "lib/showrunner/dispatch.py",
+     r"(def registers_ask_first\(cfg, wt, extra=None\):\n)",
+     "    extra = None\n"),
     # A token decided and then not handed over is the first mutant's defect one call later.
     ("a launch ignoring the Crawler's SRCode token", "dispatch.crawler_env",
      "lib/showrunner/dispatch.py",
