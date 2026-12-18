@@ -556,6 +556,26 @@ showrunner resume <leaf>             # restart a STOPPED Crawler's recorded sess
                                      # process still owns the session. Takes the leaf id OR the
                                      # Crawler's name, and releases the Crawler's own locks whose
                                      # holder is proved dead, naming each
+                                     # Keeps the Crawler's recorded funding (below)
+showrunner relaunch <leaf> --funding key --env-file <path>
+showrunner relaunch <leaf> --funding plan
+                                     # SIGTERM the Crawler's live process, then resume the SAME
+                                     # session in its tree on the new funding; claim, tree and room
+                                     # are kept. Still alive after SIGTERM: refuses (exit 3) and
+                                     # changes nothing, never SIGKILL. Not running: just resumes.
+                                     # Same seat check as resume: a Crawler cannot relaunch.
+                                     # env-file: NAME=value lines, ANTHROPIC_API_KEY only, mode 600
+                                     # (group/world-readable is refused), read at every launch,
+                                     # only its PATH recorded; the key is never in argv, records,
+                                     # events or output. key sets SRCODE_KEY_SESSION to the
+                                     # Crawler's own session id; plan strips ANTHROPIC_API_KEY,
+                                     # ANTHROPIC_AUTH_TOKEN and SRCODE_KEY_SESSION, inherited
+                                     # values too. Later resumes keep the funding, and refuse if a
+                                     # key's env-file is gone. spawn starts on `inherited`.
+                                     # funding + funding_changed_at: campaign record,
+                                     # `status --json`, `show <leaf>`; each change emits
+                                     # crawler.funding. The resumed session is told why, and which
+                                     # tool call had not returned (or that none was in flight)
 showrunner reconcile                 # on resume: merged / abandoned / live / BLOCKED — ask FIRST
 showrunner amend <leaf> --premise .. # correct a CLOSED leaf's premise by SUPERSEDING it: the
                                      # original verdict stays readable, because a record that can

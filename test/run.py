@@ -24068,7 +24068,10 @@ def test_a_launched_crawler_runs_as_its_own_tree():
         gone.wait()
         campaign.set_state(cfg, rec["crawler"], "running", pid=gone.pid, dispatched_at=1)
         entry = [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == rec["crawler"]][0]
-        dispatch.resume(cfg, entry, {"rule": "pure-logic", "lane": "headless"}, "carry on")
+        try:
+            dispatch.resume(cfg, entry, {"rule": "pure-logic", "lane": "headless"}, "carry on")
+        except Refused:
+            pass                  # a refused resume starts nothing, which the lines below catch
         lines = started_lines(2)
         got = parse(lines[1]) if len(lines) > 1 else ("", "")
         eq("a RESUMED Crawler's CLAUDE_PROJECT_DIR is its worktree too", got[0], wt)
@@ -24125,7 +24128,10 @@ def test_a_resumed_crawler_carries_this_boot():
         before = entry_of(r1["crawler"])
         ok("before the resume, the previous boot's record reads as dead",
            campaign.live(before) is False, before)
-        out = dispatch.resume(cfg, before, {"rule": "pure-logic", "lane": "headless"}, "go on")
+        try:
+            out = dispatch.resume(cfg, before, {"rule": "pure-logic", "lane": "headless"}, "go on")
+        except Refused as exc:
+            out = {"refused": str(exc)}   # fails the assertions below rather than raising
         started.append(out.get("pid"))
         after = entry_of(r1["crawler"])
         eq("a RESUMED Crawler's record carries this boot's token", after.get("boot"),
@@ -24298,6 +24304,448 @@ def test_resume_restarts_a_crawler_in_its_own_tree():
                        cwd=cfg.root, stdin=subprocess.DEVNULL)
     ok("a Crawler spawned without --launch has no session, and resume refuses rather than "
        "inventing one", q.returncode == 3 and "no recorded session" in q.stderr, q.stderr[-300:])
+
+
+def _gl_key_funded_session():
+    """game_loop's OWN `key_funded_session`, compiled from the installed harness's source.
+
+    Testing the child env for PRESENCE would pass a value that game_loop does not accept: the
+    exemption is equality with the session's own id. So the rule judging the child env here is
+    the one that will judge it in production, read from `.game_loop/bin/_gl_impl.py`.
+    """
+    path = os.path.join(ROOT, ".game_loop", "bin", "_gl_impl.py")
+    try:
+        src = open(path).read()
+    except OSError:
+        return None
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "key_funded_session":
+            ns = {"os": os}
+            exec(compile(ast.Module(body=[node], type_ignores=[]), path, "exec"), ns)
+            return ns["key_funded_session"]
+    return None
+
+
+def test_relaunch_moves_a_crawler_between_plan_and_key_funding():
+    group("`relaunch` stops a live Crawler through the one signal site and resumes its session on "
+          "a different funding; the key never leaves its file")
+    if not have("git"):
+        skip("the relaunch group", "git is not installed")
+        return
+    cfg = make_repo()
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    stub_dir = tempfile.mkdtemp(prefix="sr-relaunch-")
+    argv_log = os.path.join(stub_dir, "argv")
+    env_log = os.path.join(stub_dir, "env")
+    stub = os.path.join(stub_dir, "claude")
+    # The child's funding variables go to a file OUTSIDE the state dir; stdout (session.log)
+    # carries only a marker, so a leak into the log can only come from showrunner.
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> %s\n"
+                 "printf 'API=%%s|KS=%%s|AUTH=%%s|HASAPI=%%s|SID=%%s\\n' \"$ANTHROPIC_API_KEY\" "
+                 "\"$SRCODE_KEY_SESSION\" \"$ANTHROPIC_AUTH_TOKEN\" \"${ANTHROPIC_API_KEY+set}\" "
+                 "\"$CLAUDE_CODE_SESSION_ID\" >> %s\n"
+                 "echo started\nexec sleep 60\n" % (argv_log, env_log))
+    os.chmod(stub, 0o755)
+    cfg.data["dispatch"] = dict(cfg.data.get("dispatch") or {}, claude_bin=stub)
+    with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"dispatch": {"claude_bin": stub}}, fh)
+    key = "sk-ant-test-%s-RELAUNCHKEY" % os.getpid()
+    keydir = tempfile.mkdtemp(prefix="sr-relaunch-key-")
+    keyfile = os.path.join(keydir, "funding.env")
+    with open(keyfile, "w") as fh:
+        fh.write("# the host's key\nANTHROPIC_API_KEY=%s\n" % key)
+    os.chmod(keyfile, 0o600)
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    decision = {"rule": "pure-logic", "lane": "headless"}
+    started = []
+
+    def entry_of(name):
+        return [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == name][0]
+
+    def env_lines(n):
+        for _ in range(50):
+            if os.path.exists(env_log) and len(open(env_log).read().splitlines()) >= n:
+                break
+            time.sleep(0.1)
+        return open(env_log).read().splitlines() if os.path.exists(env_log) else []
+
+    def parse(line):
+        return dict(p.split("=", 1) for p in line.split("|"))
+
+    def live_fake(rec, script="exec sleep 60"):
+        """A live process recorded as the Crawler's, the way `launch` records one.
+
+        NOT A CHILD OF THIS PROCESS: a dead child stays a zombie until reaped, and a zombie
+        answers `kill -0`, so the signal site would read a stopped fake as one ignoring SIGTERM.
+        A real Crawler's launcher has exited, so init reaps it; the subshell does the same here.
+        """
+        p = subprocess.run(["sh", "-c", "(%s) >/dev/null 2>&1 </dev/null & echo $!" % script],
+                           capture_output=True, text=True)
+        pid = int(p.stdout.strip())
+        started.append(pid)
+        time.sleep(0.2)
+        campaign.set_state(cfg, rec["crawler"], "running", pid=pid, boot=boot_token_for_test(),
+                           dispatched_at=util.now(), pid_started=util.process_started(pid))
+        return pid
+
+    def stop(pid):
+        """Stop a process `dispatch` started as OUR child, and reap it (see live_fake)."""
+        try:
+            os.kill(pid, 15)
+        except (OSError, TypeError):
+            return
+        for _ in range(50):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    return
+            except ChildProcessError:
+                if not util.pid_alive(pid):
+                    return
+            time.sleep(0.1)
+
+    def cli(*argv, **kw):
+        return subprocess.run([sys.executable, exe] + list(argv), capture_output=True, text=True,
+                              cwd=cfg.root, stdin=subprocess.DEVNULL, env=kw.get("env"))
+
+    g = new_graph(cfg)
+    for lid in ("K1", "K2", "K3"):
+        g.add("funding leaf %s" % lid, leaf_id=lid)
+    saved = {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "SRCODE_KEY_SESSION",
+                                            "ANTHROPIC_AUTH_TOKEN")}
+    try:
+        # THE PARENT CARRIES BOTH, which is what a Crawler inherits from a key-funded orchestrator.
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-ORCHESTRATOR-KEY"
+        os.environ["SRCODE_KEY_SESSION"] = "ORCHESTRATOR-SESSION"
+        os.environ["ANTHROPIC_AUTH_TOKEN"] = "orchestrator-bearer"
+
+        # ---- a live Crawler moved onto the key
+        g.claim("K1", "crawler-K1")
+        rec = worktree.spawn(cfg, g.show("K1"), actor="a")
+        campaign.record_spawn(cfg, rec, session="S-K1")
+        old = live_fake(rec)
+        before = entry_of(rec["crawler"])
+        ok("the fixture's live process reads as live and provably ours before the relaunch",
+           campaign.live(before) and util.pid_is_ours(before) is True, before)
+        out = dispatch.relaunch(cfg, before, decision, "key", keyfile)
+        if out.get("pid"):
+            started.append(out["pid"])
+        ok("the live process was STOPPED (SIGTERM through the one signal site)",
+           not util.pid_alive(old), old)
+        after = entry_of(rec["crawler"])
+        ok("...and the SAME session resumes in the SAME tree, with a new pid recorded WITH its "
+           "start time",
+           out.get("launched") is True and out.get("session") == "S-K1"
+           and os.path.realpath(out.get("worktree") or "") == os.path.realpath(rec["worktree"])
+           and after.get("pid") == out.get("pid") != old
+           and after.get("pid_started") is not None and campaign.live(after), (out, after))
+        argv = open(argv_log).read().splitlines() if os.path.exists(argv_log) else []
+        ok("...as `--resume S-K1`", "--resume" in argv and "S-K1" in argv, argv)
+        eq("...and the claim is kept", (g.show("K1").get("status"), g.show("K1").get("actor")),
+           ("in_progress", "crawler-K1"))
+        got = parse(env_lines(1)[0]) if env_lines(1) else {}
+        eq("key funding puts the FILE's key in the child env, not the inherited one",
+           got.get("API"), key)
+        eq("...and SRCODE_KEY_SESSION is the Crawler's OWN session id", got.get("KS"), "S-K1")
+        eq("...and an inherited ANTHROPIC_AUTH_TOKEN is dropped, so the file's key is what funds",
+           got.get("AUTH"), "")
+        kfs = _gl_key_funded_session()
+        ok("game_loop's key_funded_session could be read from the installed harness",
+           kfs is not None)
+        if kfs is not None:
+            saved_ks = os.environ.get("SRCODE_KEY_SESSION")
+            try:
+                os.environ["SRCODE_KEY_SESSION"] = got.get("KS") or ""
+                ok("...and game_loop's OWN rule judges the child key-funded under its session id",
+                   kfs(got.get("SID")) is True, got)
+                ok("...while a sibling session under the same env is NOT exempt (equality, not "
+                   "presence)", kfs("S-OTHER") is False)
+            finally:
+                os.environ["SRCODE_KEY_SESSION"] = saved_ks
+        eq("the record says key, and when", (after.get("funding"),
+                                             bool(after.get("funding_changed_at"))), ("key", True))
+        eq("...and names the env-file PATH", after.get("funding_env_file"),
+           os.path.abspath(keyfile))
+        ok("the resume prompt says it was relaunched to change funding",
+           "relaunched" in (out.get("prompt") or "") and "funding" in out["prompt"],
+           out.get("prompt"))
+        # Stop it so a later relaunch has a non-live Crawler.
+        stop(out["pid"])
+
+        # ---- a later plain resume keeps the key
+        try:
+            out2 = dispatch.resume(cfg, entry_of(rec["crawler"]), decision, "carry on")
+        except Refused as exc:
+            out2 = {"refused": str(exc)}  # fails the assertion below rather than raising
+        started.append(out2.get("pid"))
+        got2 = parse(env_lines(2)[1]) if len(env_lines(2)) > 1 else {}
+        eq("a later plain `resume` keeps key funding by re-reading the file",
+           (got2.get("API"), got2.get("KS")), (key, "S-K1"))
+        if out2.get("pid"):
+            stop(out2["pid"])
+        os.rename(keyfile, keyfile + ".gone")
+        try:
+            dispatch.resume(cfg, entry_of(rec["crawler"]), decision, "carry on")
+            refused = None
+        except Refused as exc:
+            refused = str(exc)
+        ok("...and with the env-file gone it REFUSES rather than starting on the plan",
+           refused is not None and "funding.env" in refused, refused)
+        eq("...and starts nothing", len(env_lines(2)), 2)
+        os.rename(keyfile + ".gone", keyfile)
+
+        # ---- the CLI: key in no output, then back onto the plan
+        p = cli("relaunch", "K1", "--funding", "plan")
+        if entry_of(rec["crawler"]).get("pid"):
+            started.append(entry_of(rec["crawler"])["pid"])
+        ok("`relaunch K1 --funding plan` on a stopped (parked) Crawler is not refused — it just "
+           "resumes", p.returncode == 0, p.stdout[-400:] + p.stderr[-400:])
+        got3 = parse(env_lines(3)[2]) if len(env_lines(3)) > 2 else {}
+        eq("plan funding STRIPS ANTHROPIC_API_KEY, SRCODE_KEY_SESSION and ANTHROPIC_AUTH_TOKEN, "
+           "though the parent carries all three",
+           (got3.get("HASAPI"), got3.get("KS"), got3.get("AUTH")), ("", "", ""))
+        st = cli("status", "--json")
+        try:
+            sj = json.loads(st.stdout)
+        except ValueError:
+            sj = {}
+        row = [c for c in sj.get("crawlers") or [] if c.get("leaf") == "K1"]
+        eq("`status --json` shows the Crawler's funding", row[0].get("funding") if row else None,
+           "plan")
+        ok("...and when it changed", bool(row and row[0].get("funding_changed_at")), row)
+        sh_ = cli("show", "K1")
+        try:
+            shown = json.loads(sh_.stdout).get("crawler_funding") or {}
+        except ValueError:
+            shown = {}
+        eq("`show` prints the funding too", shown.get("funding"), "plan")
+        k = cli("relaunch", "K1", "--funding", "key", "--env-file", keyfile)
+        if entry_of(rec["crawler"]).get("pid"):
+            started.append(entry_of(rec["crawler"])["pid"])
+        ok("`relaunch --funding key` from the CLI succeeds on the live plan-funded Crawler",
+           k.returncode == 0, k.stdout[-400:] + k.stderr[-400:])
+        events_path = os.path.join(os.path.dirname(campaign.path_for(cfg)), "events.jsonl")
+        flips = []
+        for root_, _d, files in os.walk(cfg.state_dir):
+            for f in files:
+                if f.endswith(".jsonl"):
+                    for line in open(os.path.join(root_, f), errors="ignore"):
+                        if '"crawler.funding"' in line:
+                            flips.append(json.loads(line))
+        eq("each flip writes a `crawler.funding` graph event",
+           [e.get("funding") for e in flips], ["key", "plan", "key"])
+        # THE KEY IS IN NOTHING SHOWRUNNER WROTE OR PRINTED. Every file under the state dir (the
+        # campaign record, events, journal, scratch/session.log), the stub's argv, and the CLI's
+        # stdout/stderr. The stub's env capture is the one place it belongs.
+        leaks = []
+        for root_, _d, files in os.walk(cfg.state_dir):
+            for f in files:
+                fp = os.path.join(root_, f)
+                try:
+                    if key.encode() in open(fp, "rb").read():
+                        leaks.append(fp)
+                except OSError:
+                    pass
+        for name, text in (("argv", open(argv_log).read()), ("plan stdout", p.stdout),
+                           ("plan stderr", p.stderr), ("key stdout", k.stdout),
+                           ("key stderr", k.stderr), ("status", st.stdout), ("show", sh_.stdout)):
+            if key in text:
+                leaks.append(name)
+        eq("the key appears in no argv, session.log, campaign.json, graph event or output",
+           leaks, [])
+        ok("...and the scan saw the files it claims to have (population): campaign.json, "
+           "session.log and an events journal",
+           os.path.exists(campaign.path_for(cfg))
+           and os.path.exists(os.path.join(cfg.abspath(rec["scratch"]), "session.log"))
+           and bool(flips), (campaign.path_for(cfg), events_path))
+        ok("...and the scan CAN see a key when one is there (positive control: the stub's env "
+           "capture holds it)", key in open(env_log).read())
+        for pid in [entry_of(rec["crawler"]).get("pid")]:
+            try:
+                os.kill(pid, 15)
+            except (OSError, TypeError):
+                pass
+
+        # ---- a process that ignores SIGTERM: refuse, start nothing, change nothing
+        g.claim("K2", "crawler-K2")
+        rec2 = worktree.spawn(cfg, g.show("K2"), actor="a")
+        campaign.record_spawn(cfg, rec2, session="S-K2")
+        stubborn = live_fake(rec2, "trap '' TERM; exec sleep 60")
+        n_before = len(env_lines(0))
+        try:
+            dispatch.relaunch(cfg, entry_of(rec2["crawler"]), decision, "key", keyfile)
+            refused = None
+        except Refused as exc:
+            refused = str(exc)
+        ok("a Crawler that IGNORES SIGTERM is refused, and the refusal says so",
+           refused is not None and "SIGTERM" in refused and str(stubborn) in refused, refused)
+        ok("...the process is left running (never SIGKILL)", util.pid_alive(stubborn))
+        ok("...and the refusal is relaunch's own, saying it is never sent SIGKILL",
+           refused is not None and "never sent SIGKILL" in refused, refused)
+        time.sleep(0.3)
+        eq("...and no second process starts on the session", len(env_lines(0)), n_before)
+        after2 = entry_of(rec2["crawler"])
+        eq("...and the record is unchanged (pid and funding)",
+           (after2.get("pid"), after2.get("funding")), (stubborn, None))
+        os.kill(stubborn, 9)
+
+        # ---- a live pid this record cannot prove is the Crawler's: not signalled, not resumed
+        unproved = live_fake(rec2)
+        campaign.set_state(cfg, rec2["crawler"], "running", pid_started="not-a-start-time")
+        eq("the fixture: a live pid whose recorded start cannot be compared reads cannot-tell",
+           (campaign.live(entry_of(rec2["crawler"])),
+            util.pid_is_ours(entry_of(rec2["crawler"]))), (True, None))
+        n_before = len(env_lines(0))
+        try:
+            dispatch.relaunch(cfg, entry_of(rec2["crawler"]), decision, "plan", None)
+            refused = None
+        except Refused as exc:
+            refused = str(exc)
+        ok("a live pid not PROVED to be the Crawler's is refused, never signalled",
+           refused is not None and "does not prove" in refused and util.pid_alive(unproved),
+           refused)
+        time.sleep(0.3)
+        eq("...and nothing starts", len(env_lines(0)), n_before)
+        try:
+            os.kill(unproved, 9)
+        except ProcessLookupError:
+            pass                  # it was signalled after all, which the assertion above caught
+        time.sleep(0.2)
+        n_before = len(env_lines(0))
+
+        # ---- a resume or relaunch already in progress holds the Crawler's lock
+        import fcntl
+        lockpath = os.path.join(cfg.abspath(entry_of(rec2["crawler"])["scratch"]), ".resume.lock")
+        os.makedirs(os.path.dirname(lockpath), exist_ok=True)
+        held = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            for verb, call in (
+                    ("relaunch", lambda: dispatch.relaunch(cfg, entry_of(rec2["crawler"]),
+                                                           decision, "plan", None)),
+                    ("resume", lambda: dispatch.resume(cfg, entry_of(rec2["crawler"]),
+                                                       decision, "go"))):
+                try:
+                    call()
+                    refused = None
+                except Refused as exc:
+                    refused = str(exc)
+                ok("a %s while another holds the Crawler's lock is refused" % verb,
+                   refused is not None and "in progress" in refused, refused)
+            time.sleep(0.3)
+            eq("...and nothing starts", len(env_lines(0)), n_before)
+        finally:
+            os.close(held)
+
+        # ---- the env-file rules
+        bad = os.path.join(keydir, "bad.env")
+        with open(bad, "w") as fh:
+            fh.write("ANTHROPIC_API_KEY=%s\nAWS_SECRET_ACCESS_KEY=nope\n" % key)
+        os.chmod(bad, 0o600)
+        loose = os.path.join(keydir, "loose.env")
+        with open(loose, "w") as fh:
+            fh.write("ANTHROPIC_API_KEY=%s\n" % key)
+        os.chmod(loose, 0o644)
+        for path, want, label in ((bad, "AWS_SECRET_ACCESS_KEY", "a name funding does not need"),
+                                  (loose, "readable", "a group/world-readable file")):
+            try:
+                dispatch.read_env_file(path)
+                why = None
+            except Refused as exc:
+                why = str(exc)
+            ok("the env-file is REFUSED for %s, and the refusal says why" % label,
+               why is not None and want in why, why)
+            ok("...without the key in the refusal", why is None or key not in why, why)
+        r = cli("relaunch", "K2", "--funding", "key", "--env-file", loose)
+        ok("...and `relaunch` with it exits nonzero without the key in its output",
+           r.returncode != 0 and key not in r.stdout + r.stderr, r.stderr[-300:])
+        ok("...naming the permission rule", "group" in r.stderr and "world" in r.stderr,
+           r.stderr[-300:])
+        m = cli("relaunch", "K2", "--funding", "key")
+        ok("`--funding key` without --env-file is refused", m.returncode != 0, m.stderr[-300:])
+
+        # ---- the seat check is resume's
+        home = tmpdir("relaunch-seat")
+        os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+        with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+            json.dump({"roles": {"unassigned": {"acquire": "claim", "writes": {"deny": ["**"]}},
+                                 "crawler": {"acquire": "assign"}},
+                       "fallback": "unassigned"}, fh)
+        senv = dict(os.environ, XDG_CONFIG_HOME=home, SHOWRUNNER_SESSION="S-K2",
+                    SHOWRUNNER_CRAWLER="S-K2")
+        n_before = len(env_lines(0))
+        s = cli("relaunch", "K2", "--funding", "plan", env=senv)
+        eq("a seat that may not dispatch (a Crawler's) is REFUSED", s.returncode, 3)
+        ok("...naming the role", "may not" in s.stderr, s.stderr[-300:])
+        time.sleep(0.3)
+        eq("...and starts nothing", len(env_lines(0)), n_before)
+
+        # ---- the in-flight call is named, and "none" is said when nothing was
+        wt3 = None
+        g.claim("K3", "crawler-K3")
+        rec3 = worktree.spawn(cfg, g.show("K3"), actor="a")
+        campaign.record_spawn(cfg, rec3, session="S-K3")
+        wt3 = cfg.abspath(rec3["worktree"])
+        tpath = util.transcript_path(wt3, "S-K3")
+        tdir_made = not os.path.isdir(os.path.dirname(tpath))
+        os.makedirs(os.path.dirname(tpath), exist_ok=True)
+        try:
+            with open(tpath, "w") as fh:
+                for rec_ in (
+                    {"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t1", "name": "Read",
+                         "input": {"file_path": "/x/done.py"}}]}},
+                    {"type": "user", "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+                    {"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t2", "name": "Bash",
+                         "input": {"command": "python3 test/run.py"}}]}}):
+                    fh.write(json.dumps(rec_) + "\n")
+            out3 = dispatch.relaunch(cfg, entry_of(rec3["crawler"]), decision, "plan", None)
+            started.append(out3.get("pid"))
+            pr = out3.get("prompt") or ""
+            ok("the prompt NAMES the call that was in flight and says it did not complete",
+               "Bash: python3 test/run.py" in pr and "did not complete" in pr, pr)
+            ok("...and not the call that DID complete", "done.py" not in pr, pr)
+            eq("...and relaunch returns it as the in-flight call, for the CLI to print",
+               (out3.get("in_flight_state"), out3.get("in_flight")),
+               ("in_flight", "Bash: python3 test/run.py"))
+            stop(out3["pid"])
+            with open(tpath, "a") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}}) + "\n")
+            out4 = dispatch.relaunch(cfg, entry_of(rec3["crawler"]), decision, "plan", None)
+            started.append(out4.get("pid"))
+            pr4 = out4.get("prompt") or ""
+            ok("with every call answered the prompt says NO call was in flight",
+               "No tool call was in flight" in pr4 and "did not complete" not in pr4, pr4)
+            eq("...and returns state none with no call",
+               (out4.get("in_flight_state"), out4.get("in_flight")), ("none", None))
+            stop(out4["pid"])
+        finally:
+            try:
+                os.remove(tpath)
+                if tdir_made:
+                    os.rmdir(os.path.dirname(tpath))
+            except OSError:
+                pass
+        out5 = dispatch.relaunch(cfg, entry_of(rec3["crawler"]), decision, "plan", None)
+        started.append(out5.get("pid"))
+        pr5 = out5.get("prompt") or ""
+        ok("with NO transcript readable the prompt says it could not tell — never 'none'",
+           "could not" in pr5 and "No tool call was in flight" not in pr5, pr5)
+        eq("...and returns state unknown, not none", out5.get("in_flight_state"), "unknown")
+    finally:
+        for k_, v in saved.items():
+            if v is None:
+                os.environ.pop(k_, None)
+            else:
+                os.environ[k_] = v
+        for pid in started:
+            try:
+                os.kill(pid, 9)
+            except (OSError, TypeError):
+                pass
 
 
 def test_integrated_via_asks_git_once_per_finding():
@@ -32639,7 +33087,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

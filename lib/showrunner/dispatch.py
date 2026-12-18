@@ -655,6 +655,105 @@ def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
     return env
 
 
+
+# FUNDING: which account pays for a Crawler's session. `inherited` is what `launch` records: the
+# Crawler runs on whatever ANTHROPIC_* its launcher carried, unchanged. `key` and `plan` are set
+# only by `relaunch`, and every later `resume` of that Crawler keeps them.
+FUNDING_INHERITED = "inherited"
+FUNDING_KEY = "key"
+FUNDING_PLAN = "plan"
+FUNDINGS = (FUNDING_KEY, FUNDING_PLAN)
+
+# The names an env-file may set. ANTHROPIC_API_KEY is the one variable key funding needs; a name
+# that funding does not need is refused rather than carried, so the file cannot become a general
+# way to put secrets into a Crawler's environment.
+ENV_FILE_NAMES = ("ANTHROPIC_API_KEY",)
+
+# Removed under BOTH fundings before the chosen one is applied. ANTHROPIC_AUTH_TOKEN is here
+# because Claude Code prefers it to ANTHROPIC_API_KEY: an inherited one would make `plan` not the
+# plan and `key` not the file's key. SRCODE_KEY_SESSION is re-set to the Crawler's own id on key.
+FUNDING_STRIPPED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "SRCODE_KEY_SESSION")
+
+
+def read_env_file(path):
+    """{name: value} from a funding env-file. Refuses, never echoing a value, when the file:
+
+    - cannot be opened or is not a regular file;
+    - has ANY group or other permission bit (`chmod 600` is the fix). Readable leaks the key to
+      another user; writable lets another user swap in theirs;
+    - has a line that is not `NAME=value` (blank lines and `#` comments are allowed);
+    - names anything outside ENV_FILE_NAMES, or sets no non-empty ANTHROPIC_API_KEY.
+
+    Read at each launch and never stored: the record keeps the PATH, the value lives only in
+    the file and the child's environment.
+    """
+    import stat as _stat
+    if not path:
+        raise Refused("key funding needs an env-file (`--env-file <path>`) holding "
+                      "ANTHROPIC_API_KEY=<key>", code=2)
+    path = os.path.abspath(os.path.expanduser(path))
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise Refused("cannot read the funding env-file %s (%s). It is read at every launch of "
+                      "a key-funded Crawler, so a missing file refuses rather than starting the "
+                      "session on the plan. Restore it, or `relaunch <leaf> --funding plan`."
+                      % (path, exc.strerror or exc), code=3)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise Refused("the funding env-file %s is not a regular file" % path, code=3)
+        if st.st_mode & 0o077:
+            raise Refused("the funding env-file %s is mode %03o: group- or world-readable (or "
+                          "writable). It holds an API key, so only its owner may read it; run "
+                          "`chmod 600 %s`." % (path, _stat.S_IMODE(st.st_mode), path), code=3)
+        with os.fdopen(fd, "r", errors="replace") as fh:
+            fd = None
+            text = fh.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+    values = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, eq, value = stripped.partition("=")
+        name = name.strip()
+        if not eq or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+            raise Refused("the funding env-file %s line %d is not NAME=value" % (path, n), code=3)
+        if name not in ENV_FILE_NAMES:
+            raise Refused("the funding env-file %s sets %s; it may set only %s, the names key "
+                          "funding needs" % (path, name, ", ".join(ENV_FILE_NAMES)), code=3)
+        values[name] = value.strip()
+    if not values.get("ANTHROPIC_API_KEY"):
+        raise Refused("the funding env-file %s sets no ANTHROPIC_API_KEY" % path, code=3)
+    return values
+
+
+def funding_env(funding, env_file, session):
+    """({name: value} to set, names to drop) for a Crawler's session under `funding`.
+
+    `inherited` (or None, a record from before funding was recorded) changes nothing. `plan`
+    drops every FUNDING_STRIPPED name, inherited values included. `key` drops them too, then
+    sets the file's ANTHROPIC_API_KEY and SRCODE_KEY_SESSION=<this session's id>: game_loop
+    exempts a session from the usage park only when that variable EQUALS the session's own id.
+    """
+    if funding == FUNDING_PLAN:
+        return {}, FUNDING_STRIPPED
+    if funding == FUNDING_KEY:
+        values = read_env_file(env_file)
+        return dict(values, SRCODE_KEY_SESSION=session), FUNDING_STRIPPED
+    return {}, ()
+
+
+def _session_env(cfg, entry, wt, session, srcode_token, funding_set, funding_drop):
+    env = dict(crawler_env(wt, session, srcode_token), **galley.crawler_env(cfg, entry))
+    for name in funding_drop:
+        env.pop(name, None)
+    env.update(funding_set)
+    return env
+
 def crawler_srcode_token(cfg, wt):
     """The SRCODE_TOKEN a Crawler's session gets: KEEP_TOKEN, None (dropped) or a new token.
 
@@ -772,7 +871,9 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     # The record names a session that does not exist yet. That is the intended window: a
     # record with no process is visible to reconcile; a process with no record is not.
     campaign.set_state(cfg, record["crawler"], "dispatching",
-                       session=session_id, model_declared=model, channel=channel)
+                       session=session_id, model_declared=model, channel=channel,
+                       funding=FUNDING_INHERITED, funding_changed_at=now(),
+                       funding_env_file=None)
 
     gate_ok, gate_detail = wire_stop_gate(cfg, record)
 
@@ -831,7 +932,56 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
     already owns the session — two processes resuming one session is two writers of one
     transcript. Records the new pid WITH its start time, so `waiting`, `reap` and the watchdog
     see it as this Crawler's.
+
+    KEEPS THE RECORDED FUNDING. A Crawler `relaunch` moved onto a key resumes on that key, by
+    re-reading the recorded env-file, and refuses when the file is gone rather than starting on
+    the plan; one moved onto the plan resumes with the funding variables stripped.
     """
+    with _resume_lock(cfg, entry, dry_run):
+        return _resume(cfg, entry, decision, prompt, dry_run=dry_run)
+
+
+class _resume_lock(object):
+    """One resume or relaunch of a Crawler at a time: a non-blocking flock in its scratch.
+
+    `live` cannot see a process that a concurrent call is about to start, so two calls racing
+    past it would both start one. The second is refused instead. The fd is not inherited by the
+    child (Python opens it close-on-exec), so the lock ends with this call, not the session.
+    """
+
+    def __init__(self, cfg, entry, dry_run):
+        self.path = None
+        if not dry_run and entry.get("scratch"):
+            self.path = os.path.join(cfg.abspath(entry["scratch"]), ".resume.lock")
+        self.fd = None
+        self.name = entry.get("crawler")
+
+    def __enter__(self):
+        if self.path is None:
+            return self
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - no flock on this platform
+            return self
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(self.fd)
+            self.fd = None
+            raise Refused("another resume or relaunch of %s is in progress; starting a second "
+                          "would put two writers on one session" % self.name, code=3)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=None, was=None):
     wt = cfg.abspath(entry.get("worktree") or "")
     if not entry.get("worktree") or not os.path.isdir(wt):
         raise Refused("%s has no worktree at %s — nothing to resume; `spawn` makes a new one"
@@ -844,13 +994,19 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
         raise Refused("%s's session %s is still owned by a LIVE process (pid %s). Resuming it "
                       "would put two writers on one session. Message it, or wait for it to "
                       "exit." % (entry.get("crawler"), session_id, entry.get("pid")), code=3)
+    changing = funding is not None
+    if not changing:
+        funding = entry.get("funding") or FUNDING_INHERITED
+        env_file = entry.get("funding_env_file")
+    # Before anything moves: a key-funded Crawler whose file is gone or loose refuses here.
+    funding_set, funding_drop = funding_env(funding, env_file, session_id)
     model = entry.get("model_declared") or resolve_model(cfg, decision)
     cmd = build_command(cfg, entry, model, session_id, prompt)
     i = cmd.index("--session-id")
     cmd[i] = "--resume"
     if dry_run:
         return {"session": session_id, "model": model, "cmd": cmd, "launched": False,
-                "worktree": wt}
+                "worktree": wt, "funding": funding}
     # A tree spawned before `provision_bin` existed has no `.showrunner/bin`; the session
     # resumes into a verify step that names it, so the link lands first. Idempotent.
     from . import worktree as _wt
@@ -863,21 +1019,104 @@ def resume(cfg, entry, decision, prompt, dry_run=False):
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=dict(crawler_env(wt, session_id, srcode_token),
-                                             **galley.crawler_env(cfg, entry)))
+                                    env=_session_env(cfg, entry, wt, session_id, srcode_token,
+                                                     funding_set, funding_drop))
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     # A NEW PID IS A NEW BOOT'S PID (#135). Resume exists for the Crawler stopped by a crash or a
     # reboot; keeping the spawn's token made the resumed process read as dead to `live`, and the
     # waker then advised a second `resume` onto the same tree.
+    extra = {}
+    if changing:
+        extra = {"funding": funding, "funding_changed_at": now(),
+                 "funding_env_file": (os.path.abspath(os.path.expanduser(env_file))
+                                      if funding == FUNDING_KEY else None)}
     campaign.set_state(cfg, entry["crawler"], "running", pid=proc.pid, boot=boot_token(),
                        dispatched_at=now(),
                        pid_started=process_started(proc.pid), resumed_at=now(),
-                       resumes=int(entry.get("resumes") or 0) + 1, log_offset=offset)
+                       resumes=int(entry.get("resumes") or 0) + 1, log_offset=offset, **extra)
+    if changing:
+        # No key and no path: the event says WHICH funding, which is all a viewer needs.
+        from . import events as _events
+        _events.emit(cfg, "crawler.funding", {"crawler": entry.get("crawler"),
+                                              "leaf": entry.get("leaf"), "session": session_id,
+                                              "funding": funding, "was": was})
     first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)
     return {"session": session_id, "model": model, "cmd": cmd, "pid": proc.pid,
             "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first,
-            "provisioned": provisioned}
+            "provisioned": provisioned, "funding": funding}
+
+
+def relaunch_prompt(funding, stopped, inflight, prompt=None):
+    """What a relaunched session is told first: why it restarted, and what did not finish.
+
+    `inflight` is `util.transcript_in_flight`'s (state, text). An unreadable transcript is said
+    to be unreadable — never reported as "nothing was in flight".
+    """
+    state, text = inflight
+    why = ("This session was relaunched by the orchestrator to change its funding to %s (%s)."
+           % (funding, "API key" if funding == FUNDING_KEY else "the subscription plan"))
+    if stopped:
+        why += " Its process was stopped with SIGTERM to do that."
+    else:
+        why += " It was not running when it was relaunched."
+    if state == "in_flight":
+        why += (" Your last tool call did not complete: %s — it returned no result, so check "
+                "what it did before relying on it, and rerun it if needed." % text)
+    elif state == "none":
+        why += " No tool call was in flight; every call you made returned."
+    else:
+        why += (" Whether a tool call was in flight could not be read from the transcript (%s); "
+                "treat your last call as possibly incomplete." % (text or "no transcript"))
+    return why + ("\n\n" + prompt if prompt else "")
+
+
+def relaunch(cfg, entry, decision, funding, env_file, prompt=None, dry_run=False):
+    """Stop a Crawler's live process and resume its SAME session on a different funding.
+
+    The env-file is checked before anything is signalled. A live process is stopped through
+    `campaign._terminate` — THE one signal site, SIGTERM and never SIGKILL — and only when its
+    recorded start time proves it is this Crawler's. A process still alive after the term is
+    refused with the record untouched and nothing started. A Crawler that is not running (the
+    parked one waiting for a reset) is not refused: it simply resumes on the new funding.
+    """
+    from . import util as _util
+    if funding not in FUNDINGS:
+        raise Refused("funding must be one of %s" % ", ".join(FUNDINGS), code=2)
+    if funding == FUNDING_KEY:
+        read_env_file(env_file)
+    elif env_file:
+        raise Refused("--env-file goes with --funding key; plan funding reads no file", code=2)
+    with _resume_lock(cfg, entry, dry_run):
+        stopped = False
+        if campaign.live(entry):
+            pid = entry.get("pid")
+            if pid_is_ours(entry) is not True:
+                raise Refused("%s's recorded pid %s answers, but its start time does not prove "
+                              "it is this Crawler's process, so it is not signalled. Nothing was "
+                              "changed." % (entry.get("crawler"), pid), code=3)
+            if dry_run:
+                stopped = True
+            else:
+                stopped, err = campaign._terminate(pid)
+                if not stopped:
+                    raise Refused(
+                        "%s: pid %s %s. Nothing was started and the record is unchanged; it is "
+                        "never sent SIGKILL. Message it, or stop it yourself, then relaunch."
+                        % (entry.get("crawler"), pid,
+                           ("could not be signalled: %s" % err) if err else
+                           "was sent SIGTERM and is still alive — it is ignoring the signal"),
+                        code=3)
+        tpath = _util.transcript_path(cfg.abspath(entry.get("worktree") or ""),
+                                      entry.get("session"))
+        inflight = _util.transcript_in_flight(tpath)
+        text = relaunch_prompt(funding, stopped, inflight, prompt)
+        out = _resume(cfg, dict(entry, pid=None) if stopped else entry, decision, text,
+                      dry_run=dry_run, funding=funding, env_file=env_file,
+                      was=entry.get("funding") or FUNDING_INHERITED)
+    out.update(prompt=text, stopped=stopped, in_flight=inflight[1] if inflight[0] == "in_flight"
+               else None, in_flight_state=inflight[0] or "unknown")
+    return out
 
 
 def observed_models(cfg, entry):
