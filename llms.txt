@@ -319,6 +319,10 @@ showrunner spawn <leaf> --sparse app audio
                                      # are ever written. Same as sparse_by_label in config, which
                                      # it overrides. Nothing set = a full checkout
 showrunner integrate                 # serial merge, checks re-run on each MERGED result
+showrunner integrate --dry-run       # the same verdicts, copy-phrase holds included; merges nothing
+showrunner integrate --accepts "<phrase>: <reason>"
+                                     # merge a branch held for a copy phrase in its handback or
+                                     # commit messages; the phrase must be one that hit
 
 # SPARSE TREES — on a large monorepo, a campaign of full-tree worktrees can fill a disk.
 #   config: {"sparse_by_label": {"flutter": ["app", "audio", "rust"], "docs": ["docs"]}}
@@ -1881,6 +1885,35 @@ answers a different question. A waiver on a leaf without `--matches` is refused.
 showrunner close <leaf> --proof <path> --premise holds --premise-read <path> \
     --matches-waived "<how the code is shared>"      # or --matches-waived-file <path>
 ```
+
+**Copy phrases at integrate.** Before merging each branch, `integrate` scans the leaf's close
+reason (the handback, without close's own tags) and each commit message on `base..branch`. It
+reads no chat room. The one list is in `lib/showrunner/copyphrases.py` (`PHRASES`):
+stays/kept local, any `X-local`, not shared yet, mirrors/mirrored/mirroring, copied from, copy
+of, duplicated, kept separate, inline copy, local copy, copy-pasted, forked from. Matching ignores
+case and respects word boundaries ("mirrors" hits, "mirrorset" does not).
+`{"copy_phrases": {"extra": ["<regex>", ...]}}` adds patterns, and one that does not compile
+is a config error. A hit holds that branch as `copy-phrase`, printing the phrase, its sentence
+and where it was found (`close reason` or `commit <sha>`). The others still merge, and integrate
+exits 2 with `HELD FOR A COPY PHRASE`. `--dry-run` applies it too.
+
+```
+showrunner integrate --accepts "<phrase>: <why the copy is right>"   # repeatable
+showrunner integrate --accepts-file <path>    # one "<phrase>: <reason>" per line, # comments
+```
+
+An accepts matches a hit by its matched text or its list label, ignoring case, and covers every
+branch in the run where that phrase hit. An accepts for a phrase that hit nowhere refuses the
+whole run before any merge. An accepted phrase is printed as `COPY PHRASE ACCEPTED: '<phrase>' —
+<reason>`, recorded as a `copy-accepted` graph event on the leaf, and stored as `accepted_copy`
+on the integration record. Commit messages git cannot read hold the branch as `could-not-scan`,
+which no accepts clears. After the merges, one `--matches at close:` line names the merged leaves
+that carried `--matches`, with `passed` or `waived` as close recorded it.
+
+A phrase list is a WEAK NET. `KNOWN_MISSES`, beside the list, names phrasings that slip past:
+"kept it self-contained", "its own version", "a parallel implementation", "re-implemented the
+same logic", and a copy nobody mentioned in prose. A clean scan is not evidence that nothing was
+copied. `--matches` at close is the structural check.
 
 A RELATIVE PATH IS RESOLVED AGAINST THE TREE YOU ARE STANDING IN, so the artifact you just wrote
 in your own worktree is the one read. Joined against the main checkout instead, it would find

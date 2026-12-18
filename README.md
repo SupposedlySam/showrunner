@@ -312,6 +312,43 @@ close skips the check, `--leave-children` does not waive it, and a waiver on a l
 `--matches` is refused. The `br` backend refuses `--matches`, because it has nowhere to keep the
 value for close to check.
 
+**Copy-phrase check at `integrate`.** A Crawler's handback often says it copied something ("stays
+card-local", "mirrors FeedCard", "copied from feed.py"), and a lead reading it as status lets the
+copy merge. Before merging each branch, `integrate` scans two pieces of local text: the leaf's
+close reason (the handback, without the tags close appends) and every commit message on
+`base..branch`. It reads no chat room. The phrases live in one list in `lib/showrunner/copyphrases.py`:
+"stays/kept local", any "X-local" ("card-local", "badge-local"), "not shared yet", "mirrors" (and
+"mirrored", "mirroring"), "copied from", "copy of", "duplicated", "kept separate", "inline copy",
+"local copy", "copy-pasted" and "forked from". Matching ignores case and respects word boundaries,
+so "mirrors" hits and "mirrorset" does not. `copy_phrases.extra` in config adds patterns (regular
+expressions, matched the same way); one that does not compile is a config error.
+
+A branch with a hit is held with status `copy-phrase` and not merged. For each hit, the output
+prints the phrase, the sentence it sits in, and where it was found (`close reason`, or
+`commit <sha>`). The other branches are judged on their own, and integrate exits 2 with
+`HELD FOR A COPY PHRASE`. `--dry-run` applies the same check. To merge anyway, answer each hit:
+
+```
+showrunner integrate --accepts "card-local: the badge really is specific to this card"
+showrunner integrate --accepts-file <path>     # one "<phrase>: <reason>" per line, # comments
+```
+
+An accepts names a phrase by the text that matched or by its list label, ignoring case. It applies
+to every branch in the run where that phrase hit. An accepts naming a phrase that hit in no branch
+refuses the whole run before anything merges, so a waiver cannot be written blind. Each accepted
+phrase and reason is printed as `COPY PHRASE ACCEPTED` and recorded on the leaf (a
+`copy-accepted` graph event) and on the integration record (`accepted_copy`). If git cannot read a
+branch's commit messages, the branch is held as `could-not-scan`, and no `--accepts` clears that,
+because "could not look" is not "clean". After merging, integrate prints one `--matches at close:`
+line naming the merged leaves that carried `--matches`, with `passed` or `waived` as close
+recorded it. That is what close recorded, not a fresh check.
+
+A phrase list is a weak net. It catches a Crawler that says it copied, in words on the list.
+Phrases known to slip past are listed next to the phrases themselves: "kept it self-contained",
+"its own version", "a parallel implementation", "re-implemented the same logic", and a copy
+nobody mentioned in prose. A clean scan does not mean nothing was copied. `--matches` at close
+is the structural check.
+
 **Dependency-gated fan-out.** Blocked work is hidden, so a shared prerequisite gates everything behind
 it; the moment it closes, its dependents become ready and fan out together.
 

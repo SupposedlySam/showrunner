@@ -2928,7 +2928,7 @@ def waiting(cfg, graph, base="HEAD", record=True):
 
 
 # ------------------------------------------------------------- integration
-def integrate(cfg, graph, base=None, only=None, dry_run=False):
+def integrate(cfg, graph, base=None, only=None, dry_run=False, accepts=None):
     """Merge Crawler branches serially, re-running the owed checks after each merge.
 
     Stops on the first failure. Returns (results, ok).
@@ -2946,7 +2946,7 @@ def integrate(cfg, graph, base=None, only=None, dry_run=False):
             die("another integration is already running in this checkout. Integration merges, "
                 "runs checks, and rewinds on failure — two at once would rewind each other's "
                 "work. Wait for it to finish.", code=2)
-        return _integrate_locked(cfg, graph, base, only, dry_run)
+        return _integrate_locked(cfg, graph, base, only, dry_run, accepts)
 
 
 def _resolve_only(entries, only):
@@ -3029,7 +3029,7 @@ CONFLICT_NEXT = (
     "role may write can be resolved in place.")
 
 
-def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
+def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False, accepts=None):
     # IN THE TRUNK, NOT ALWAYS THE MAIN CHECKOUT. For a campaign a Crawler leads, the trunk is
     # that Crawler's worktree: its children merge into its branch, and main receives them only
     # when the parent integrates the Crawler as one leaf. Every HEAD- and working-tree-relative
@@ -3127,6 +3127,31 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
     # Deterministic order: oldest spawn first. Order has to be *owned* by something.
     candidates.sort(key=lambda e: (e.get("created_ts") or 0, e.get("crawler") or ""))
 
+    # THE COPY-PHRASE SCAN (copyphrases.py), for every candidate BEFORE any merge: an
+    # `--accepts` that names a phrase no candidate hit is refused here, while the trunk is still
+    # untouched — a waiver for nothing is a typo or a stale reason, never a no-op.
+    from . import copyphrases
+    try:
+        phrases = copyphrases.compiled(copyphrases.extra_from(cfg))
+        accepts = copyphrases.parse_accepts(accepts)
+    except ValueError as e:
+        die(str(e), code=2)
+    scans = {}
+    for entry in candidates:
+        if not entry.get("_never"):
+            scans[entry["crawler"]] = copyphrases.leaf_hits(
+                entry.get("_leaf"), entry["branch"], base, trunk(cfg), phrases)
+    all_hits = [h for hits, _err in scans.values() for h in hits]
+    blind = [(p, r) for p, r in accepts
+             if not any(copyphrases.accepted_by(h, p) for h in all_hits)]
+    if blind:
+        hit_names = sorted({h["phrase"] for h in all_hits})
+        die("--accepts names %d phrase(s) that hit in no branch this run would merge, so "
+            "nothing was integrated:\n%s\nPhrases that did hit: %s\nA waiver must answer a "
+            "phrase the scan found; a waiver written blind is refused."
+            % (len(blind), "\n".join("  %r" % p for p, _ in blind),
+               ", ".join(repr(x) for x in hit_names) if hit_names else "none"), code=2)
+
     # Not journalled: nothing was attempted, and `record` is for the ways an attempt finishes.
     results = list(skipped)
 
@@ -3151,6 +3176,7 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
 
     refused_never = False
     galley_held = False
+    copy_held = False
     for entry in candidates:
         branch = entry["branch"]
         if entry.get("_never"):
@@ -3175,6 +3201,32 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
                            "different question. Restore its harness, or re-run the checks on "
                            "the merged result yourself and say so."]})
             return results, False
+        hits, scan_err = scans.get(entry["crawler"], ([], None))
+        if scan_err:
+            # NOT A PHRASE, SO NO --accepts CLEARS IT: "could not look" is not "clean".
+            record({"crawler": entry["crawler"], "branch": branch, "status": "could-not-scan",
+                    "report": ["HELD: %s. Nothing in --accepts clears this; fix what git "
+                               "could not read and re-run integrate." % scan_err]})
+            copy_held = True
+            continue
+        open_hits = [h for h in hits
+                     if not any(copyphrases.accepted_by(h, p) for p, _ in accepts)]
+        if open_hits:
+            record({"crawler": entry["crawler"], "branch": branch, "status": "copy-phrase",
+                    "report": ["HELD: the handback says something was copied. Each phrase must "
+                               "be fixed or accepted with a reason before this branch merges:"]
+                    + ["%r in %s: %s" % (h["phrase"], h["where"], h["sentence"])
+                       for h in open_hits],
+                    "next": "Have a Crawler share the code instead of copying it, or re-run "
+                            "with --accepts \"<phrase>: <why the copy is right>\" for each "
+                            "phrase. A phrase list is a weak net: a clean scan does not mean "
+                            "nothing was copied."})
+            copy_held = True
+            continue
+        waived = [(p, r) for p, r in accepts
+                  if any(copyphrases.accepted_by(h, p) for h in hits)]
+        if waived:
+            entry = dict(entry, _accepted=waived)
         if galley.enabled(cfg):
             # THE GALLEY GATE, before the merge and under --dry-run too. Only "pass" and
             # "opt-out" merge: a held leaf and an UNKNOWN answer both refuse. The other branches
@@ -3200,7 +3252,8 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
         before = before.strip()
         if dry_run:
             record({"crawler": entry["crawler"], "branch": branch, "status": "would-merge",
-                    "note": entry.get("_galley_note")})
+                    "note": entry.get("_galley_note"),
+                    "accepted_copy": _accepted_rows(entry)})
             continue
 
         rc, out, err = git(["merge", "--no-ff", "--no-edit", branch], cwd=trunk(cfg))
@@ -3247,7 +3300,14 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
             "note": "; ".join(n for n in (
                 None if ok else "no baseline — merged without a no-new-failures comparison",
                 entry.get("_galley_note")) if n) or None,
+            "accepted_copy": _accepted_rows(entry),
+            "matches": _matches_state(entry.get("_leaf")),
         })
+        if entry.get("_accepted") and entry.get("leaf"):
+            write = getattr(graph, "record_event", None)
+            if write is not None:
+                write(entry["leaf"], "copy-accepted",
+                      json.dumps(_accepted_rows(entry), sort_keys=True))
         set_state(cfg, entry["crawler"], "integrated", integrated_ts=now())
         data = load(cfg)
         # THE RECORD MUST NAME ITS EVIDENCE. This was {crawler, branch, ts} — the durable half
@@ -3280,6 +3340,27 @@ def _integrate_locked(cfg, graph, base=None, only=None, dry_run=False):
         data.setdefault("integrated", []).append(
             {"crawler": entry["crawler"], "branch": branch, "ts": now(),
              "merged_proof": rel(proof_path, cfg.root) if proof_path else None,
-             "proof_tracked": _is_tracked(cfg, proof_path) if proof_path else None})
+             "proof_tracked": _is_tracked(cfg, proof_path) if proof_path else None,
+             "accepted_copy": _accepted_rows(entry)})
         save(cfg, data)
-    return results, not (refused_never or galley_held)
+    return results, not (refused_never or galley_held or copy_held)
+
+
+def _accepted_rows(entry):
+    """The copy phrases an `--accepts` waived for this entry, as [{phrase, reason}], or None."""
+    return [{"phrase": p, "reason": r} for p, r in entry.get("_accepted") or ()] or None
+
+
+def _matches_state(leaf):
+    """"passed", "waived" or None: what `close` recorded for a leaf's `--matches` check.
+
+    Read from the tag close writes into the close reason, so it says what was recorded at
+    close, not a fresh check of the merged result."""
+    if not leaf or not leaf.get("matches"):
+        return None
+    reason = leaf.get("close_reason") or ""
+    if "[matches waived: " in reason:
+        return "waived"
+    if "[matches: " in reason:
+        return "passed"
+    return None
