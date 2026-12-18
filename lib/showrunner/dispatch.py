@@ -755,7 +755,13 @@ def _session_env(cfg, entry, wt, session, srcode_token, funding_set, funding_dro
     return env
 
 def crawler_srcode_token(cfg, wt):
-    """The SRCODE_TOKEN a Crawler's session gets: KEEP_TOKEN, None (dropped) or a new token.
+    """The SRCODE_TOKEN decision alone; see crawler_srcode."""
+    return crawler_srcode(cfg, wt)[0]
+
+
+def crawler_srcode(cfg, wt):
+    """(token, settings) for a Crawler's session. `token` is KEEP_TOKEN, None (dropped) or a new
+    token; `settings` is the host's per-session settings as a dict, or None when it named none.
 
     Inherited, SRCODE_TOKEN is the orchestrator's own session token, and with it a Crawler
     can `srcode decide`, `pin` or `forward` as the orchestrator. `srcode crawler-settings
@@ -769,47 +775,58 @@ def crawler_srcode_token(cfg, wt):
     the fallback. If `dispatch.claude_args` registers the ask-first hook, this refuses: the
     hook denies every call when it cannot reach SRCode, so the Crawler could do nothing.
     Without the hook, SRCODE_TOKEN is dropped and the Crawler launches.
+
+    The answer's `settings` names the file the host made for this session. It is read here, so a
+    file that cannot be used refuses before anything moves (read_session_settings), and the
+    ask-first check below searches it too, since apply_session_settings passes it.
     """
     cli = os.environ.get("SRCODE_CLI")
     if not cli:
-        return KEEP_TOKEN
+        return KEEP_TOKEN, None
     try:
         caps = subprocess.run([cli, "capabilities"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return KEEP_TOKEN
+        return KEEP_TOKEN, None
     if caps.returncode != 0 or "crawler-settings" not in caps.stdout.split():
-        return KEEP_TOKEN
+        return KEEP_TOKEN, None
     why = None
+    answer = {}
     try:
         p = subprocess.run([cli, "crawler-settings", "--json"], capture_output=True, text=True,
                            timeout=60)
-        token = json.loads(p.stdout).get("token") if p.returncode == 0 else None
+        answer = json.loads(p.stdout) if p.returncode == 0 else {}
+        token = answer.get("token")
         if p.returncode != 0:
             why = "exited %d: %s" % (p.returncode, (p.stderr or p.stdout).strip()[:200])
         elif not isinstance(token, str) or not token:
             why = "printed no token"
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
         why = "could not be read: %s" % exc
+    settings = read_session_settings(answer.get("settings"), wt) if isinstance(answer, dict) \
+        else None
     if why is None:
-        return token
-    if registers_ask_first(cfg, wt):
+        return token, settings
+    if registers_ask_first(cfg, wt, settings):
         raise Refused("SRCode did not mint a Crawler token (`srcode crawler-settings --json` %s). "
-                      "dispatch.claude_args registers the ask-first hook, which denies every "
+                      "the settings it would launch with register the ask-first hook, which denies every "
                       "call it cannot send to SRCode, so the Crawler could not run a single "
                       "tool. It is not given the orchestrator's token instead. Check that "
                       "SRCode is running and this session is one it hosts (`srcode doctor`)."
                       % why)
-    return None
+    return None, settings
 
 
-def registers_ask_first(cfg, wt):
-    """Whether `dispatch.claude_args` registers SRCode's `ask-first --crawler` hook.
+def registers_ask_first(cfg, wt, extra=None):
+    """Whether the settings a Crawler is passed register SRCode's `ask-first --crawler` hook:
+    `dispatch.claude_args`, and `extra`, the host's per-session settings merged into them.
 
     Read the way SRCode's CrawlerCoverageReader reads it: each `--settings` value, inline
     JSON or a file (relative to the tree, where the Crawler starts), searched for the
     command. A value that cannot be read counts as registering it, so a mint failure refuses
     rather than launching a Crawler whose every call might be denied.
     """
+    if extra is not None and "ask-first --crawler" in json.dumps(extra):
+        return True
     args = [a for a in (dispatch_config(cfg).get("claude_args") or []) if isinstance(a, str)]
     for i, arg in enumerate(args):
         if arg == "--settings":
@@ -830,6 +847,133 @@ def registers_ask_first(cfg, wt):
         if "ask-first --crawler" in text:
             return True
     return False
+
+
+# The settings file a Crawler launches with when the host names one, in its scratch.
+SESSION_SETTINGS_FILE = "crawler-settings.json"
+
+
+def _settings_values(args):
+    """[(index, consumed, value)] for every `--settings X` / `--settings=X` in `args`. `value`
+    is None for a trailing `--settings` with nothing after it."""
+    out = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--settings":
+            out.append((i, 2, args[i + 1] if i + 1 < len(args) else None))
+            i += 2
+            continue
+        if isinstance(arg, str) and arg.startswith("--settings="):
+            out.append((i, 1, arg[len("--settings="):]))
+        i += 1
+    return out
+
+
+def _read_settings_text(value, wt):
+    """The text of one `--settings` value: inline JSON as-is, else the file it names, relative
+    to the tree. Raises OSError for a file that cannot be read."""
+    if value.lstrip().startswith("{"):
+        return value
+    path = os.path.expanduser(value)
+    with open(path if os.path.isabs(path) else os.path.join(wt, path)) as fh:
+        return fh.read()
+
+
+def merge_settings(base, extra):
+    """`extra` (the host's per-session settings) merged over `base` (the project's).
+
+    Objects merge key by key. Arrays keep every base element, then add each `extra` element not
+    already present, so the hooks of both survive and the same file merged with itself adds no
+    second copy of a hook. Anything else, a type mismatch included, takes `extra`'s value: a
+    scalar both set and an `env` name both set are the per-session file's.
+    """
+    if isinstance(base, dict) and isinstance(extra, dict):
+        out = dict(base)
+        for key, value in extra.items():
+            out[key] = merge_settings(base[key], value) if key in base else value
+        return out
+    if isinstance(base, list) and isinstance(extra, list):
+        out = list(base)
+        for item in extra:
+            if item not in out:
+                out.append(item)
+        return out
+    return extra
+
+
+def read_session_settings(value, wt):
+    """The host's per-session settings as a dict, None when it named none. Refuses when it named
+    one that cannot be read: launching on the project file alone is the case that hands an
+    agent's Crawler a key helper that agent must not have."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise Refused("`srcode crawler-settings --json` answered settings=%s, not a path. The "
+                      "Crawler is not launched on the project-wide settings alone, which may "
+                      "carry a key helper its agent must not have." % json.dumps(value)[:120],
+                      code=3)
+    path = os.path.expanduser(value)
+    path = path if os.path.isabs(path) else os.path.join(wt, path)
+    why = None
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            why = "it is not a JSON object"
+    except OSError as exc:
+        why = exc.strerror or str(exc)
+    except ValueError as exc:
+        why = "it is not JSON: %s" % exc
+    if why:
+        raise Refused("SRCode named %s as this Crawler's settings, and it cannot be used (%s). "
+                      "The Crawler is not launched on the project-wide settings alone, which "
+                      "may carry a key helper its agent must not have." % (path, why), code=3)
+    return data
+
+
+def apply_session_settings(cfg, record, wt, cmd, extra):
+    """`cmd` with its `--settings` replaced by ONE: the project's merged with `extra`.
+
+    Claude Code applies only the LAST `--settings` it is given (measured, 2.1.337), so a second
+    flag would drop the project's hooks. The base is that last value from `dispatch.claude_args`.
+    The merge is written to the Crawler's scratch, mode 0600, and named by absolute path.
+    `extra` None returns `cmd` unchanged.
+    """
+    if extra is None:
+        return cmd
+    # build_command appends claude_args LAST, so only that tail is searched: the prompt and the
+    # Crawler's name come earlier and are never read as flags.
+    args = list(dispatch_config(cfg).get("claude_args") or [])
+    head, tail = cmd[:len(cmd) - len(args)], cmd[len(cmd) - len(args):]
+    found = _settings_values(tail)
+    base = {}
+    if found:
+        value = found[-1][2]
+        try:
+            if not isinstance(value, str):
+                raise ValueError("`--settings` has no value")
+            base = json.loads(_read_settings_text(value, wt))
+            if not isinstance(base, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError) as exc:
+            raise Refused("dispatch.claude_args names --settings %s, which cannot be read to "
+                          "merge with the host's per-session settings (%s)" % (value, exc),
+                          code=3)
+    drop = set()
+    for i, n, _ in found:
+        drop.update(range(i, i + n))
+    out = head + [a for i, a in enumerate(tail) if i not in drop]
+    scratch = cfg.abspath(record["scratch"])
+    os.makedirs(scratch, exist_ok=True)
+    path = os.path.join(scratch, SESSION_SETTINGS_FILE)
+    tmp = path + ".next"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(merge_settings(base, extra), fh, indent=2, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return out + ["--settings", path]
 
 
 def new_session_id():
@@ -866,7 +1010,8 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
                 "cmd": cmd, "launched": False, "why": "dry run"}
 
     # Before the record moves: a refusal here leaves the campaign as it was.
-    srcode_token = crawler_srcode_token(cfg, wt)
+    srcode_token, session_settings = crawler_srcode(cfg, wt)
+    cmd = apply_session_settings(cfg, record, wt, cmd, session_settings)
 
     # The record names a session that does not exist yet. That is the intended window: a
     # record with no process is visible to reconcile; a process with no record is not.
@@ -1011,7 +1156,10 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
     # resumes into a verify step that names it, so the link lands first. Idempotent.
     from . import worktree as _wt
     provisioned = _wt.provision_bin(cfg, wt)
-    srcode_token = crawler_srcode_token(cfg, wt)
+    # RE-ASKED AT EVERY RESUME: the host's per-session settings follow its agent's current
+    # funding, which can have flipped since the spawn.
+    srcode_token, session_settings = crawler_srcode(cfg, wt)
+    cmd = apply_session_settings(cfg, entry, wt, cmd, session_settings)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     offset = _log_size(log)

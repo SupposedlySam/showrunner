@@ -376,8 +376,29 @@ it. Every other variable is inherited, including the rest of `SRCODE_*`, except 
 when `SRCODE_CLI` offers `crawler-settings`, the Crawler gets a token minted by
 `srcode crawler-settings --json`, which SRCode accepts only for the Crawler ask-first hook and
 `GET /resources`, so a Crawler cannot `decide`, `pin` or `forward` as the orchestrator. When the
-mint fails, the Crawler gets no token, or the spawn is refused if `dispatch.claude_args` registers
+mint fails, the Crawler gets no token, or the spawn is refused if the settings it launches with register
 the ask-first hook, which would deny every call.
+
+**A Crawler launches with exactly one `--settings`.** Claude Code applies only the last
+`--settings` it is given (measured on Claude Code 2.1.337), so a second flag would drop the
+project's hooks. When `srcode crawler-settings --json` answers a non-empty `settings` path, the
+file the host made for that session, showrunner merges it into the last `--settings` value in
+`dispatch.claude_args` (inline JSON, or a file relative to the Crawler's tree) and passes the
+result instead. The merge is written to `crawler-settings.json` in the Crawler's scratch, mode
+0600. The rules:
+
+- objects merge key by key, so `env` combines by name and `hooks` by event;
+- arrays keep the project's entries, then add each of the host's that is not already present, so
+  hooks from both files run and the same file merged with itself repeats nothing;
+- anything else, a type mismatch included, takes the host's value (`apiKeyHelper`, an `env` name
+  both files set).
+
+A `settings` that is absent, null or empty leaves the launch exactly as `dispatch.claude_args`
+says. A `settings` file that cannot be read, or is not a JSON object, refuses the spawn: launching
+on the project file alone could hand a Crawler a key helper its agent must not have. The ask-first
+check above reads the merged settings. `resume` and `relaunch` ask again and merge again, so a
+resumed Crawler gets its agent's current settings. `spawn --dry-run` does not ask the host, so the
+command it prints shows the project settings only.
 
 **A finished Crawler spins itself down.** Closing a leaf marks its Crawler finished and
 closes its chat room immediately — both safe, because the leaf is already closed. Before the
