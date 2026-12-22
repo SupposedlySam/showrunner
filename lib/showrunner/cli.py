@@ -4867,10 +4867,15 @@ def cmd_waiting(args):
             # not depend on which stream a caller happened to capture. It stays on stderr too:
             # a human reading a terminal sees it in the same place as before, and the colour is
             # only worth carrying there.
-            print("BLOCKED %s (%s) — %s. Alive and doing nothing; it needs a message, not time."
-                  % (c["crawler"], c["leaf"], c["why"]))
-            eprint("  %sBLOCKED%s %s (%s) — %s. Alive and doing nothing; it needs a message, "
-                   "not time." % (YEL, OFF, c["crawler"], c["leaf"], c["why"]))
+            # AN EXITED ONE IS NOT CALLED ALIVE: only a stand-down is blocked with no process,
+            # and a message to it reaches nobody.
+            tail = ("Stood down and its process has exited; a message reaches nobody — %s or "
+                    "close the leaf." % dispatch.resume_command(c["leaf"])
+                    if c.get("alive") is False else
+                    "Alive and doing nothing; it needs a message, not time.")
+            print("BLOCKED %s (%s) — %s. %s" % (c["crawler"], c["leaf"], c["why"], tail))
+            eprint("  %sBLOCKED%s %s (%s) — %s. %s" % (YEL, OFF, c["crawler"], c["leaf"],
+                                                        c["why"], tail))
 
     # THREE STATES, NOT TWO (#35). This returned 0 for waiting and 1 for everything else, so a
     # blocked Crawler — counted as neither waiting nor parked — produced the SAME code as an

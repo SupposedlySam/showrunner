@@ -29466,6 +29466,168 @@ def test_a_stand_down_on_an_open_leaf_needs_the_lead():
         H.run = orig_run
 
 
+STAND_DOWN_SHAPES = ("plain park, exited", "plain park, alive", "lapsed watcher park, exited",
+                     "unparked, exited", "unparked, alive")
+
+
+def _stand_down_shape(shape):
+    """Every surface's answer about ONE Crawler that stood down on its open leaf, in `shape`.
+
+    One fixture per call, built the way the stand-down group builds it: the harness's recorded
+    stand-down, a transcript quiet since before it, and the process either this one (alive) or one
+    that has already exited. What comes back is what a reader of each surface would be told:
+    reconcile's verdict, which `waiting` list holds it and why, the printed `waiting` text and its
+    exit code, the Crawler waker's text, and the orchestrator's inert-Crawler gate.
+    """
+    import showrunner.harness as H
+    import datetime as _dt
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    from showrunner import cli as _cli, crawlerwaker as CW
+    cfg, g, rec, tp = _crawler_fixture("SD1")
+    time.sleep(1.1)
+    at = int(time.time())
+    seam = {"stop_gate": {
+        "blocked": False, "blocks_total": 4, "limit": 3, "stood_down": ["showrunner-stop-gate"],
+        "attachments": {"showrunner-stop-gate": {
+            "verdict": "stood_down", "consecutive": 4,
+            "at": _dt.datetime.fromtimestamp(at).isoformat(timespec="seconds"),
+            "stood_down": True, "detail": "leaf SD1 is still open"}}}}
+    wt = rec["worktree"] if os.path.isabs(rec["worktree"]) else os.path.join(cfg.root,
+                                                                             rec["worktree"])
+    os.makedirs(os.path.join(cfg.root, ".game_loop"), exist_ok=True)
+    os.makedirs(os.path.join(wt, ".game_loop", "bin"), exist_ok=True)
+    gl = os.path.join(wt, ".game_loop", "bin", "game_loop")
+    with open(gl, "w") as fh:
+        fh.write("#!/bin/sh\nexit 0\n")
+    os.chmod(gl, 0o755)
+    _append_tx(tp, [_tx("text", at - 1)])
+
+    def dead_pid():
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    if shape.endswith("exited"):
+        data = campaign.load(cfg)
+        for e in data["crawlers"]:
+            if e["crawler"] == rec["crawler"]:
+                e["pid"] = dead_pid()
+        campaign.save(cfg, data)
+    if shape.startswith("plain park"):
+        g.park("SD1", "waiting on review")
+    elif shape.startswith("lapsed watcher park"):
+        g.park("SD1", "waiting on my waiter", watch={"pid": dead_pid(), "started": 7})
+
+    orig_run = H.run
+    H.run = lambda cmd, cwd=None, check=False, timeout=None, env=None: (0, json.dumps(seam), "")
+    here = os.getcwd()
+    try:
+        f = next(x for x in campaign.reconcile(cfg, g, record=False)
+                 if x["crawler"] == rec["crawler"])
+        _w, d = campaign.waiting(cfg, g, record=False)
+        lists = [k for k in ("live_crawlers", "parked_crawlers", "blocked_crawlers",
+                             "stalled_crawlers", "exited_crawlers")
+                 if any(c.get("crawler") == rec["crawler"] for c in d.get(k) or [])]
+        entry = next((c for k in lists for c in d[k] if c.get("crawler") == rec["crawler"]), {})
+        out, err = io.StringIO(), io.StringIO()
+        os.chdir(cfg.root)
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = _cli.main(["waiting", "--no-record"])
+        pout = io.StringIO()
+        with redirect_stdout(pout), redirect_stderr(io.StringIO()):
+            prc = _cli.main(["waiting", "--porcelain", "--no-record"])
+        sout = io.StringIO()
+        with redirect_stdout(sout), redirect_stderr(io.StringIO()):
+            _cli.main(["status"])
+        jout = io.StringIO()
+        with redirect_stdout(jout), redirect_stderr(io.StringIO()):
+            _cli.main(["status", "--json"])
+        ring, _due = CW.judge(cfg, {"quiet_sec": 0}, d, set(), set(), time.time() + 10, {})
+        fx = os.path.join(tmpdir("sd-gate"), "waiting.json")
+        with open(fx, "w") as fh:
+            fh.write(json.dumps(d))
+        gate = subprocess.run(["bash", os.path.join(ROOT, "templates", "stop-triggers",
+                                                    "inert-crawler-gate.sh")],
+                              cwd=ROOT, capture_output=True, text=True,
+                              env=dict(os.environ, INERT_CRAWLER_GATE_FIXTURE=fx))
+    finally:
+        os.chdir(here)
+        H.run = orig_run
+    return {"shape": shape, "verdict": f.get("verdict"), "lists": lists,
+            "why": entry.get("why"), "waiting": d.get("waiting"), "rc": rc,
+            "text": out.getvalue(), "porcelain_rc": prc,
+            "porcelain": json.loads(pout.getvalue() or "{}"),
+            "wake": [CW.wake_text(r, 180) for r in ring],
+            "gate_rc": gate.returncode, "gate": gate.stdout + gate.stderr,
+            "status": [l for l in sout.getvalue().splitlines() if "SD1" in l],
+            "status_json": [x for x in json.loads(jout.getvalue() or "{}").get("in_progress") or []
+                            if x.get("id") == "SD1"]}
+
+
+def test_a_parked_leaf_whose_crawler_stood_down_reads_parked():
+    group("A parked leaf whose Crawler stood down reads PARKED on every surface; an unparked one "
+          "still reads BLOCKED, and no BLOCKED line calls an exited process alive")
+    if not have("git"):
+        skip("the parked-stand-down group", "git is not installed")
+        return
+    o = {s: _stand_down_shape(s) for s in STAND_DOWN_SHAPES}
+
+    for s in ("plain park, exited", "plain park, alive"):
+        x = o[s]
+        state = "has exited" if s.endswith("exited") else "is still running"
+        ok("%s: reconcile says PARKED, that its Crawler stood down, and that its process %s"
+           % (s, state), x["verdict"].startswith("PARKED") and "stood down" in x["verdict"]
+           and state in x["verdict"], x["verdict"])
+        eq("%s: `waiting` lists it as parked, and only there" % s, x["lists"],
+           ["parked_crawlers"])
+        ok("%s: ...its reason names the park, the stand-down and the process" % s,
+           "waiting on review" in x["why"] and "stood down after 4 refusals" in x["why"]
+           and state in x["why"], x["why"])
+        eq("%s: `waiting` exits 0 (waiting), not 3, in prose and in porcelain" % s,
+           (x["rc"], x["porcelain_rc"]), (0, 0))
+        ok("%s: ...and prints no BLOCKED line" % s, "BLOCKED" not in x["text"], x["text"])
+        eq("%s: the Crawler waker does not ring for it" % s, x["wake"], [])
+        eq("%s: the inert-Crawler gate lets the orchestrator's turn end" % s, x["gate_rc"], 0)
+
+    x = o["lapsed watcher park, exited"]
+    eq("lapsed watcher park, exited: judged as unparked, so `waiting` lists it as blocked",
+       x["lists"], ["blocked_crawlers"])
+    ok("...its reason names the dead watcher", "watcher pid" in x["why"], x["why"])
+    ok("...reconcile says BLOCKED, without calling it alive, and names resume",
+       x["verdict"].startswith("BLOCKED") and "alive" not in x["verdict"].lower()
+       and "resume" in x["verdict"], x["verdict"])
+    blocked_lines = [l for l in x["text"].splitlines() if l.startswith("BLOCKED")]
+    ok("...the printed BLOCKED line says it stood down and exited, not 'Alive and doing "
+       "nothing', and names the remedy", blocked_lines
+       and all("alive" not in l.lower() and "exited" in l and "resume" in l
+               for l in blocked_lines), x["text"])
+    eq("...`waiting` exits 3", x["rc"], 3)
+    ok("...the waker rings once, saying it exited and to resume it or close the leaf",
+       len(x["wake"]) == 1 and "exited" in x["wake"][0] and "resume" in x["wake"][0]
+       and "needs a message, not time" not in x["wake"][0], x["wake"])
+    ok("...the inert-Crawler gate refuses, without calling the exited Crawler alive",
+       x["gate_rc"] == 2 and "is ALIVE" not in x["gate"] and "exited" in x["gate"], x["gate"])
+
+    # THE COMPANION: the fix must not silence the real case.
+    for s in ("unparked, exited", "unparked, alive"):
+        x = o[s]
+        eq("%s: an UNPARKED stood-down Crawler is still listed as blocked" % s, x["lists"],
+           ["blocked_crawlers"])
+        ok("%s: ...reconcile still says BLOCKED" % s, x["verdict"].startswith("BLOCKED"),
+           x["verdict"])
+        eq("%s: ...`waiting` still exits 3" % s, (x["rc"], x["porcelain_rc"]), (3, 3))
+        eq("%s: ...the waker rings for it" % s, len(x["wake"]), 1)
+        eq("%s: ...and the inert-Crawler gate refuses" % s, x["gate_rc"], 2)
+    ok("unparked, alive: an ALIVE one is still called alive, and told it needs a message",
+       "alive" in o["unparked, alive"]["verdict"].lower()
+       and "needs a message" in o["unparked, alive"]["text"], o["unparked, alive"])
+    ok("unparked, exited: an EXITED one is not called alive anywhere it is printed BLOCKED",
+       "alive" not in o["unparked, exited"]["verdict"].lower()
+       and not any("alive" in l.lower() for l in o["unparked, exited"]["text"].splitlines()
+                   if l.startswith("BLOCKED")), o["unparked, exited"])
+
+
 # A LOOPING WAKER STOPS ONLY WHEN IT RINGS OR ITS CLOCK PASSES ITS BUDGET. Under a fake clock that
 # stands still, or creeps 10 s at a time toward a week-long budget, a waker that never rings is a
 # suite that never ends: neutering `waker.poll` made the sweep report SUITE HUNG, no measurement,
@@ -33277,7 +33439,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

@@ -1593,6 +1593,9 @@ def _shallow_tail(cfg, graph, entry, f, wt, record=True):
     f["leaf_status"] = leaf.get("status") if leaf else "unknown"
     f["parked"] = bool(leaf.get("parked")) if leaf else False
     f["park_reason"] = (leaf.get("park_reason") or "") if leaf and f["parked"] else ""
+    # A WATCHER PARK WHOSE WATCHER DIED IS JUDGED AS UNPARKED (#121), by the same function
+    # `waiting` asks, so reconcile's verdict and `waiting`'s list cannot part over it.
+    f["park_lapsed"] = crawler_watch_lapsed(leaf) if f["parked"] else ""
 
     # BLOCKED IS NOT WORKING (issue #24). Asked of a tree that is still alive, because a refused
     # turn-end matters exactly while the process is up: that is the state where every other
@@ -1889,6 +1892,22 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
                             "anybody; re-provision on resume")
         elif f["harness"] == "undetermined":
             f["verdict"] = "HARNESS UNDETERMINED — cannot tell whether its rules match"
+        elif f["blocked"] and f["parked"] and not f["park_lapsed"]:
+            # A PARKED LEAF IS ACCOUNTED FOR, refused or not: that is what `park` is for, and
+            # `waiting` lists this Crawler as parked. Ranked above BLOCKED so the two verbs say
+            # the same thing about it; the refusal is still named, and whether anything is
+            # still running to receive a message.
+            f["verdict"] = "PARKED — %s; its Crawler %s and its process %s" % (
+                (f.get("park_reason") or "").strip() or "no reason recorded",
+                "stood down after %d refusals" % f["stood_down"] if f.get("stood_down")
+                else "was refused at a turn-end",
+                "is still running" if f["alive"] else "has exited")
+        elif f["blocked"] and not f["alive"]:
+            # Only a stand-down on an open leaf is blocked with no process: nothing is left to
+            # read a message, so the remedy is to start it again or end the leaf.
+            f["verdict"] = ("BLOCKED — stood down after %s refusals and its process has exited, "
+                            "so a message reaches nobody; `showrunner resume %s` or close the leaf"
+                            % (f.get("stood_down") or "repeated", f.get("leaf")))
         elif f["blocked"]:
             # Ranked ABOVE live, because it is live — and that is the whole problem. Nothing
             # else in this report can tell it apart from a Crawler mid-thought.
@@ -2779,11 +2798,21 @@ def waiting(cfg, graph, base="HEAD", record=True):
             # reason `park` exists. But it is still REPORTED, and says when it is also inert, so
             # the owner learns their run is stalled — the gate's purpose was never the refusal,
             # it was the noticing.
+            # A STAND-DOWN UNDER A PARK says so, and whether the process is still there: the
+            # lead who parked it is the one who resumes it or closes the leaf.
+            _sd = (("; its Crawler stood down after %d refusals and its process %s — accounted "
+                    "for, so it blocks nobody; resume it or close the leaf when you are ready"
+                    % (f["stood_down"], "is still running" if f.get("alive") else "has exited"))
+                   if f["blocked"] and f.get("stood_down") else "")
             parked.append({"crawler": f["crawler"], "leaf": f["leaf"],
                            "watcher_pid": (watch or {}).get("pid"),
+                           "stood_down": f.get("stood_down"), "alive": f.get("alive"),
                            "why": ("parked on its own waiter: watcher pid %d is alive and is "
-                                   "the process recorded at park time" % watch["pid"])
+                                   "the process recorded at park time%s" % (watch["pid"], _sd))
                            if watch else
+                           ("parked — %s%s" % ((f.get("park_reason") or "").strip()
+                                                or "no reason recorded", _sd))
+                           if _sd else
                            ("parked, AND refused at a turn-end — accounted for, so it "
                             "blocks nobody, but it is doing nothing and only its owner "
                             "can restart it")

@@ -3164,6 +3164,43 @@ TARGETS = [
     ("--matches: the brief states the requirement", "brief._matches_block",
      "lib/showrunner/brief.py", r"(def _matches_block\(cfg, leaf\):\n)",
      "    return \"\"\ndef _neutered_matches_block(cfg, leaf):\n"),
+    # PARKED STAND-DOWN: a parked leaf whose Crawler stood down reads PARKED, not BLOCKED.
+    ("parked stand-down: reconcile reads PARKED", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r'()        elif f\["blocked"\] and f\["parked"\] and not f\["park_lapsed"\]:\n',
+     "        elif False:\n"),
+    # A lapsed watcher park is unparked: it must stay BLOCKED, not read PARKED.
+    ("parked stand-down: a lapsed park is not PARKED", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r'()        elif f\["blocked"\] and f\["parked"\] and not f\["park_lapsed"\]:\n',
+     "        elif f[\"blocked\"] and f[\"parked\"]:\n"),
+    ("parked stand-down: the lapse is computed", "campaign._shallow_tail",
+     "lib/showrunner/campaign.py",
+     r'(    f\["park_lapsed"\] = )crawler_watch_lapsed\(leaf\) if f\["parked"\] else ""\n',
+     '""\n'),
+    # The PARKED verdict says whether the process is there.
+    ("parked stand-down: PARKED names the exit", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r'(                else "was refused at a turn-end",\n)                "is still running" if f\["alive"\] else "has exited"\)\n',
+     '                "has exited")\n'),
+    # An exited stand-down is not called alive by reconcile.
+    ("parked stand-down: reconcile BLOCKED exited", "campaign.reconcile",
+     "lib/showrunner/campaign.py",
+     r'()        elif f\["blocked"\] and not f\["alive"\]:\n',
+     "        elif False:\n"),
+    # waiting's parked entry names the stand-down.
+    ("parked stand-down: waiting names it", "campaign.waiting",
+     "lib/showrunner/campaign.py",
+     r'(                   if f\["blocked"\] and f\.get\("stood_down"\) else ""\)\n)',
+     '            _sd = ""\n'),
+    ("parked stand-down: waiting BLOCKED exited", "cli.cmd_waiting",
+     "lib/showrunner/cli.py",
+     r'()                    if c\.get\("alive"\) is False else\n',
+     "                    if False else\n"),
+    ("parked stand-down: waker exited remedy", "crawlerwaker.wake_text",
+     "lib/showrunner/crawlerwaker.py",
+     r'()    elif item\.get\("stood_down"\) and item\.get\("alive"\) is False:\n',
+     "    elif False:\n"),
 ]
 
 
