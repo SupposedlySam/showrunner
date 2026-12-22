@@ -398,8 +398,8 @@ skipped, and it is worth writing down because the skip is the tempting one.
   question: a write by a session whose environment carries `SHOWRUNNER_CRAWLER` to a path the
   config key `design_gate.paths` covers, unless `$SHOWRUNNER_BIN design status --tree <tree>
   --json` answers `yes` and the acked note carries every heading in `design_gate.headings`. It
-  sits on both paths beside `require_read_gate` (`guard-writes-impl.sh:964`, line 3108), and the
-  verdict is `game_loop designcheck`'s. Every other answer refuses, `none` and `unknown`
+  sits on both paths beside the require_read gate (`design_gate "$fp"` at
+  `guard-writes-impl.sh:964`, `design_gate "$inrepo_lines"` at line 3108), and the verdict is `game_loop designcheck`'s. Every other answer refuses, `none` and `unknown`
   included, and so does a missing binary or verb; showrunner answers `unknown`, never `none`, to a
   session carrying `SHOWRUNNER_CRAWLER`. It fails open only when `designcheck` itself cannot run.
   `game_loop authorize --path design-gate` lifts one refusal, and the spent grant is reported on
