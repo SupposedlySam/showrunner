@@ -419,11 +419,13 @@ while its leaf is still open — correct, and the reason it does not exit with w
 but a headless session has nothing to deliver "go back to work" to itself. It stays alive and
 inert, and every signal reads healthy: a live pid, an open leaf, a report already on disk, `reap`
 correctly proposing nothing. `showrunner reconcile` reports those as **BLOCKED**, ranked above
-LIVE precisely because they *are* live. A parked leaf is accounted for, so its Crawler reads
-**PARKED** even when it was refused or its harness stood down, and the verdict says whether its
-process is still running. A BLOCKED Crawler whose process has exited after a stand-down is said
-to have exited, with `showrunner resume <leaf>` as the remedy rather than a message. Such a Crawler wakes, reports and closes correctly the
+LIVE precisely because they *are* live. Such a Crawler wakes, reports and closes correctly the
 moment a message reaches it.
+
+A parked leaf is accounted for, so its Crawler reads **PARKED** even when it was refused or its
+harness stood down, and the verdict says whether its process is still running. A BLOCKED Crawler
+whose process has exited after a stand-down is said to have exited, with
+`showrunner resume <leaf>` as the remedy rather than a message.
 
 One way in is a Crawler ending its turn to wait on its own background job — a suite or
 mutant sweep sent to the background, waiting for a notification that may never arrive. So when the
