@@ -427,6 +427,19 @@ harness stood down, and the verdict says whether its process is still running. A
 whose process has exited after a stand-down is said to have exited, with
 `showrunner resume <leaf>` as the remedy rather than a message.
 
+A tree's harness is a second fact, stated beside the verdict and never in its place. While the
+Crawler's process is alive and the verdict is LIVE or BLOCKED, the harness leads the line —
+**HARNESS DRIFTED (LIVE)** or **HARNESS UNDETERMINED** — because its commit gate can still
+certify against rules the project no longer has. Wherever the verdict is PARKED, PARKED leads and
+the harness follows; with no process the harness always follows, and nothing exited is called
+running. A Crawler still running on a parked leaf reads LIVE and names the park with its reason,
+so every Crawler `waiting` lists as parked is printed by name. A watcher park whose watcher is
+gone reads **PARK LAPSED**, and `waiting` does not count it as parked either. Drifted trees whose
+verdict asks nothing of you — MERGED — safe to clean up, NOTHING TO INTEGRATE, RETIRED, GONE —
+and with nothing printed beneath them are counted on one summary line instead of listed; every
+other verdict keeps its own line whatever its harness. `reconcile --json` carries `harness`,
+`harness_note` (the sentence, or null) and `drift_folded`.
+
 One way in is a Crawler ending its turn to wait on its own background job — a suite or
 mutant sweep sent to the background, waiting for a notification that may never arrive. So when the
 refusing session still has a Bash-tool job running, the refusal names it with its pid and says to
@@ -876,8 +889,8 @@ is the last `"type": "result"` line in its session.log (`terminal_reason` and `r
 with plain-text output it is the log's last error line, and with neither it says "no result
 line". An `api_error`, or a plain `API Error:` line, is called retryable. `reconcile` prints an
 EXITED WITHOUT CLOSING line under the tree's verdict with the same reason and remedy, and a dead
-holder is never filed as harmless harness drift — that wording is kept for idle trees whose leaf
-is closed or parked. The Crawler waker tells you, once per exit (see below).
+holder is never folded into the harmless-drift summary line. The Crawler waker tells you, once
+per exit (see below).
 
 **Config is four layers, and only the middle one ships.** Each is overlaid on the one above:
 
