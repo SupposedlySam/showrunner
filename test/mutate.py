@@ -3543,7 +3543,7 @@ PAYLOAD_TARGETS += [
     ("BOUNDARY cites 776 as 777", "boundary.cite.776", "docs/BOUNDARY.md",
      r"(\(line 77)6,", "7,"),
     ("BOUNDARY cites 2089 as 2090", "boundary.cite.2089", "docs/BOUNDARY.md",
-     r"(assigned at 208)9", "0"),
+     r"(assigned at 20)89", "90"),
     ("BOUNDARY cites 3651 as 3652", "boundary.cite.3651", "docs/BOUNDARY.md",
      r"(consumed at 365)1", "2"),
     ("BOUNDARY cites 510 as 511", "boundary.cite.510", "docs/BOUNDARY.md",
