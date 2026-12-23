@@ -861,7 +861,9 @@ git common dir, the lock root, the graph and the campaign record.
 
 **A BLOCKED Crawler needs a message, not time.** It was refused at its turn-end, it is alive, and
 nothing here can prompt it — `reap` correctly proposes nothing and every other signal reads
-healthy. Send it something in its room. If chat is disabled you have no way to reach it, which is
+healthy. Send it something in its room. The one BLOCKED Crawler that is not alive is one whose
+harness stood down and whose process then exited; that line says so, and its remedy is
+`showrunner resume <leaf>` or closing the leaf. If chat is disabled you have no way to reach it, which is
 why the room is not optional under `--launch`.
 
 **That remedy only works because `spawn` joins the Crawler itself.** A brief sentence telling
@@ -2129,8 +2131,10 @@ worktree. Do not respawn it: `spawn` cuts a NEW tree and abandons the uncommitte
 
 A parked leaf is excluded from `reap`, does not block `stop-gate`, and does not block the
 inert-Crawler gate either — but it is still reported, and the report says when a parked Crawler
-is ALSO inert so its owner learns the run is stalled. A Crawler parked with `--watcher-pid` is
-the exception: it is excused only while its watcher lives (next section).
+is ALSO inert so its owner learns the run is stalled. That holds after its harness stood down:
+`reconcile` and `waiting` both read it as PARKED, naming the stand-down and whether its process
+is still running or has exited, and `waiting` does not exit 3 for it. A Crawler parked with
+`--watcher-pid` is the exception: it is excused only while its watcher lives (next section).
 
 A park is not always a usage limit: `spawn --launch` parks a leaf whose first turn failed, with
 `first turn failed: <the error>` as its reason. So `waiting` and `reconcile` state the reason the
@@ -2216,7 +2220,9 @@ queue operations or an API error written in the assistant's name. A model that a
 refusal with a closing sentence and stops again is refused again, and the newer feedback frame
 is the anchor. A Crawler whose harness STOOD DOWN after repeated refusals, letting it stop with
 its leaf open, is reported blocked ("stood down after N refusals, leaf still open"), even when
-its process has exited; on a closed leaf it is a finished Crawler. When none of that could be read, the
+its process has exited; on a closed leaf it is a finished Crawler, and on a parked leaf it reads
+PARKED. When its process has exited, a message reaches nobody, so every surface that prints it
+BLOCKED says it exited and names `showrunner resume <leaf>` or closing the leaf instead. When none of that could be read, the
 report says COULD NOT DETERMINE rather than "doing nothing" — do not reap on unreadable.
 
 The inert-Crawler gate is a different gate from `stop-gate`, and it consults the parked flag

@@ -349,10 +349,16 @@ def wake_text(item, quiet_sec, cfg=None, foreign=False):
                     leaf))
     if item["kind"] == "stalled":
         head = "Crawler %s (leaf %s) is STALLED: %s." % (item["crawler"], leaf, item["why"])
+    elif item.get("stood_down") and item.get("alive") is False:
+        # NOTHING IS LEFT TO MESSAGE: the remedy is to start it again or end the leaf.
+        return ("A Crawler needs you (the Crawler waker rang).\n\n  Crawler %s (leaf %s)%s: %s\n\n"
+                "Its process has exited, so a message reaches nobody: `%s%s resume %s`, or close "
+                "the leaf. Look first: `%s%s show %s`." % (item["crawler"], leaf, camp,
+                                                         item["why"], where, sr, leaf, where,
+                                                         sr, leaf))
     elif item.get("stood_down"):
-        head = ("Crawler %s (leaf %s): stood down after %s refusals, leaf still open%s. %s"
-                % (item["crawler"], leaf, item["stood_down"],
-                   "" if item.get("alive") else ", and its process has exited", item["why"]))
+        head = ("Crawler %s (leaf %s): stood down after %s refusals, leaf still open. %s"
+                % (item["crawler"], leaf, item["stood_down"], item["why"]))
     else:
         head = ("Crawler %s (leaf %s) is BLOCKED: %s. It has done no work since the refusal "
                 "and stayed that way past the %ds quiet window (`crawler_waker.quiet_sec`), so it "
