@@ -2565,11 +2565,38 @@ TARGETS = [
      r"(def log_error\(cfg, entry\):\n)",
      "    return None\ndef _neutered_log_error(cfg, entry):\n"),
     ("dead holder of a claimed leaf", "campaign.is_dead_holder", "lib/showrunner/campaign.py",
-     r"(def is_dead_holder\(entry, leaf_status, parked\):\n)",
-     "    return False\ndef _neutered_dead_holder(entry, leaf_status, parked):\n"),
+     r"(def is_dead_holder\(entry, leaf_status, parked, park_lapsed\):\n)",
+     "    return False\ndef _neutered_dead_holder(entry, leaf_status, parked, park_lapsed):\n"),
+    # A LAPSED WATCHER PARK ACCOUNTS FOR NOBODY. Each mutant restores "every park excludes" at
+    # one link: the rule, the two callers that feed it the lapse, the exited entry's watcher,
+    # and status's tag. `0 * park_lapsed` is "", so the rule reads `not parked` again.
+    ("a lapsed park does not excuse a dead holder", "campaign.is_dead_holder",
+     "lib/showrunner/campaign.py",
+     r"(                and not \(parked and not )(?=park_lapsed\))",
+     "0 * "),
     ("dead holders for status", "campaign.dead_holders", "lib/showrunner/campaign.py",
      r"(def dead_holders\(cfg, leaves\):\n)",
      "    return {}\ndef _neutered_dead_holders(cfg, leaves):\n"),
+    ("status reads a lapsed park as a dead holder", "campaign.dead_holders",
+     "lib/showrunner/campaign.py",
+     r"(leaf\.get\(\"parked\"\),\n\s+)(?=crawler_watch_lapsed\(leaf\))",
+     "\"\" if True else "),
+    ("reconcile reads a lapsed park as a dead holder", "campaign._dead_holder",
+     "lib/showrunner/campaign.py",
+     r"(f\.get\(\"parked\"\),\n\s+)(?=f\.get\(\"park_lapsed\"\))",
+     "\"\" if True else "),
+    ("an exited Crawler names the dead watcher", "campaign.waiting",
+     "lib/showrunner/campaign.py",
+     r"(\"why\": _d\[\"summary\"\] \+ \()(?=\"; \" \+ lapsed)",
+     "\"\" if True else "),
+    ("an exited Crawler carries the dead watcher", "campaign.waiting",
+     "lib/showrunner/campaign.py",
+     r"(\"watcher\": )(?=watch if lapsed else None,\n\s+\"remedy\")",
+     "None if True else "),
+    ("status tags a dead holder exited before parked", "cli.cmd_status",
+     "lib/showrunner/cli.py",
+     r"(        tag = )(?=\"exited\" if d else)",
+     "\"parked\" if leaf.get(\"parked\") else "),
     # EXITED WITHOUT CLOSING (#125). Each producer is witnessed by the exit group's message,
     # ring or status line; each restraint by a case that would tell twice were it gone.
     ("a dead holder found by reconcile", "campaign._dead_holder", "lib/showrunner/campaign.py",
@@ -2811,8 +2838,8 @@ TARGETS = [
     ("waiting (orchestrator liveness)", "campaign.waiting", "lib/showrunner/campaign.py",
      r'(def waiting\(cfg, graph, base="HEAD", record=True\):\n)',
      "    return False, {'waiting': False, 'live_crawlers': [], 'parked_crawlers': [],\n"
-     "                   'blocked_crawlers': [], 'stalled_crawlers': [], 'parked_leads': [],\n"
-     "                   'unwatched_leads': [], 'basis': ''}\n"
+     "                   'blocked_crawlers': [], 'stalled_crawlers': [], 'exited_crawlers': [],\n"
+     "                   'parked_leads': [], 'unwatched_leads': [], 'basis': ''}\n"
      "def _neutered_waiting(cfg, graph, base='HEAD', record=True):\n"),
     # Answering "does not count" always puts back #114 exactly: a lead waiting on an external
     # event with a live watcher reads as not waiting, and the watchdog rings it every 300 s. It

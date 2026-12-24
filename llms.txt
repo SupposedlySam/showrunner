@@ -146,7 +146,8 @@ Crawler, by `waiting`'s own classification:
   window, or at once if its process has exited);
 * is STALLED;
 * EXITED WITHOUT CLOSING: launched, its process gone (pid plus start time), its leaf still
-  in_progress and not parked, and no stand-down. A dead process cannot post, so the waker posts
+  in_progress and not under a park that counts (a watcher park whose watcher is gone does not),
+  and no stand-down. A dead process cannot post, so the waker posts
   in the Crawler's room as the Crawler: the leaf, how the run ended (the last `"type": "result"`
   line's `terminal_reason` and `result`, else the log's last error line, else "no result
   line"), and `showrunner resume <leaf>`, called retryable for an `api_error`. That message is
@@ -387,6 +388,10 @@ showrunner integrate --accepts "<phrase>: <reason>"
 # (last result line's terminal_reason: result, else last error line, else "no result line";
 # api_error is "(retryable)") and `showrunner resume <id>`. `waiting --porcelain` lists it
 # under `exited_crawlers` (not waiting), and the Crawler waker posts it once in its room.
+# A park excuses it only while the park counts: under a watcher park whose watcher is gone it
+# is a dead holder too, its `exited_crawlers` entry carrying the dead watcher in `why` and as
+# `watcher`; `status` then tags it `exited`, and `reconcile` reads PARK LAPSED with the EXITED
+# WITHOUT CLOSING line beneath.
 # It is never folded into the "... Harmless" idle-drift summary line: only drifted trees
 # reading MERGED — safe to clean up, NOTHING TO INTEGRATE, RETIRED or GONE are.
 #
@@ -2170,9 +2175,10 @@ time cannot be read, the leaf's claim pid and the calling session's pid. While t
 `waiting --porcelain` lists the Crawler under `parked_crawlers` with its `watcher_pid`, the
 inert-Crawler gate passes, and the Crawler's own `stop-gate` lets its turn end. Once the watcher
 exits, or its pid is held by a process with another start time, the park is ignored: `waiting`
-lists the Crawler under `blocked_crawlers` with the dead watcher in its `why` (unless it has worked
-since a refusal, which makes it live), and its own `stop-gate` refuses, naming the watcher and
-`unpark`. `--until` is refused on a Crawler's leaf: its wake is a process it started, so it names
+lists a still-running Crawler under `blocked_crawlers` with the dead watcher in its `why` (unless it
+has worked since a refusal, which makes it live), and one whose process has exited too, without a
+stand-down, under `exited_crawlers`, with the dead watcher in its `why` and `watcher`; its own
+`stop-gate` refuses, naming the watcher and `unpark`. `--until` is refused on a Crawler's leaf: its wake is a process it started, so it names
 that process. A Crawler park without `--watcher-pid` keeps the usage-limit meaning above.
 Re-parking replaces the recorded watcher; `unpark`, `release`, `close` and `claim` clear it.
 
