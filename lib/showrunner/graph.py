@@ -196,6 +196,19 @@ def _claim_live(leaf):
     return not (boot and same_boot(boot, boot_token()) is False)
 
 
+def park_watch_text(watch):
+    """What a park waited on, as the graph's park and unpark events print it: "" for none.
+    Takes the dict, or the column as stored; a mangled column reads as no watcher."""
+    if isinstance(watch, str):
+        try:
+            watch = json.loads(watch)
+        except ValueError:
+            watch = None
+    watch = watch if isinstance(watch, dict) else {}
+    return ((" [watcher pid %s]" % watch["pid"] if watch.get("pid") else "")
+            + (" [until %s]" % watch["until"] if watch.get("until") else ""))
+
+
 class SqliteGraph:
     name = "vendored"
 
@@ -647,6 +660,31 @@ class SqliteGraph:
                 (pid, boot_token(), now(), leaf_id, IN_PROGRESS))
         return self.show(leaf_id)
 
+    def resume_claim(self, leaf_id, pid):
+        """Rebind the claim to a RESUMED Crawler's process and end any park, in one write.
+        Returns the park it cleared, {"reason", "watch"}, or None when the leaf was not parked.
+
+        A resume that launched hands the Crawler its turn, so a park recorded before it no
+        longer describes anything: `rebind_claim` alone left `parked=1`, and a working Crawler
+        read as parked to every surface that excuses one. One UPDATE, so no reader sees a claim
+        naming the new process that is still parked. `unpark`'s claimant logic does not apply:
+        the caller already knows the claimant, which is the process it just launched.
+        """
+        leaf = self.show(leaf_id)
+        cleared = None
+        if leaf.get("parked"):
+            cleared = {"reason": leaf.get("park_reason") or "",
+                       "watch": leaf.get("park_watch")}
+        with self.db:
+            self.db.execute(
+                "UPDATE leaves SET claim_pid=?, claim_boot=?, heartbeat_ts=?, parked=0, "
+                "park_reason=NULL, park_watch=NULL WHERE id=? AND status=?",
+                (pid, boot_token(), now(), leaf_id, IN_PROGRESS))
+            if cleared:
+                self._event(leaf_id, "unpark", "resumed: claim pid is now %s; cleared park: %s%s"
+                            % (pid, cleared["reason"], park_watch_text(cleared["watch"])))
+        return cleared
+
     def heartbeat(self, leaf_id):
         self.db.execute("UPDATE leaves SET heartbeat_ts=? WHERE id=?", (now(), leaf_id))
         self.db.commit()
@@ -660,10 +698,7 @@ class SqliteGraph:
             die("only a claimed leaf can be parked (%s is %s)" % (leaf_id, leaf["status"]), code=2)
         self.db.execute("UPDATE leaves SET parked=1, park_reason=?, park_watch=? WHERE id=?",
                         (reason, json.dumps(watch, sort_keys=True) if watch else None, leaf_id))
-        watch = watch or {}
-        self._event(leaf_id, "park", reason
-                    + (" [watcher pid %s]" % watch["pid"] if watch.get("pid") else "")
-                    + (" [until %s]" % watch["until"] if watch.get("until") else ""))
+        self._event(leaf_id, "park", reason + park_watch_text(watch))
         self.db.commit()
 
     def unpark(self, leaf_id):
@@ -937,6 +972,15 @@ class BrGraph:
 
     def heartbeat(self, leaf_id):
         pass
+
+    # NO-OPS, NOT REFUSALS: `spawn --launch` and `resume` call these AFTER the Crawler's process
+    # is running, and br records neither claim liveness nor park state, so there is nothing to
+    # rebind or clear. Raising here (it was an AttributeError) crashed a dispatch that worked.
+    def rebind_claim(self, leaf_id, pid):
+        return None
+
+    def resume_claim(self, leaf_id, pid):
+        return None
 
     def park(self, leaf_id, reason, watch=None):
         raise Refused("the br backend has no park state; park is vendored-only", code=3)

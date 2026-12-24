@@ -31561,6 +31561,384 @@ def test_an_exited_crawler_on_a_lapsed_watcher_park_is_told():
        campaign.dead_holders(cfg, g.list(status="in_progress")), {})
 
 
+RESUME_PARKS = ("plain park", "watcher park, alive", "watcher park, dead", "deadline park")
+RESUME_STUBS = {"sleeps": "echo started\nexec sleep 60\n",
+                "dies": 'echo "API Error: 400 this model needs a newer claude CLI"\nexit 1\n'}
+
+
+def _resume_rig(name, park, stub="sleeps"):
+    """A launched Crawler on `name` whose process has exited, under `park`, with a stub claude
+    (`RESUME_STUBS`, or "missing": a path that does not exist, so the launch itself fails).
+
+    Returns (cfg, rec, cli, stop): `cli(*argv)` runs the real binary in the repo; `stop()` kills
+    whatever the rig or a resume started. The claude path is on disk, where the binary reads it.
+    """
+    from showrunner.util import process_started
+    gone = DeadPid().pid
+    cfg, g, rec, _tp = _crawler_fixture(name, pid=gone)
+    d = tmpdir("resume-park")
+    claude = os.path.join(d, "claude")
+    if stub in RESUME_STUBS:
+        with open(claude, "w") as fh:
+            fh.write("#!/bin/sh\n" + RESUME_STUBS[stub])
+        os.chmod(claude, 0o755)
+    with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"dispatch": {"claude_bin": claude}}, fh)
+    campaign.set_state(cfg, rec["crawler"], "running", pid=gone, dispatched_at=1,
+                       pid_started="Mon Dec  1 00:00:00 2026")
+    started = []
+    if park == "plain park":
+        g.park(name, "usage limit")
+    elif park == "watcher park, alive":
+        waiter = subprocess.Popen(["sleep", "300"])
+        started.append(waiter.pid)
+        deadline = time.time() + 5
+        while process_started(waiter.pid) is None and time.time() < deadline:
+            time.sleep(0.05)
+        g.park(name, "waiting on my waiter",
+               watch={"pid": waiter.pid, "started": process_started(waiter.pid)})
+    elif park == "watcher park, dead":
+        g.park(name, "waiting on my waiter", watch={"pid": DeadPid().pid, "started": 7})
+    elif park == "deadline park":
+        g.park(name, "until the next slot", watch={"until": int(time.time()) + 3600})
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    def cli(*argv):
+        return subprocess.run([sys.executable, exe] + list(argv), capture_output=True, text=True,
+                              cwd=cfg.root, stdin=subprocess.DEVNULL,
+                              env=dict(os.environ, NO_COLOR="1"))
+
+    def stop():
+        pids = started + [_resume_entry(cfg, rec).get("pid")]
+        for pid in pids:
+            try:
+                os.kill(int(pid), 9)
+            except (OSError, TypeError, ValueError):
+                pass
+    return cfg, rec, cli, stop
+
+
+def _resume_entry(cfg, rec):
+    return [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == rec["crawler"]][-1]
+
+
+def _resume_events(cfg, kind):
+    p = os.path.join(cfg.state_dir, "events.jsonl")
+    if not os.path.exists(p):
+        return []
+    with open(p) as fh:
+        return [e for e in (json.loads(x) for x in fh if x.strip()) if e.get("kind") == kind]
+
+
+def _crawler_lists(cfg, c):
+    _w, d = campaign.waiting(cfg, new_graph(cfg), record=False)
+    return [k for k in ("live_crawlers", "parked_crawlers", "blocked_crawlers",
+                        "stalled_crawlers", "exited_crawlers")
+            if any(x.get("crawler") == c for x in d.get(k) or [])]
+
+
+def test_a_resume_that_launched_ends_the_park():
+    group("`resume` and `relaunch` that really launched end the park that was there, naming it; "
+          "the claim names the NEW pid and every surface reads the Crawler as live")
+    if not have("git"):
+        skip("the resume-ends-park group", "git is not installed")
+        return
+    # REPORTED: after `showrunner resume <leaf>` the leaf kept parked=1 with its old reason and
+    # watcher, so a working Crawler read as parked and anything acting on "parked" took it for
+    # stopped. The workaround was `unpark` after every resume.
+    for park in RESUME_PARKS:
+        for verb in ("resume", "relaunch"):
+            s = "%s, %s" % (park, verb)
+            extra = ["--funding", "plan"] if verb == "relaunch" else []
+            cfg, rec, cli, stop = _resume_rig("RZ1", park)
+            try:
+                before = new_graph(cfg).show("RZ1")
+                reason = before.get("park_reason")
+                dry = cli(verb, "RZ1", "--dry-run", *extra)
+                after_dry = new_graph(cfg).show("RZ1")
+                ok("%s: --dry-run clears nothing" % s,
+                   dry.returncode == 0 and after_dry.get("parked") == 1
+                   and after_dry.get("park_reason") == reason
+                   and after_dry.get("park_watch") == before.get("park_watch"),
+                   (dry.returncode, dry.stderr[-300:], after_dry))
+                ok("%s: ...and says what it would clear" % s,
+                   ('would clear "%s"' % reason) in dry.stdout, dry.stdout[-600:])
+                p = cli(verb, "RZ1", *extra)
+                leaf = new_graph(cfg).show("RZ1")
+                entry = _resume_entry(cfg, rec)
+                eq("%s: the launch succeeds" % s, p.returncode, 0)
+                eq("%s: ...and the park is gone, reason and watcher with it" % s,
+                   (leaf.get("parked"), leaf.get("park_reason"), leaf.get("park_watch")),
+                   (0, None, None))
+                ok("%s: ...the claim names the NEW Crawler process, which is alive" % s,
+                   entry.get("pid") and leaf.get("claim_pid") == entry["pid"]
+                   and util.pid_alive(entry["pid"]), (leaf.get("claim_pid"), entry.get("pid")))
+                ok("%s: ...one line names the park it cleared" % s,
+                   ('cleared the park "%s"' % reason) in p.stdout, p.stdout[-600:])
+                # WHAT IT WAITED ON, written out here rather than through the code's formatter.
+                w = json.loads(before.get("park_watch") or "{}")
+                said = (("[watcher pid %s]" % w["pid"]) if w.get("pid") else
+                        ("[until %s]" % w["until"]) if w.get("until") else None)
+                ok("%s: ...and both lines name what the park waited on, if anything" % s,
+                   (said in dry.stdout and said in p.stdout) if said else
+                   ("[watcher" not in p.stdout + dry.stdout and "[until" not in p.stdout + dry.stdout),
+                   (said, dry.stdout[-300:], p.stdout[-300:]))
+                ev = _resume_events(cfg, "leaf.unparked")
+                eq("%s: ...and the same event `unpark` records, saying it was a resume" % s,
+                   [(e.get("leaf"), e.get("claim_pid"), e.get("how")) for e in ev],
+                   [("RZ1", entry.get("pid"), "resumed")])
+                ok("%s: ...with the graph's own unpark event naming the cleared reason" % s,
+                   any(e["kind"] == "unpark" and "resumed" in (e.get("detail") or "")
+                       and reason in e["detail"] for e in new_graph(cfg).events()),
+                   new_graph(cfg).events()[:3])
+                eq("%s: `waiting` lists it as live, and only there" % s,
+                   _crawler_lists(cfg, rec["crawler"]), ["live_crawlers"])
+                st = cli("status").stdout
+                tag = next((ln.strip().split()[0] for ln in st.splitlines() if " RZ1 " in ln), "")
+                ok("%s: `status` no longer tags it parked" % s, tag and tag != "parked", st)
+                f = next(x for x in campaign.reconcile(cfg, new_graph(cfg), record=False)
+                         if x["crawler"] == rec["crawler"])
+                ok("%s: reconcile's verdict is no kind of park" % s,
+                   not f["verdict"].startswith(("PARKED", "PARK LAPSED")) and not f["parked"],
+                   f["verdict"])
+            finally:
+                stop()
+
+    # A LAUNCH THAT FAILS TO START leaves the park it found.
+    for park in ("plain park", "watcher park, dead"):
+        cfg, rec, cli, stop = _resume_rig("RZ2", park, stub="missing")
+        try:
+            before = new_graph(cfg).show("RZ2")
+            p = cli("resume", "RZ2")
+            leaf = new_graph(cfg).show("RZ2")
+            ok("%s, the launch fails: resume exits non-zero" % park, p.returncode != 0,
+               (p.returncode, p.stdout[-300:], p.stderr[-300:]))
+            eq("%s, the launch fails: the old park is exactly as it was" % park,
+               (leaf.get("parked"), leaf.get("park_reason"), leaf.get("park_watch"),
+                leaf.get("claim_pid")),
+               (1, before.get("park_reason"), before.get("park_watch"), before.get("claim_pid")))
+            eq("%s, the launch fails: ...and no unpark is recorded" % park,
+               _resume_events(cfg, "leaf.unparked"), [])
+        finally:
+            stop()
+
+    # A FAILED FIRST TURN parks the leaf AGAIN, and that new park is the one that survives:
+    # the old park is cleared BEFORE the first-turn verdict, never after it.
+    for park, verb in (("watcher park, dead", "resume"), ("plain park", "relaunch"),
+                       ("deadline park", "resume")):
+        s = "%s, %s" % (park, verb)
+        extra = ["--funding", "plan"] if verb == "relaunch" else []
+        cfg, rec, cli, stop = _resume_rig("RZ3", park, stub="dies")
+        try:
+            old_reason = new_graph(cfg).show("RZ3").get("park_reason")
+            p = cli(verb, "RZ3", *extra)
+            leaf = new_graph(cfg).show("RZ3")
+            eq("%s, a failed first turn: exits 2" % s, p.returncode, 2)
+            ok("%s: ...the leaf is parked on the NEW reason, the first turn's error, with no "
+               "watcher" % s,
+               leaf.get("parked") == 1
+               and (leaf.get("park_reason") or "").startswith("first turn failed:")
+               and "newer claude CLI" in leaf["park_reason"] and leaf.get("park_watch") is None,
+               leaf)
+            ok("%s: ...after the old park was cleared and named" % s,
+               ('cleared the park "%s"' % old_reason) in p.stdout, p.stdout[-600:])
+            # THE ORDER, read off the graph's record (newest first): the first turn's park is
+            # the latest event, and the resume's unpark comes before it.
+            kinds = [e["kind"] for e in new_graph(cfg).events() if e["kind"] in ("park", "unpark")]
+            eq("%s: ...the graph records the unpark, THEN the new park" % s, kinds[:2],
+               ["park", "unpark"])
+        finally:
+            stop()
+
+    # THE br BACKEND: see test_spawn_and_resume_work_on_the_br_backend.
+
+
+def test_a_resumed_crawler_that_exits_again_is_told_again():
+    group("the remedy end to end: an exit on a lapsed watcher park is told once, `resume` makes "
+          "it live, a second exit is told exactly once more, and a further waker tells nobody")
+    if not have("git"):
+        skip("the remedy end-to-end group", "git is not installed")
+        return
+    from showrunner import crawlerwaker as CW
+    cfg, rec, cli, stop = _resume_rig("RE1", "watcher park, dead")
+    c = rec["crawler"]
+    chat, calls = _fake_say_chat()
+    cfg.data["dispatch"] = {"chat": {"enabled": True, "cli": chat, "channel_prefix": "sr"}}
+    campaign.set_state(cfg, c, "running", channel="sr_" + c)
+    scratch = cfg.abspath(rec["scratch"])
+    os.makedirs(scratch, exist_ok=True)
+    with open(os.path.join(scratch, "session.log"), "w") as fh:
+        fh.write("")
+    clock = [float(time.time())]
+
+    def drive():
+        cfg.data["crawler_waker"] = {"quiet_sec": 0, "poll_sec": 20, "budget_sec": 30}
+        return CW.run(cfg, sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                      now=lambda: clock[0])
+    try:
+        eq("exited on a lapsed watcher park: listed as exited", _crawler_lists(cfg, c),
+           ["exited_crawlers"])
+        drive()
+        told = [x for x in calls() if "EXITED WITHOUT CLOSING" in x.get("stdin", "")]
+        eq("...and the waker tells the lead once", len(told), 1)
+        p = cli("resume", "RE1")
+        ok("`resume` succeeds", p.returncode == 0, p.stderr[-400:])
+        eq("...and `waiting` lists it as live, and only there", _crawler_lists(cfg, c),
+           ["live_crawlers"])
+        n = len(calls())
+        drive()
+        eq("...and a waker run while it is live tells nobody", len(calls()), n)
+        pid = _resume_entry(cfg, rec)["pid"]
+        os.kill(pid, 9)
+        for _ in range(50):
+            if not util.pid_alive(pid):
+                break
+            time.sleep(0.1)
+        eq("it exits again: back in exited_crawlers", _crawler_lists(cfg, c),
+           ["exited_crawlers"])
+        drive()
+        told = [x for x in calls() if "EXITED WITHOUT CLOSING" in x.get("stdin", "")]
+        eq("...and the waker tells the lead exactly once more", len(told), 2)
+        ok("...naming resume again", "showrunner resume RE1" in told[-1]["stdin"],
+           told[-1]["stdin"])
+        n = len(calls())
+        drive()
+        eq("a further waker run tells nobody", len(calls()), n)
+    finally:
+        stop()
+
+
+def test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park():
+    group("`reap` never releases the claim of a Crawler that exited on a lapsed watcher park and "
+          "was not resumed, on this boot or another; an ordinary dead claim beside it is released")
+    if not have("git"):
+        skip("the reap-lapsed-park group", "git is not installed")
+        return
+    _host, _scheme, _val = util._boot_parts(boot_token_for_test())
+    other_boot = ("%s:%s:%s" % (_host, _scheme, "0" if _val != "0" else "1") if _scheme == "sec"
+                  else "%s:uuid:00000000-0000-0000-0000-000000000000" % _host)
+    for boot in ("this boot", "another boot"):
+        cfg, rec, cli, stop = _resume_rig("RP3", "watcher park, dead")
+        try:
+            g = new_graph(cfg)
+            g.add("ordinary work", leaf_id="RO3", labels=["backend"])
+            g.claim("RO3", "w", pid=DeadPid().pid, tree=cfg.root)
+            if boot == "another boot":
+                g.db.execute("UPDATE leaves SET claim_boot=? WHERE id IN ('RP3','RO3')",
+                             (other_boot,))
+                g.db.commit()
+            recorded = new_graph(cfg).show("RP3").get("claim_boot")
+            eq("%s: the recorded boot token is %s" % (boot, boot),
+               util.same_boot(recorded, boot_token_for_test()), boot == "this boot")
+            ok("%s: the Crawler is a dead holder on a lapsed park (the case, not a live one)"
+               % boot, _crawler_lists(cfg, rec["crawler"]) == ["exited_crawlers"]
+               and campaign.crawler_watch_lapsed(new_graph(cfg).show("RP3")),
+               _crawler_lists(cfg, rec["crawler"]))
+            actions, _warn = campaign.reap(cfg, new_graph(cfg), apply=False)
+            claims = sorted(a["leaf"] for a in actions if a["kind"] == "claim")
+            eq("%s: a dry run offers the ordinary dead claim, and not the parked one" % boot,
+               claims, ["RO3"])
+            p = cli("reap", "--apply")
+            after = new_graph(cfg)
+            ok("%s: `reap --apply` exits 0" % boot, p.returncode == 0, p.stderr[-400:])
+            eq("%s: ...and the parked Crawler's claim is still held, still parked" % boot,
+               (after.show("RP3").get("status"), after.show("RP3").get("parked")),
+               ("in_progress", 1))
+            eq("%s: ...while the ordinary dead claim WAS released, so reap really acted" % boot,
+               after.show("RO3").get("status"), "open")
+        finally:
+            stop()
+
+def test_spawn_and_resume_work_on_the_br_backend():
+    group("on the br backend `spawn --launch` and `resume` finish after the process starts: br "
+          "records no claim liveness or park, so rebinding and clearing do nothing")
+    if not have("git"):
+        skip("the br spawn/resume group", "git is not installed")
+        return
+    # REPRODUCED: both raised AttributeError ('BrGraph' has no rebind_claim) AFTER the Crawler's
+    # process was already running, so a working dispatch reported a crash.
+    d = tmpdir("fake-br")
+    state = os.path.join(d, "br.json")
+    with open(state, "w") as fh:
+        json.dump({"BR1": {"id": "BR1", "title": "br work", "status": "open",
+                           "labels": ["backend"]}}, fh)
+    br = os.path.join(d, "br")
+    with open(br, "w") as fh:
+        fh.write("#!%s\n" % sys.executable + textwrap.dedent('''
+            import json, sys
+            p = %r
+            s = json.load(open(p))
+            a = sys.argv[1:]
+            if a and a[0] == "--db":
+                a = a[2:]
+            if a[0] == "show":
+                print(json.dumps([s[a[1]]] if a[1] in s else []))
+            elif a[0] in ("list", "ready"):
+                print(json.dumps([v for v in s.values()
+                                  if a[0] == "list" or v["status"] == "open"]))
+            elif a[0] == "update":
+                if "--claim" in a:
+                    s[a[1]]["status"] = "in_progress"
+                if "--status" in a:
+                    s[a[1]]["status"] = a[a.index("--status") + 1]
+                json.dump(s, open(p, "w"))
+            else:
+                sys.stderr.write("fake br: no answer for %%r\\n" %% (a,))
+                sys.exit(1)
+            ''' % state))
+    os.chmod(br, 0o755)
+    claude = os.path.join(d, "claude")
+    with open(claude, "w") as fh:
+        fh.write("#!/bin/sh\necho started\nexec sleep 60\n")
+    os.chmod(claude, 0o755)
+    cfg = make_repo({"graph": {"backend": "br", "db": None, "br_db": None}})
+    with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
+        json.dump({"dispatch": {"claude_bin": claude}}, fh)
+    env = dict(os.environ, PATH=d + os.pathsep + os.environ.get("PATH", ""), NO_COLOR="1")
+    exe = os.path.join(ROOT, "bin", "showrunner")
+
+    def sr(*argv):
+        return subprocess.run([sys.executable, exe] + list(argv), cwd=cfg.root, env=env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    def entry():
+        return (campaign.load(cfg).get("crawlers") or [{}])[-1]
+
+    try:
+        p = sr("spawn", "BR1", "--actor", "me", "--launch")
+        ok("br: `spawn --launch` exits 0 with no traceback",
+           p.returncode == 0 and "Traceback" not in p.stderr, (p.returncode, p.stderr[-600:]))
+        ok("...and the process it started is the Crawler's, alive",
+           entry().get("pid") and util.pid_alive(entry()["pid"]), entry())
+        try:
+            os.kill(int(entry().get("pid")), 9)
+        except (OSError, TypeError, ValueError):
+            pass
+        for _ in range(50):
+            if not util.pid_alive(entry().get("pid") or 0):
+                break
+            time.sleep(0.1)
+        p = sr("resume", "BR1")
+        ok("br: `resume` exits 0 with no traceback, and prints no park it cleared",
+           p.returncode == 0 and "Traceback" not in p.stderr and "unparked" not in p.stdout,
+           (p.returncode, p.stdout[-400:], p.stderr[-600:]))
+        ok("...and the resumed process is alive", util.pid_alive(entry().get("pid") or 0),
+           entry())
+
+        def answer(method):
+            # A RAISE IS RECORDED, never propagated: the group must fail here, not die here.
+            try:
+                return getattr(G.BrGraph(binary="br-not-installed"), method)("BR1", 4242)
+            except Exception as e:  # noqa: BLE001 — any raise is the defect under test
+                return "raised %r" % e
+        eq("br: both no-ops answer None and ask br for nothing (no binary needed)",
+           (answer("rebind_claim"), answer("resume_claim")), (None, None))
+    finally:
+        try:
+            os.kill(int(entry().get("pid")), 9)
+        except (OSError, TypeError, ValueError):
+            pass
+
 def test_a_waker_watches_the_campaigns_its_session_dispatched_into():
     group("cross-root: a session whose hooks run in repo A, dispatching into repo B, is rung by "
           "A's Crawler waker on B's close and block — once, recorded in B")
@@ -33972,7 +34350,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

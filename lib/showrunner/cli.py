@@ -4322,12 +4322,23 @@ def _resume_report(cfg, g, leaf, entry, out, title):
             print("  lock     released %s (STALE, held by %s, pid %s)"
                   % (lock.name, h.get("who"), h.get("pid")))
     if not out["launched"]:
+        if leaf.get("parked"):
+            print('  park     would clear "%s"%s' % (leaf.get("park_reason") or "",
+                                                     G.park_watch_text(leaf.get("park_watch"))))
         print("  command  %s" % " ".join(out["cmd"][:2] + ["<prompt>"] + out["cmd"][3:]))
         return 0
     # NOT GATED ON A RECORDED PID: a claim `spawn` took for a Crawler whose session never
     # entered its tree records none, and the launched process is exactly what it lacks.
+    # THE PARK ENDS HERE, in the same write: the resumed Crawler has the turn, and a park left
+    # behind made it read as parked — stopped — to every surface. Before the first-turn verdict,
+    # so a failed first turn's NEW park is the one that survives.
     if leaf.get("status") == "in_progress":
-        g.rebind_claim(leaf["id"], out["pid"])
+        cleared = g.resume_claim(leaf["id"], out["pid"])
+        if cleared:
+            events.emit(cfg, "leaf.unparked", {"leaf": leaf["id"], "claim_pid": out["pid"],
+                                               "how": "resumed"})
+            print('  unparked cleared the park "%s"%s — the resumed Crawler has the turn'
+                  % (cleared["reason"], G.park_watch_text(cleared["watch"])))
     print("  pid      %s" % out["pid"])
     print("  log      %s" % out["log"])
     return _first_turn_verdict(g, leaf, out, park=leaf.get("status") == "in_progress")

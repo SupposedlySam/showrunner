@@ -570,6 +570,12 @@ showrunner resume <leaf>             # restart a STOPPED Crawler's recorded sess
                                      # process still owns the session. Takes the leaf id OR the
                                      # Crawler's name, and releases the Crawler's own locks whose
                                      # holder is proved dead, naming each
+                                     # A launch ENDS any park on the leaf (plain, watcher or
+                                     # deadline) in the same write as the claim's new pid, prints
+                                     # "unparked cleared the park ..." and emits leaf.unparked
+                                     # (how: resumed). --dry-run clears nothing and says what it
+                                     # would clear; a failed launch keeps the park; a failed first
+                                     # turn parks it again. relaunch does the same
                                      # Keeps the Crawler's recorded funding (below)
 showrunner relaunch <leaf> --funding key --env-file <path>
 showrunner relaunch <leaf> --funding plan
