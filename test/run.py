@@ -7939,6 +7939,65 @@ def _entry_state(cfg, leaf):
     return e.get("state"), e.get("error")
 
 
+def test_mutation_deadline_follows_the_baseline():
+    group("The sweep's deadline comes from the measured baseline, and a baseline that runs out "
+          "of time says so")
+
+    # A FIXED 600s BOUND THE SUITE HAD OUTGROWN timed out on the baseline itself and called it
+    # "no RESULT line". The mutants' bound is now derived from the baseline's measured time,
+    # the baseline gets its own large bound, and the env var overrides both. Exercised with a
+    # fake suite command and short times, never a real sweep.
+    sys.path.insert(0, os.path.join(ROOT, "test"))
+    import mutate as _m
+
+    saved = os.environ.pop("MUTATE_SUITE_DEADLINE", None)
+    try:
+        eq("a mutant gets twice the baseline plus a minute", _m.mutant_deadline(635), 1330)
+        eq("...rounded down from a fractional measurement", _m.mutant_deadline(40.7), 141)
+        eq("...and never less than the floor, so a fast baseline cannot starve a mutant",
+           _m.mutant_deadline(5), _m.MIN_MUTANT_DEADLINE)
+        eq("the floor is two minutes", _m.MIN_MUTANT_DEADLINE, 120)
+        eq("the baseline has its own, much larger bound", _m.baseline_deadline(), 3600)
+        ok("...larger than any mutant bound a 635s baseline produces",
+           _m.baseline_deadline() > _m.mutant_deadline(635))
+        os.environ["MUTATE_SUITE_DEADLINE"] = "1500"
+        eq("MUTATE_SUITE_DEADLINE overrides the mutants' bound", _m.mutant_deadline(635), 1500)
+        eq("...and the baseline's", _m.baseline_deadline(), 1500)
+        os.environ["MUTATE_SUITE_DEADLINE"] = ""
+        eq("an empty MUTATE_SUITE_DEADLINE is no override", _m.baseline_deadline(), 3600)
+    finally:
+        if saved is None:
+            os.environ.pop("MUTATE_SUITE_DEADLINE", None)
+        else:
+            os.environ["MUTATE_SUITE_DEADLINE"] = saved
+
+    def fake(sleep):
+        return [sys.executable, "-c",
+                "import time; time.sleep(%s); print('RESULT: 3 passed, 0 failed')" % sleep]
+
+    p, f, out = _m.run_suite(ROOT, 5, cmd=fake(0))
+    eq("a suite that finishes inside its deadline reports its counts", (p, f), (3, 0))
+    t0 = time.time()
+    p, f, out = _m.run_suite(ROOT, 1, cmd=fake(30))
+    took = time.time() - t0
+    eq("a suite that outlives its deadline gives no counts", (p, f), (None, None))
+    ok("...and is reported HUNG, naming the deadline it ran past",
+       out.startswith("HUNG") and "within 1s" in out, out)
+    ok("...and is stopped at the deadline rather than waited out (%.1fs)" % took, took < 15)
+
+    why = _m.baseline_refusal(out, 3600)
+    ok("a baseline that ran out of time says THAT plainly, with the bound and the override",
+       "BASELINE suite did not finish within 3600s" in why
+       and "MUTATE_SUITE_DEADLINE" in why, why)
+    ok("...and does not blame a missing RESULT line, which would send the reader to fix the "
+       "suite instead of the bound", "RESULT line" not in why, why)
+    p, f, junk = _m.run_suite(ROOT, 5, cmd=[sys.executable, "-c", "print('no counts here')"])
+    eq("a suite that finishes without counts gives none", (p, f), (None, None))
+    ok("...and its refusal is the RESULT-line one, not the timeout one",
+       "RESULT line" in _m.baseline_refusal(junk, 3600)
+       and "did not finish" not in _m.baseline_refusal(junk, 3600))
+
+
 def test_mutation_anchor_refusal():
     group("A mutation that does not apply must not read as a mutation that was tolerated")
 
@@ -34482,6 +34541,7 @@ def main():
                test_launch_binary_and_failed_launch,
                test_a_crawler_that_dies_on_its_first_turn,
                test_mutation_anchor_refusal,
+               test_mutation_deadline_follows_the_baseline,
                test_borrowed_claims_are_marked,
                test_zero_inventory_matches_reality,
                test_negative_text_assertions_flatten,
