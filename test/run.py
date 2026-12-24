@@ -29841,6 +29841,14 @@ def test_harness_drift_never_hides_what_a_crawler_is_doing():
            x["verdict"].startswith("DONE BUT NOT INTEGRATED"), x["verdict"])
         ok("closed, committed, clean, %s: ...and is printed beside 5 folded trees, not folded"
            % h, x["printed"] and not x["f"].get("drift_folded"), x["text"])
+        # COMPANION, a separate surface: the summary count and the JSON agree it was not folded.
+        mine = [j for j in x["json"] if j["crawler"] == x["crawler"]]
+        ok("closed, committed, clean, %s: ...the summary counts only the 5 idle trees, and its "
+           "JSON row says drift_folded false" % h,
+           "6 idle tree(s)" not in x["text"]
+           and (h != "drifted" or "5 idle tree(s) are harness-drifted" in x["text"])
+           and len(mine) == 1 and mine[0].get("drift_folded") is False,
+           (x["text"], [(j["crawler"], j.get("drift_folded")) for j in x["json"]]))
     x = _drift_shape("closed, clean tree, exited", "drifted", extra_idle=5)
     ok("closed, clean, empty, drifted: NOTHING TO INTEGRATE folds with the other idle trees",
        x["verdict"].startswith("NOTHING TO INTEGRATE") and x["f"].get("drift_folded")
@@ -29851,9 +29859,31 @@ def test_harness_drift_never_hides_what_a_crawler_is_doing():
        "questions print beneath its line and nowhere else",
        x["printed"] and not x["f"].get("drift_folded") and "QUESTIONS it decided alone"
        in x["text"], x["text"])
+    # COMPANION, beside 5 folded drifted trees: the summary counts the 5, not the one with
+    # QUESTIONS, and its JSON row says drift_folded false.
+    x = _drift_shape("closed, clean tree, exited, questions", "drifted", extra_idle=5)
+    mine = [j for j in x["json"] if j["crawler"] == x["crawler"]]
+    ok("closed, clean, empty, drifted, with QUESTIONS, beside 5 idle trees: the summary counts "
+       "5, not 6, and its JSON row says drift_folded false",
+       "5 idle tree(s) are harness-drifted" in x["text"] and "6 idle tree(s)" not in x["text"]
+       and len(mine) == 1 and mine[0].get("drift_folded") is False,
+       (x["text"], [(j["crawler"], j.get("drift_folded")) for j in x["json"]]))
     x = _drift_shape("closed, clean tree, exited", "undetermined")
     ok("closed, clean, empty, undetermined: printed -- only drift folds, an unknown harness is "
        "not known harmless", x["printed"] and not x["f"].get("drift_folded"), x["text"])
+    # COMPANION, six closed clean trees whose harness is undetermined (the 5 extra share the
+    # shape's harness): none folds, so there is no summary line, every one is printed, and every
+    # JSON row carries the undetermined note with drift_folded false.
+    x = _drift_shape("closed, clean tree, exited", "undetermined", extra_idle=5)
+    ok("six closed clean trees, harness undetermined: no idle-drift summary, all six printed, "
+       "each JSON row has the undetermined note and drift_folded false",
+       "idle tree(s) are harness-drifted" not in x["text"]
+       and all(c in x["own"] for c in [x["crawler"]] + x["idle"]) and len(x["json"]) == 6
+       and all(j.get("drift_folded") is False
+               and (j.get("harness_note") or "").startswith("harness undetermined")
+               for j in x["json"]),
+       (x["text"], [(j["crawler"], j.get("drift_folded"), j.get("harness_note"))
+                    for j in x["json"]]))
 
     # E: a watcher park whose watcher died is unparked to `waiting`; reconcile must not say PARKED.
     x = _drift_shape("lapsed watcher park, exited", "clean")
