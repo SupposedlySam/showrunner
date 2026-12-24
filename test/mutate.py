@@ -2510,6 +2510,67 @@ TARGETS = [
      "lib/showrunner/graph.py",
      r"(class BrGraph:(?:.|\n)*?    def stale_claims\(self\):\n)",
      "        return []\n    def _neutered_stale_br(self):\n"),
+    # A RESUME THAT LAUNCHED ENDS THE PARK. The first stub is the exact pre-fix behaviour: the
+    # claim rebound to the new process and the park left standing, so a working Crawler read as
+    # parked to `waiting`, `status` and `reconcile`. The `0 and` stubs keep each line parsing and
+    # silence it alone: the printed line, the events.jsonl event, the graph's event, the dry
+    # run's forecast. The order stub clears the park AFTER the first-turn verdict, which erases
+    # the NEW park a failed first turn records.
+    ("a resume that leaves the park standing", "graph.SqliteGraph.resume_claim",
+     "lib/showrunner/graph.py",
+     r"(class SqliteGraph:(?:.|\n)*?    def resume_claim\(self, leaf_id, pid\):\n)",
+     "        return self.rebind_claim(leaf_id, pid) and None\n"
+     "    def _neutered_resume_claim(self, leaf_id, pid):\n"),
+    ("a resume that clears the park without saying so", "cli._resume_report",
+     "lib/showrunner/cli.py",
+     r"(\n\s+)(?=print\('  unparked cleared the park )", "0 and "),
+    ("a resume that clears the park without its event", "cli._resume_report",
+     "lib/showrunner/cli.py",
+     r"(\n\s+)(?=events\.emit\(cfg, \"leaf\.unparked\", \{\"leaf\": leaf\[\"id\"\], \"claim_pid\")",
+     "0 and "),
+    ("a resume that clears the park off the graph's record", "graph.SqliteGraph.resume_claim",
+     "lib/showrunner/graph.py",
+     r"(\n\s+)(?=self\._event\(leaf_id, \"unpark\", \"resumed: )", "0 and "),
+    ("a dry-run resume silent about the park", "cli._resume_report",
+     "lib/showrunner/cli.py",
+     r"(\n\s+)(?=print\('  park     would clear )", "0 and "),
+    ("a resume that clears the first turn's new park", "cli._resume_report",
+     "lib/showrunner/cli.py",
+     r"(\n)(?=    return _first_turn_verdict\(g, leaf, out, park=leaf\.get\(\"status\"\) == \"in_progress\"\))",
+     "    _rc = _first_turn_verdict(g, leaf, out, park=leaf.get(\"status\") == \"in_progress\")\n"
+     "    if leaf.get(\"status\") == \"in_progress\":\n"
+     "        g.resume_claim(leaf[\"id\"], out[\"pid\"])\n"
+     "    return _rc\n"),
+    # br HAS NO CLAIM LIVENESS OR PARK, and both calls come after the process is running; the
+    # stub is the pre-fix state, where the method did not exist. ACCEPTED AS THIN at 2 each,
+    # declared rather than inflated: the one rule is "do not raise", seen once end to end (the
+    # verb exits 0 with no traceback) and once directly (the method answers None), and a no-op
+    # has no third behaviour to assert.
+    ("br: spawn --launch crashing after the launch", "graph.BrGraph.rebind_claim",
+     "lib/showrunner/graph.py",
+     r"(class BrGraph:(?:.|\n)*?    def rebind_claim\(self, leaf_id, pid\):\n)",
+     "        raise AttributeError(\"'BrGraph' object has no attribute 'rebind_claim'\")\n"
+     "    def _neutered_br_rebind(self, leaf_id, pid):\n"),
+    ("br: resume crashing after the launch", "graph.BrGraph.resume_claim",
+     "lib/showrunner/graph.py",
+     r"(class BrGraph:(?:.|\n)*?    def resume_claim\(self, leaf_id, pid\):\n)",
+     "        raise AttributeError(\"'BrGraph' object has no attribute 'resume_claim'\")\n"
+     "    def _neutered_br_resume(self, leaf_id, pid):\n"),
+    # REAP KEEPS A PARKED CLAIM, the lapsed watcher park included. Without the skip, an exited
+    # Crawler on a lapsed park has its claim released by `reap --apply`, so the told-once remedy
+    # (`showrunner resume`) has nothing left to resume.
+    ("reap releasing a parked claim", "graph.SqliteGraph.stale_claims",
+     "lib/showrunner/graph.py",
+     r"(class SqliteGraph:(?:.|\n)*?    def stale_claims\(self\):(?:.|\n)*?            if )(?=leaf\.get\(\"parked\"\):)",
+     "False and "),
+    ("what a park waited on, said as nothing", "graph.park_watch_text",
+     "lib/showrunner/graph.py",
+     r"(def park_watch_text\(watch\):\n)",
+     "    return \"\"\ndef _neutered_park_watch_text(watch):\n"),
+    ("a stored park watcher read as none", "graph.park_watch_text",
+     "lib/showrunner/graph.py",
+     r"(def park_watch_text\(watch\):\n(?:.|\n)*?\"\"\"\n)",
+     "    watch = watch if isinstance(watch, dict) else {}\n"),
     ("stop gate", "gates.stop_gate", "lib/showrunner/gates.py",
      r"(def stop_gate\(cfg, graph, leaf_id=None, tree=None, jobs=None\):\n)",
      "    return True, 'stop OK'\n"

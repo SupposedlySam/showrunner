@@ -719,6 +719,16 @@ name, and releases any lock that Crawler held whose holder is proved dead, namin
 `showrunner resume <leaf> --prompt-file -` says what to tell it, and
 `showrunner resume <leaf> --dry-run` shows the command.
 
+A resume that launches its Crawler ends any park on the leaf, whatever kind it was (plain,
+watcher or deadline): the claim names the new process and the park is cleared in the same write,
+so `waiting`, `status` and `reconcile` read the Crawler as live. It prints one `unparked` line
+naming the reason and watcher it cleared, and writes the same `leaf.unparked` event `unpark`
+does, with `"how": "resumed"`. `relaunch` does the same. A `--dry-run` clears nothing and says
+which park it would clear; a launch that fails leaves the park as it was; a first turn that fails
+parks the leaf again with that failure as the reason. Once the park is gone, a resumed Crawler
+that exits again is an ordinary dead claim, which `reap --apply` releases. On the br backend
+there is no park to clear.
+
 **A Crawler moves between plan and key funding by relaunch.**
 `showrunner relaunch <leaf> --funding key --env-file <path>` and
 `showrunner relaunch <leaf> --funding plan` stop the Crawler's live process with SIGTERM and
