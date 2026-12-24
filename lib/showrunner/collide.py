@@ -493,6 +493,8 @@ def live_conflicts(cfg, leaf, live, files=None, population=None):
     house = boilerplate_paths(cfg, [leaf] + list(live) if population is None else population,
                               files)
     mine = estimate(cfg, leaf, files, house)
+    from . import campaign
+    crawler_leaves = campaign.crawler_leaf_ids(cfg)
     out = []
     for other in live:
         if other["id"] == leaf["id"] or never_integrated(other):
@@ -514,6 +516,9 @@ def live_conflicts(cfg, leaf, live, files=None, population=None):
             "session": other.get("claim_session"),
             "pid": other.get("claim_pid"),
             "parked": bool(other.get("parked")),
+            # The raw column above; this is why that park no longer counts, or "" (one rule:
+            # `campaign.park_lapsed`).
+            "park_lapsed": campaign.park_lapsed(other, crawler_leaves),
             "files": sorted(clash),
             "loose": sorted(loose),
             "shared": sorted(shared),

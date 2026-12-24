@@ -434,7 +434,12 @@ certify against rules the project no longer has. Wherever the verdict is PARKED,
 the harness follows; with no process the harness always follows, and nothing exited is called
 running. A Crawler still running on a parked leaf reads LIVE and names the park with its reason,
 so every Crawler `waiting` lists as parked is printed by name. A watcher park whose watcher is
-gone reads **PARK LAPSED**, and `waiting` does not count it as parked either. Drifted trees whose
+gone reads **PARK LAPSED**, and `waiting` does not count it as parked either. The other surfaces
+follow the same rule: `status` tags such a leaf `lapsed`, not `parked`, with a `park lapsed:` line
+naming the dead watcher (a Crawler that has also exited is tagged `exited`); `plan`'s LIVE CLAIMS and
+the live-overlap refusal say `PARK LAPSED` instead of `PARKED`; and the `in_progress` rows of
+`status --json` and `snapshot` keep `parked` as the raw park column and carry `park_lapsed`, the
+reason, or `""` while the park counts. A lead's own park is not judged by this rule. Drifted trees whose
 verdict asks nothing of you — MERGED — safe to clean up, NOTHING TO INTEGRATE, RETIRED, GONE —
 and with nothing printed beneath them are counted on one summary line instead of listed; every
 other verdict keeps its own line whatever its harness. `reconcile --json` carries `harness`,
@@ -887,7 +892,8 @@ configured model; the CLI's own refusal is the authority on what it supports.
 to `dispatch.first_turn_seconds` (default 5; 0 turns the watch off) for its session.log to grow
 or its process to exit. A session that exits with an `API Error` (or another error marker) in its
 log — a binary too old for the configured model, for one — has the line printed, the leaf parked
-with it as the reason, and the command exits 2. Output means it is producing; nothing within the
+with it as the reason, and the command exits 2. The remedy it prints is `showrunner resume <id>`
+alone, since `resume` ends the park when it launches. Output means it is producing; nothing within the
 bound prints "still running", because a slow start is not a failure, and the caller is never held
 past the bound.
 

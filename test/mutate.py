@@ -80,6 +80,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -2656,7 +2657,7 @@ TARGETS = [
      "None if True else "),
     ("status tags a dead holder exited before parked", "cli.cmd_status",
      "lib/showrunner/cli.py",
-     r"(        tag = )(?=\"exited\" if d else)",
+     r"(        tag = \()(?=\"exited\" if d else)",
      "\"parked\" if leaf.get(\"parked\") else "),
     # EXITED WITHOUT CLOSING (#125). Each producer is witnessed by the exit group's message,
     # ring or status line; each restraint by a case that would tell twice were it gone.
@@ -2922,6 +2923,48 @@ TARGETS = [
      r"(def crawler_watch_lapsed\(leaf\):\n)",
      "    return 'lapsed' if park_watch(leaf) else ''\n"
      "def _neutered_crawler_watch_lapsed(leaf):\n"),
+    # ONE RULE FOR EVERY SURFACE THAT PRINTS A PARK. Never lapsed: `status`, `plan`, the overlap
+    # refusal and the JSON call a live Crawler on a dead watcher parked, and the stop gate
+    # excuses it. Lapsed for every park: a lead's own dead-watcher park is called lapsed too.
+    ("a printed park lapsing", "campaign.park_lapsed", "lib/showrunner/campaign.py",
+     r"(def park_lapsed\(leaf, crawler_leaves\):\n)",
+     "    return ''\ndef _neutered_park_lapsed(leaf, crawler_leaves):\n"),
+    ("a lead's park is never lapsed", "campaign.park_lapsed", "lib/showrunner/campaign.py",
+     r"(def park_lapsed\(leaf, crawler_leaves\):\n)",
+     "    return crawler_watch_lapsed(leaf) if (leaf or {}).get('parked') else ''\n"
+     "def _neutered_park_lapsed(leaf, crawler_leaves):\n"),
+    ("the leaves a Crawler record names", "campaign.crawler_leaf_ids", "lib/showrunner/campaign.py",
+     r"(def crawler_leaf_ids\(cfg\):\n)",
+     "    return set()\ndef _neutered_crawler_leaf_ids(cfg):\n"),
+    # EACH SURFACE ASKS IT. One line each, so a surface that stops asking is caught on its own.
+    ("status: the lapsed tag", "cli.cmd_status", "lib/showrunner/cli.py",
+     r'(        lapsed = )"" if d else campaign\.park_lapsed\(leaf, crawler_leaves\)\n',
+     '""\n'),
+    ("status: the lapse line", "cli.cmd_status", "lib/showrunner/cli.py",
+     r'(        if lapsed:\n)            print\("        park lapsed: %s" % lapsed\)\n',
+     "            pass\n"),
+    ("status/snapshot json: park_lapsed", "cli._in_progress_rows", "lib/showrunner/cli.py",
+     r'(             "park_lapsed": )campaign\.park_lapsed\(x, crawler_leaves\)\}',
+     '""}'),
+    ("plan: PARK LAPSED", "cli.cmd_plan", "lib/showrunner/cli.py",
+     r'(                     )" \(PARK LAPSED\)" if campaign\.park_lapsed\(leaf, crawler_leaves\)\n'
+     r'                     else ',
+     '"" if False else '),
+    ("overlap: the lapse is computed", "collide.live_conflicts", "lib/showrunner/collide.py",
+     r'(            "park_lapsed": )campaign\.park_lapsed\(other, crawler_leaves\),\n',
+     '"",\n'),
+    ("overlap: PARK LAPSED", "cli._live_collision_check", "lib/showrunner/cli.py",
+     r'(                     % \(c\["leaf"\], who, )", PARK LAPSED" if c\.get\("park_lapsed"\)\n'
+     r'                        else ',
+     '"" if False else '),
+    ("stop gate: asks park_lapsed", "gates.stop_gate", "lib/showrunner/gates.py",
+     r'(            why = )campaign\.park_lapsed\(x, crawler_leaves\)\n',
+     '""\n'),
+    ("first turn: resume alone", "cli._first_turn_verdict", "lib/showrunner/cli.py",
+     r'(            eprint\("%sPARKED %s%s — fix what the line above names, then )`showrunner resume %s`\. "\n'
+     r'                   "The worktree is kept\." % \(YEL, leaf\["id"\], OFF, leaf\["id"\]\)\)\n',
+     '`showrunner unpark %s` "\n                   "and `showrunner resume %s`. The worktree is kept."'
+     ' % (YEL, leaf["id"], OFF, leaf["id"], leaf["id"]))\n'),
     # Reading no watcher off any leaf: both gates fall back to the plain-park excuse, so a dead
     # waiter is never noticed.
     ("a parked leaf's recorded watcher (#121)", "campaign.park_watch", "lib/showrunner/campaign.py",
@@ -3731,27 +3774,60 @@ def all_functions():
 # returns the wrong shape can put a caller into a poll that never ends — `settled_state` and
 # `lock run` both wait on something — and without a deadline the sweep stops at that producer
 # forever, which reads to whoever started it as "still running" rather than as a result.
-# Generous on purpose, and still not generous enough everywhere: on a machine shared with other
-# sessions one suite run can take most of ten minutes, and then a mutant that only adds work
-# (an ignored cache) reads HUNG. `MUTATE_SUITE_DEADLINE` (seconds) raises it for such a run.
-SUITE_DEADLINE = int(os.environ.get("MUTATE_SUITE_DEADLINE") or 600)
+#
+# THE MUTANTS' DEADLINE COMES FROM THE BASELINE, measured on this machine minutes earlier, not
+# from a constant: the suite grows, and a fixed bound it outgrows times out on the baseline
+# itself. Twice the baseline plus a minute leaves room for a mutant that only adds work (an
+# ignored cache) on a machine shared with other sessions. The baseline has nothing to measure
+# against, so it gets its own, much larger bound. `MUTATE_SUITE_DEADLINE` (seconds) overrides
+# both.
+SUITE_CMD = [sys.executable, os.path.join("test", "run.py")]
+BASELINE_DEADLINE = 3600
+MIN_MUTANT_DEADLINE = 120
 
 
-def run_suite(cwd):
+def env_deadline():
+    """`MUTATE_SUITE_DEADLINE` as seconds, or None when it is unset or empty."""
+    raw = os.environ.get("MUTATE_SUITE_DEADLINE")
+    return int(raw) if raw else None
+
+
+def baseline_deadline():
+    return env_deadline() or BASELINE_DEADLINE
+
+
+def mutant_deadline(baseline_sec):
+    """Seconds a mutant's suite may run: the override if set, else twice the measured baseline
+    plus a minute, and never under MIN_MUTANT_DEADLINE."""
+    return env_deadline() or max(MIN_MUTANT_DEADLINE, int(baseline_sec * 2) + 60)
+
+
+def run_suite(cwd, deadline, cmd=None):
     try:
-        proc = subprocess.run([sys.executable, os.path.join("test", "run.py")],
-                              cwd=cwd, capture_output=True, text=True, timeout=SUITE_DEADLINE)
+        proc = subprocess.run(cmd or SUITE_CMD, cwd=cwd, capture_output=True, text=True,
+                              timeout=deadline)
     except subprocess.TimeoutExpired:
         # Reported as its own outcome rather than as zero kills. "Nothing noticed" and "nothing
         # finished" are the same number and opposite findings — the second is unscoreable.
         return None, None, ("HUNG — the suite did not finish within %ss under this mutant, so "
                             "no assertion was measured. A stub that makes a caller poll forever "
                             "produces this; fix the stub or give the producer a bounded one."
-                            % SUITE_DEADLINE)
+                            % deadline)
     m = re.search(r"RESULT: (\d+) passed, (\d+) failed", proc.stdout)
     if not m:
         return None, None, proc.stdout[-800:]
     return int(m.group(1)), int(m.group(2)), proc.stdout
+
+
+def baseline_refusal(b_out, deadline):
+    """Why the sweep cannot start from a baseline run that gave no counts. One that ran out of
+    time says THAT, never "no RESULT line": the remedy is a larger bound, not a fix to the
+    suite."""
+    if isinstance(b_out, str) and b_out.startswith("HUNG"):
+        return ("the BASELINE suite did not finish within %ss, so no mutant was run. Set "
+                "MUTATE_SUITE_DEADLINE (seconds) above how long `test/run.py` takes here."
+                % deadline)
+    return "baseline suite did not report a RESULT line; fix that first"
 
 
 def failing(output):
@@ -3903,11 +3979,15 @@ def main():
     base_dir = tempfile.mkdtemp(prefix="mutate-base-")
     shutil.copytree(ROOT, os.path.join(base_dir, "s"), symlinks=True,
                     ignore=shutil.ignore_patterns(".worktrees", "*.db", "scratch"))
-    b_pass, b_fail, b_out = run_suite(os.path.join(base_dir, "s"))
+    b_deadline = baseline_deadline()
+    b_started = time.time()
+    b_pass, b_fail, b_out = run_suite(os.path.join(base_dir, "s"), b_deadline)
+    b_took = time.time() - b_started
     shutil.rmtree(base_dir, ignore_errors=True)
     if b_pass is None:
-        print("baseline suite did not report a RESULT line; fix that first")
+        print(baseline_refusal(b_out, b_deadline))
         return 2
+    deadline = mutant_deadline(b_took)
     baseline_failures = failing(b_out)
     # REFUSE ON A RED BASELINE. This printed "baseline: 357 passed, 1 failed" and swept anyway,
     # and the numbers it produced were wrong in the direction nobody checks: a kill is
@@ -3963,7 +4043,9 @@ def main():
         for c in unaccounted:
             print("  %s" % c)
         return 1
-    print("baseline: %d passed, %d failed\n" % (b_pass, b_fail))
+    print("baseline: %d passed, %d failed in %ds; each mutant's suite may run %ds%s\n"
+          % (b_pass, b_fail, b_took, deadline,
+             " (MUTATE_SUITE_DEADLINE)" if env_deadline() else ""))
     print("%-34s %8s   %s" % ("producer neutered", "killed", "verdict"))
     print("-" * 78)
 
@@ -4027,7 +4109,7 @@ def main():
             continue
         with open(target, "w") as fh:
             fh.write(new)
-        p, f, out = run_suite(tree)
+        p, f, out = run_suite(tree, deadline)
         shutil.rmtree(work, ignore_errors=True)
         if p is None:
             hung = isinstance(out, str) and out.startswith("HUNG")

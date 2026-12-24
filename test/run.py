@@ -7939,6 +7939,65 @@ def _entry_state(cfg, leaf):
     return e.get("state"), e.get("error")
 
 
+def test_mutation_deadline_follows_the_baseline():
+    group("The sweep's deadline comes from the measured baseline, and a baseline that runs out "
+          "of time says so")
+
+    # A FIXED 600s BOUND THE SUITE HAD OUTGROWN timed out on the baseline itself and called it
+    # "no RESULT line". The mutants' bound is now derived from the baseline's measured time,
+    # the baseline gets its own large bound, and the env var overrides both. Exercised with a
+    # fake suite command and short times, never a real sweep.
+    sys.path.insert(0, os.path.join(ROOT, "test"))
+    import mutate as _m
+
+    saved = os.environ.pop("MUTATE_SUITE_DEADLINE", None)
+    try:
+        eq("a mutant gets twice the baseline plus a minute", _m.mutant_deadline(635), 1330)
+        eq("...rounded down from a fractional measurement", _m.mutant_deadline(40.7), 141)
+        eq("...and never less than the floor, so a fast baseline cannot starve a mutant",
+           _m.mutant_deadline(5), _m.MIN_MUTANT_DEADLINE)
+        eq("the floor is two minutes", _m.MIN_MUTANT_DEADLINE, 120)
+        eq("the baseline has its own, much larger bound", _m.baseline_deadline(), 3600)
+        ok("...larger than any mutant bound a 635s baseline produces",
+           _m.baseline_deadline() > _m.mutant_deadline(635))
+        os.environ["MUTATE_SUITE_DEADLINE"] = "1500"
+        eq("MUTATE_SUITE_DEADLINE overrides the mutants' bound", _m.mutant_deadline(635), 1500)
+        eq("...and the baseline's", _m.baseline_deadline(), 1500)
+        os.environ["MUTATE_SUITE_DEADLINE"] = ""
+        eq("an empty MUTATE_SUITE_DEADLINE is no override", _m.baseline_deadline(), 3600)
+    finally:
+        if saved is None:
+            os.environ.pop("MUTATE_SUITE_DEADLINE", None)
+        else:
+            os.environ["MUTATE_SUITE_DEADLINE"] = saved
+
+    def fake(sleep):
+        return [sys.executable, "-c",
+                "import time; time.sleep(%s); print('RESULT: 3 passed, 0 failed')" % sleep]
+
+    p, f, out = _m.run_suite(ROOT, 5, cmd=fake(0))
+    eq("a suite that finishes inside its deadline reports its counts", (p, f), (3, 0))
+    t0 = time.time()
+    p, f, out = _m.run_suite(ROOT, 1, cmd=fake(30))
+    took = time.time() - t0
+    eq("a suite that outlives its deadline gives no counts", (p, f), (None, None))
+    ok("...and is reported HUNG, naming the deadline it ran past",
+       out.startswith("HUNG") and "within 1s" in out, out)
+    ok("...and is stopped at the deadline rather than waited out (%.1fs)" % took, took < 15)
+
+    why = _m.baseline_refusal(out, 3600)
+    ok("a baseline that ran out of time says THAT plainly, with the bound and the override",
+       "BASELINE suite did not finish within 3600s" in why
+       and "MUTATE_SUITE_DEADLINE" in why, why)
+    ok("...and does not blame a missing RESULT line, which would send the reader to fix the "
+       "suite instead of the bound", "RESULT line" not in why, why)
+    p, f, junk = _m.run_suite(ROOT, 5, cmd=[sys.executable, "-c", "print('no counts here')"])
+    eq("a suite that finishes without counts gives none", (p, f), (None, None))
+    ok("...and its refusal is the RESULT-line one, not the timeout one",
+       "RESULT line" in _m.baseline_refusal(junk, 3600)
+       and "did not finish" not in _m.baseline_refusal(junk, 3600))
+
+
 def test_mutation_anchor_refusal():
     group("A mutation that does not apply must not read as a mutation that was tolerated")
 
@@ -31566,15 +31625,26 @@ RESUME_STUBS = {"sleeps": "echo started\nexec sleep 60\n",
                 "dies": 'echo "API Error: 400 this model needs a newer claude CLI"\nexit 1\n'}
 
 
-def _resume_rig(name, park, stub="sleeps"):
+def _resume_rig(name, park, stub="sleeps", live=False):
     """A launched Crawler on `name` whose process has exited, under `park`, with a stub claude
     (`RESUME_STUBS`, or "missing": a path that does not exist, so the launch itself fails).
+    `live=True` gives it a running process instead, recorded with its real start time.
 
     Returns (cfg, rec, cli, stop): `cli(*argv)` runs the real binary in the repo; `stop()` kills
     whatever the rig or a resume started. The claude path is on disk, where the binary reads it.
     """
     from showrunner.util import process_started
-    gone = DeadPid().pid
+    started = []
+    born = "Mon Dec  1 00:00:00 2026"
+    if live:
+        proc = subprocess.Popen(["sleep", "300"])
+        started.append(proc.pid)
+        deadline = time.time() + 5
+        while process_started(proc.pid) is None and time.time() < deadline:
+            time.sleep(0.05)
+        gone, born = proc.pid, process_started(proc.pid)
+    else:
+        gone = DeadPid().pid
     cfg, g, rec, _tp = _crawler_fixture(name, pid=gone)
     d = tmpdir("resume-park")
     claude = os.path.join(d, "claude")
@@ -31585,8 +31655,7 @@ def _resume_rig(name, park, stub="sleeps"):
     with open(os.path.join(cfg.root, ".showrunner", "config.local.json"), "w") as fh:
         json.dump({"dispatch": {"claude_bin": claude}}, fh)
     campaign.set_state(cfg, rec["crawler"], "running", pid=gone, dispatched_at=1,
-                       pid_started="Mon Dec  1 00:00:00 2026")
-    started = []
+                       pid_started=born)
     if park == "plain park":
         g.park(name, "usage limit")
     elif park == "watcher park, alive":
@@ -31751,6 +31820,90 @@ def test_a_resume_that_launched_ends_the_park():
             stop()
 
     # THE br BACKEND: see test_spawn_and_resume_work_on_the_br_backend.
+
+
+def test_status_says_a_live_crawlers_park_lapsed():
+    group("a LIVE Crawler whose watcher park lapsed reads lapsed on `status`, `plan` and the "
+          "overlap refusal, and `park_lapsed` in the JSON of `status` and `snapshot`; every park "
+          "that counts still reads parked, and `parked` stays the raw column")
+    if not have("git"):
+        skip("the lapsed-park status group", "git is not installed")
+        return
+    for park in RESUME_PARKS:
+        lapsed = park == "watcher park, dead"
+        cfg, rec, cli, stop = _resume_rig("SL1", park, live=True)
+        try:
+            new_graph(cfg).add("other work", leaf_id="SL2", labels=["backend"])
+            # Written out here, not through the code's helper: a dead watcher on a Crawler leaf.
+            why = campaign.crawler_watch_lapsed(new_graph(cfg).show("SL1"))
+            eq("%s: the rig's Crawler is alive and its park is %s" % (park, "lapsed" if lapsed
+                                                                       else "counting"),
+               (campaign.live(_resume_entry(cfg, rec)), bool(why)), (True, lapsed))
+            st = cli("status").stdout
+            row = next((ln for ln in st.splitlines() if " SL1 " in ln), "")
+            eq("%s: `status` tags it %s" % (park, "lapsed" if lapsed else "parked"),
+               row.strip().split()[0] if row else "", "lapsed" if lapsed else "parked")
+            ok("%s: %s" % (park, "...with a line saying the park lapsed and why" if lapsed
+                           else "...and says nothing of a lapse"),
+               ("park lapsed: " + why) in st if lapsed else "lapsed" not in st, st)
+            for verb in (("status", "--json"), ("snapshot",)):
+                p = cli(*verb)
+                r = next((x for x in (json.loads(p.stdout).get("in_progress") or [])
+                          if x.get("id") == "SL1"), {}) if p.returncode == 0 else {}
+                eq("%s: `%s` keeps `parked` raw and puts the lapse in `park_lapsed`"
+                   % (park, " ".join(verb)), (r.get("parked"), r.get("park_lapsed")),
+                   (True, why))
+            pl = cli("plan").stdout
+            row = next((ln for ln in pl.splitlines() if "SL1" in ln and "claimed by" in ln), "")
+            ok("%s: `plan`'s LIVE CLAIMS says %s" % (park, "(PARK LAPSED)" if lapsed
+                                                     else "(PARKED)"),
+               row.endswith("(PARK LAPSED)") if lapsed else row.endswith("(PARKED)"), pl)
+            sp = cli("spawn", "SL2")
+            said = sp.stdout + sp.stderr
+            ok("%s: the overlap refusal names the live leaf as %s" % (park, "PARK LAPSED" if lapsed
+                                                                       else "PARKED"),
+               sp.returncode != 0 and (("SL1 (live, claimed by w, PARK LAPSED)" in said) if lapsed
+                                       else ("SL1 (live, claimed by w, PARKED)" in said)),
+               (sp.returncode, said[-800:]))
+        finally:
+            stop()
+
+    # A LEAD'S OWN PARK on a dead watcher is judged by `waiting`, not here: still parked.
+    cfg = make_repo()
+    g = new_graph(cfg)
+    g.add("lead work", leaf_id="SL3", labels=["backend"])
+    g.claim("SL3", "lead", pid=os.getpid(), tree=cfg.root)
+    g.park("SL3", "waiting on CI", watch={"pid": DeadPid().pid, "started": 7})
+    eq("a lead's own park on a dead watcher is never called lapsed",
+       campaign.park_lapsed(g.show("SL3"), campaign.crawler_leaf_ids(cfg)), "")
+    eq("...and an unparked leaf has no lapse", campaign.park_lapsed({"id": "x"}, {"x"}), "")
+
+
+def test_a_failed_first_turn_names_only_resume():
+    group("a failed first turn names `resume` alone, and following it gets the leaf going")
+    if not have("git"):
+        skip("the first-turn remedy group", "git is not installed")
+        return
+    cfg, rec, cli, stop = _resume_rig("FT1", "plain park", stub="dies")
+    try:
+        p = cli("resume", "FT1")
+        eq("the first turn fails and exits 2", p.returncode, 2)
+        ok("...the remedy names `showrunner resume FT1`", "`showrunner resume FT1`" in p.stderr,
+           p.stderr[-600:])
+        ok("...and not `unpark`, which `resume` does itself", "unpark" not in p.stderr,
+           p.stderr[-600:])
+        with open(os.path.join(cfg.root, ".showrunner", "config.local.json")) as fh:
+            claude = json.load(fh)["dispatch"]["claude_bin"]
+        with open(claude, "w") as fh:
+            fh.write("#!/bin/sh\n" + RESUME_STUBS["sleeps"])
+        q = cli("resume", "FT1")
+        leaf = new_graph(cfg).show("FT1")
+        eq("following the advice: `resume` alone launches", q.returncode, 0)
+        eq("...and the leaf is no longer parked", leaf.get("parked"), 0)
+        eq("...and `waiting` lists the Crawler as live", _crawler_lists(cfg, rec["crawler"]),
+           ["live_crawlers"])
+    finally:
+        stop()
 
 
 def test_a_resumed_crawler_that_exits_again_is_told_again():
@@ -34350,7 +34503,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
@@ -34388,6 +34541,7 @@ def main():
                test_launch_binary_and_failed_launch,
                test_a_crawler_that_dies_on_its_first_turn,
                test_mutation_anchor_refusal,
+               test_mutation_deadline_follows_the_baseline,
                test_borrowed_claims_are_marked,
                test_zero_inventory_matches_reality,
                test_negative_text_assertions_flatten,
