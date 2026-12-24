@@ -2347,8 +2347,9 @@ def test_harness_provisioning():
                      if f["harness"] == "drifted" and not (f["alive"] or f["blocked"])]
     for _f in _drifted_idle:
         ok("...while an IDLE drifted tree is graded down rather than shouted, since nothing it "
-           "certifies can refuse anybody: %s" % _f["crawler"],
-           _f["verdict"].startswith("harness drifted (idle)"), _f["verdict"])
+           "certifies can refuse anybody -- the drift follows its verdict: %s" % _f["crawler"],
+           "· harness drifted — " in _f["verdict"]
+           and not _f["verdict"].startswith("HARNESS DRIFTED"), _f["verdict"])
     ok("the drifted-and-live case is not swallowed by the grading — at least one finding still "
        "carries the loud verdict, or the fix would have silenced the class it exists to surface",
        any((f.get("verdict") or "").startswith("HARNESS DRIFTED (LIVE)")
@@ -7837,13 +7838,17 @@ def test_a_crawler_that_dies_on_its_first_turn():
         c = config.load(cfg.root)
         found = {f["leaf"]: f for f in campaign.reconcile(c, G.open_graph(c), base="main")}
         f2, f1 = found.get("F2", {}), found.get("F1", {})
-        ok("a drifted tree whose open leaf's Crawler is DEAD is not the idle-drift verdict",
-           not f2.get("verdict", "").startswith("harness drifted (idle)") and f2.get("dead_holder"),
-           f2)
+        ok("a drifted tree whose open leaf's Crawler is DEAD is not folded into the idle-drift "
+           "summary that calls it harmless",
+           not f2.get("drift_folded") and f2.get("dead_holder")
+           and f2.get("verdict", "").startswith("ABANDONED"), f2)
         ok("...and its dead_holder carries the log's last error line, word for word",
            (f2.get("dead_holder") or {}).get("error") == API, f2)
-        ok("...while a drifted tree whose leaf is PARKED keeps today's idle wording",
-           f1.get("verdict", "").startswith("harness drifted (idle)"), f1)
+        ok("...and a drifted tree whose leaf is PARKED reads PARKED, with the drift beside it "
+           "and its own printed line",
+           f1.get("verdict", "").startswith("PARKED — ")
+           and "· harness drifted — " in f1.get("verdict", "")
+           and not f1.get("drift_folded"), f1)
         # The non-event, paired: an entry with no session.log has no error to report.
         ok("log_error reads the error line from a Crawler's scratch, and None where there is "
            "no log",
@@ -7864,8 +7869,35 @@ def test_a_crawler_that_dies_on_its_first_turn():
         harmless = next((ln for ln in out.splitlines() if "Harmless" in ln), "")
         ok("the printed reconcile does not count the dead Crawler as harmless",
            "me-f2" not in harmless and "EXITED WITHOUT CLOSING — leaf F2" in out, out)
-        ok("...and still summarises the parked one as idle drift — the companion that shows the "
-           "summary line is produced at all", "me-f1" in harmless, out)
+        ok("...and the parked one is printed on its own line as PARKED, not summarised as "
+           "harmless drift", "me-f1" not in harmless and any(
+               ln.startswith("me-f1") and "PARKED — " in ln for ln in out.splitlines()), out)
+        # THE COMPANION: the summary line IS produced on this render path, so "not in the
+        # harmless line" above is not true merely because no such line exists. The same
+        # findings, with the parked one marked foldable, must be summarised -- and the dead
+        # Crawler still kept out.
+        _real_reconcile = campaign.reconcile
+
+        def _folding(*a, **k):
+            out_ = _real_reconcile(*a, **k)
+            for _x in out_:
+                if _x.get("leaf") == "F1":
+                    _x["drift_folded"] = True
+            return out_
+        buf2 = io.StringIO()
+        sys.stdout = buf2
+        os.chdir(cfg.root)
+        campaign.reconcile = _folding
+        try:
+            _cli.cmd_reconcile(_cli.build_parser().parse_args(["reconcile"]))
+        finally:
+            campaign.reconcile = _real_reconcile
+            os.chdir(cwd)
+            sys.stdout = saved_out
+        harmless2 = next((ln for ln in buf2.getvalue().splitlines() if "Harmless" in ln), "")
+        ok("...the companion: a finding marked foldable IS summarised by that printer, and the "
+           "dead Crawler is still kept out of it", "me-f1" in harmless2
+           and "me-f2" not in harmless2, buf2.getvalue())
     finally:
         _harness.check_tree = saved_check
 
@@ -29628,6 +29660,293 @@ def test_a_parked_leaf_whose_crawler_stood_down_reads_parked():
                    if l.startswith("BLOCKED")), o["unparked, exited"])
 
 
+def _drift_shape(state, harness, extra_idle=0):
+    """What reconcile, its printed report, `waiting` and `reap` say about ONE Crawler in `state`
+    whose tree's harness check answers `harness`, beside `extra_idle` closed, clean, exited
+    Crawlers whose trees answer the same.
+
+    The stand-down group's fixture, with the harness check stubbed and nothing else: the park,
+    the stand-down seam, the dead pid and the closed leaf are all real. `state` is a phrase:
+    "parked" / "lapsed watcher park" / "closed" / "unparked" choose the leaf, "stood down" or
+    "blocked" choose what the harness's stop gate reports, "exited" kills the process, "clean
+    tree" leaves the tree without changes and "committed" puts one commit on its branch and "questions" writes a QUESTIONS.md to its scratch.
+    """
+    import showrunner.harness as H
+    import datetime as _dt
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    from showrunner import cli as _cli
+    cfg, g, rec, tp = _crawler_fixture("SD1")
+
+    def dead_pid():
+        p = subprocess.Popen(["true"])
+        p.wait()
+        return p.pid
+
+    # Spawned before the harness exists in the root: spawn refuses a root whose harness does
+    # not answer, and these trees' harness check is stubbed below like the one under test.
+    idle = []
+    for i in range(extra_idle):
+        lid = "IDL%d" % i
+        g.add("idle %d" % i, leaf_id=lid, labels=["backend"])
+        r2 = worktree.spawn(cfg, g.show(lid), actor="w")
+        campaign.record_spawn(cfg, r2, pid=dead_pid(), session="s-idle-%d" % i)
+        g.db.execute("UPDATE leaves SET status='closed' WHERE id=?", (lid,))
+        g.db.commit()
+        idle.append(r2["crawler"])
+    time.sleep(1.1)
+    at = int(time.time())
+    iso = _dt.datetime.fromtimestamp(at).isoformat(timespec="seconds")
+    if "stood down" in state:
+        seam = {"stop_gate": {"blocked": False, "blocks_total": 4, "limit": 3, "attachments": {
+            "showrunner-stop-gate": {"verdict": "stood_down", "consecutive": 4, "at": iso,
+                                     "stood_down": True, "detail": "leaf SD1 is still open"}}}}
+    elif "blocked" in state:
+        seam = {"stop_gate": {"blocked": True, "blocks_total": 1, "limit": 3, "attachments": {
+            "showrunner-stop-gate": {"verdict": "blocked", "at": iso}}}}
+    else:
+        seam = {"stop_gate": {"blocked": False, "blocks_total": 0, "limit": 3,
+                              "attachments": {}}}
+    wt = rec["worktree"] if os.path.isabs(rec["worktree"]) else os.path.join(cfg.root,
+                                                                             rec["worktree"])
+    os.makedirs(os.path.join(cfg.root, ".game_loop"), exist_ok=True)
+    os.makedirs(os.path.join(wt, ".game_loop", "bin"), exist_ok=True)
+    gl = os.path.join(wt, ".game_loop", "bin", "game_loop")
+    with open(gl, "w") as fh:
+        fh.write("#!/bin/sh\nexit 0\n")
+    os.chmod(gl, 0o755)
+    _append_tx(tp, [_tx("text", at - 1)])
+    if "clean tree" in state or "committed" in state:
+        # The provisioned harness file is the tree's only change; a tree whose project ignores
+        # it reads clean, which is the shape the closed idle-drift summary is for.
+        _x = subprocess.run(["git", "-C", wt, "rev-parse", "--git-path", "info/exclude"],
+                            capture_output=True, text=True).stdout.strip()
+        _x = _x if os.path.isabs(_x) else os.path.join(wt, _x)
+        os.makedirs(os.path.dirname(_x), exist_ok=True)
+        with open(_x, "a") as fh:
+            fh.write("\n.game_loop/\n")
+    if "questions" in state:
+        _sc = rec["scratch"] if os.path.isabs(rec["scratch"]) else os.path.join(cfg.root,
+                                                                                rec["scratch"])
+        os.makedirs(_sc, exist_ok=True)
+        with open(os.path.join(_sc, "QUESTIONS.md"), "w") as fh:
+            fh.write("- went with the narrower fix; nobody to ask\n")
+    if "committed" in state:
+        with open(os.path.join(wt, "work.txt"), "w") as fh:
+            fh.write("finished work\n")
+        subprocess.run(["git", "-C", wt, "add", "work.txt"], capture_output=True)
+        subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "work"], capture_output=True)
+
+    if "exited" in state:
+        data = campaign.load(cfg)
+        for e in data["crawlers"]:
+            if e["crawler"] == rec["crawler"]:
+                e["pid"] = dead_pid()
+        campaign.save(cfg, data)
+    if state.startswith("parked"):
+        g.park("SD1", "waiting on review")
+    elif state.startswith("lapsed watcher park"):
+        g.park("SD1", "waiting on my waiter", watch={"pid": dead_pid(), "started": 7})
+    if state.startswith("closed"):
+        g.db.execute("UPDATE leaves SET status='closed' WHERE id='SD1'")
+        g.db.commit()
+    orig_run, orig_check = H.run, H.check_tree
+    H.run = lambda cmd, cwd=None, check=False, timeout=None, env=None: (0, json.dumps(seam), "")
+    H.check_tree = lambda c, w: (harness, "", False)
+    here = os.getcwd()
+    try:
+        found = {x["crawler"]: x for x in campaign.reconcile(cfg, g, record=False)}
+        _w, d = campaign.waiting(cfg, g, record=False)
+        actions, _warn = campaign.reap(cfg, g)
+        os.chdir(cfg.root)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            _cli.main(["reconcile"])
+        jout = io.StringIO()
+        with redirect_stdout(jout), redirect_stderr(io.StringIO()):
+            _cli.main(["reconcile", "--json"])
+    finally:
+        os.chdir(here)
+        H.run, H.check_tree = orig_run, orig_check
+    text = re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue())
+    own = {ln.split()[0] for ln in text.splitlines() if ln[:1].strip() and ln.split()}
+    lists = [k for k in ("live_crawlers", "parked_crawlers", "blocked_crawlers",
+                         "stalled_crawlers", "exited_crawlers")
+             if any(c.get("crawler") == rec["crawler"] for c in d.get(k) or [])]
+    f = found.get(rec["crawler"], {})
+    return {"crawler": rec["crawler"], "verdict": f.get("verdict") or "", "f": f,
+            "printed": rec["crawler"] in own, "own": own, "text": text, "lists": lists,
+            "waiting": d, "idle": idle, "found": found,
+            "json": json.loads(jout.getvalue() or "[]"),
+            "reaped": [a.get("crawler") for a in actions if a.get("kind") == "crawler"]}
+
+
+def test_harness_drift_never_hides_what_a_crawler_is_doing():
+    group("harness drift is a fact beside the verdict: a parked or blocked Crawler reads PARKED "
+          "or BLOCKED whatever its harness, nothing exited is called live, and idle drift on "
+          "closed trees is still one summary line")
+    if not have("git"):
+        skip("the drift-beside-the-verdict group", "git is not installed")
+        return
+    _sd = re.compile(r"still (running|working)|\(LIVE\)|LIVE —")
+
+    # A: a stood-down, exited Crawler with a drifted harness was "HARNESS DRIFTED (LIVE) ... it is
+    # still working". Parked, unparked and on a lapsed watcher park alike.
+    for s, lead in (("parked, stood down, exited", "PARKED"),
+                    ("unparked, stood down, exited", "BLOCKED"),
+                    ("lapsed watcher park, stood down, exited", "BLOCKED")):
+        x = _drift_shape(s, "drifted")
+        ok("%s, drifted: reads %s first, with the drift stated beside it" % (s, lead),
+           x["verdict"].startswith(lead) and "harness drifted" in x["verdict"], x["verdict"])
+        ok("%s, drifted: ...and never calls the exited process live or still working" % s,
+           not _sd.search(x["verdict"]) and "has exited" in x["verdict"], x["verdict"])
+        eq("%s, drifted: `--json` carries the drift as `harness` and `harness_note`" % s,
+           [(j.get("harness"), bool(j.get("harness_note"))) for j in x["json"]
+            if j.get("crawler") == x["crawler"]], [("drifted", True)])
+
+    # B and C: a parked, exited Crawler reads PARKED with its reason, and is printed on its own
+    # line, whether its harness drifted or could not be determined.
+    for h in ("drifted", "undetermined"):
+        for s in ("parked, exited", "parked, stood down, exited"):
+            x = _drift_shape(s, h)
+            ok("%s, %s: reads PARKED with its reason" % (s, h),
+               x["verdict"].startswith("PARKED — waiting on review"), x["verdict"])
+            ok("%s, %s: ...states the harness beside it" % (s, h),
+               ("harness %s" % h) in x["verdict"], x["verdict"])
+            ok("%s, %s: ...and `reconcile` prints it on its own line, as `waiting` lists it"
+               % (s, h), x["printed"] and x["lists"] == ["parked_crawlers"],
+               (x["lists"], x["text"]))
+    x = _drift_shape("unparked, stood down, exited", "undetermined")
+    ok("unparked, stood down, exited, undetermined: reads BLOCKED with the exit, not HARNESS "
+       "UNDETERMINED in its place", x["verdict"].startswith("BLOCKED")
+       and "has exited" in x["verdict"] and "harness undetermined" in x["verdict"], x["verdict"])
+
+    # D: idle drift folded a closed tree whose branch never received a commit -- the verdict
+    # that says the tree is the only copy -- and `reap` keys on that verdict.
+    for h in ("drifted", "undetermined"):
+        x = _drift_shape("closed, exited", h)
+        ok("closed, exited, dirty, %s: NEVER COMMITTED survives the harness fact" % h,
+           x["verdict"].startswith("NEVER COMMITTED"), x["verdict"])
+        ok("closed, exited, dirty, %s: ...it is printed, not folded" % h,
+           x["printed"] and not x["f"].get("drift_folded"), x["text"])
+        ok("closed, exited, dirty, %s: ...and `reap` surfaces its tree" % h,
+           x["crawler"] in x["reaped"], x["reaped"])
+
+    # ONLY A VERDICT THAT ASKS NOTHING OF THE LEAD FOLDS. Finished work that still needs
+    # `integrate` is printed even when its tree is clean, closed and drifted.
+    for h in ("drifted", "undetermined"):
+        x = _drift_shape("closed, committed, exited", h, extra_idle=5)
+        ok("closed, committed, clean, %s: DONE BUT NOT INTEGRATED survives the harness fact" % h,
+           x["verdict"].startswith("DONE BUT NOT INTEGRATED"), x["verdict"])
+        ok("closed, committed, clean, %s: ...and is printed beside 5 folded trees, not folded"
+           % h, x["printed"] and not x["f"].get("drift_folded"), x["text"])
+        # COMPANION, a separate surface: the summary count and the JSON agree it was not folded.
+        mine = [j for j in x["json"] if j["crawler"] == x["crawler"]]
+        ok("closed, committed, clean, %s: ...the summary counts only the 5 idle trees, and its "
+           "JSON row says drift_folded false" % h,
+           "6 idle tree(s)" not in x["text"]
+           and (h != "drifted" or "5 idle tree(s) are harness-drifted" in x["text"])
+           and len(mine) == 1 and mine[0].get("drift_folded") is False,
+           (x["text"], [(j["crawler"], j.get("drift_folded")) for j in x["json"]]))
+    x = _drift_shape("closed, clean tree, exited", "drifted", extra_idle=5)
+    ok("closed, clean, empty, drifted: NOTHING TO INTEGRATE folds with the other idle trees",
+       x["verdict"].startswith("NOTHING TO INTEGRATE") and x["f"].get("drift_folded")
+       and not x["printed"] and "6 idle tree(s) are harness-drifted" in x["text"],
+       (x["verdict"], x["text"]))
+    x = _drift_shape("closed, clean tree, exited, questions", "drifted")
+    ok("closed, clean, empty, drifted, with QUESTIONS it decided alone: printed, because the "
+       "questions print beneath its line and nowhere else",
+       x["printed"] and not x["f"].get("drift_folded") and "QUESTIONS it decided alone"
+       in x["text"], x["text"])
+    # COMPANION, beside 5 folded drifted trees: the summary counts the 5, not the one with
+    # QUESTIONS, and its JSON row says drift_folded false.
+    x = _drift_shape("closed, clean tree, exited, questions", "drifted", extra_idle=5)
+    mine = [j for j in x["json"] if j["crawler"] == x["crawler"]]
+    ok("closed, clean, empty, drifted, with QUESTIONS, beside 5 idle trees: the summary counts "
+       "5, not 6, and its JSON row says drift_folded false",
+       "5 idle tree(s) are harness-drifted" in x["text"] and "6 idle tree(s)" not in x["text"]
+       and len(mine) == 1 and mine[0].get("drift_folded") is False,
+       (x["text"], [(j["crawler"], j.get("drift_folded")) for j in x["json"]]))
+    x = _drift_shape("closed, clean tree, exited", "undetermined")
+    ok("closed, clean, empty, undetermined: printed -- only drift folds, an unknown harness is "
+       "not known harmless", x["printed"] and not x["f"].get("drift_folded"), x["text"])
+    # COMPANION, six closed clean trees whose harness is undetermined (the 5 extra share the
+    # shape's harness): none folds, so there is no summary line, every one is printed, and every
+    # JSON row carries the undetermined note with drift_folded false.
+    x = _drift_shape("closed, clean tree, exited", "undetermined", extra_idle=5)
+    ok("six closed clean trees, harness undetermined: no idle-drift summary, all six printed, "
+       "each JSON row has the undetermined note and drift_folded false",
+       "idle tree(s) are harness-drifted" not in x["text"]
+       and all(c in x["own"] for c in [x["crawler"]] + x["idle"]) and len(x["json"]) == 6
+       and all(j.get("drift_folded") is False
+               and (j.get("harness_note") or "").startswith("harness undetermined")
+               for j in x["json"]),
+       (x["text"], [(j["crawler"], j.get("drift_folded"), j.get("harness_note"))
+                    for j in x["json"]]))
+
+    # E: a watcher park whose watcher died is unparked to `waiting`; reconcile must not say PARKED.
+    x = _drift_shape("lapsed watcher park, exited", "clean")
+    ok("lapsed watcher park, exited: not PARKED, which is what `waiting` concludes too",
+       not x["verdict"].startswith("PARKED") and x["lists"] != ["parked_crawlers"], x)
+    ok("...it says the park lapsed and names the dead watcher",
+       x["verdict"].startswith("PARK LAPSED") and "waiting on nothing" in x["verdict"],
+       x["verdict"])
+
+    # THE TWO VERBS AGREE: every Crawler `waiting` calls parked is printed by name, with more
+    # idle-drifted closed trees than the summary line names.
+    for s in ("parked, exited", "parked, stood down, exited", "parked, stood down, alive",
+              "parked, alive"):
+        x = _drift_shape(s, "drifted", extra_idle=5)
+        ok("%s, drifted: the verdict says its leaf is parked, with the reason" % s,
+           "PARKED — waiting on review" in x["verdict"]
+           or "its leaf is parked — waiting on review" in x["verdict"], x["verdict"])
+        parked = [c["crawler"] for c in x["waiting"].get("parked_crawlers") or []]
+        ok("%s, drifted, beside 5 idle drifted trees: `waiting` lists it as parked" % s,
+           parked == [x["crawler"]], parked)
+        ok("%s: ...and every Crawler `waiting` lists as parked is printed by `reconcile`" % s,
+           parked and all(p in x["own"] for p in parked), x["text"])
+        # THE COMPANION (#66 stays): the clean closed idle-drifted trees are one summary line.
+        ok("%s: ...while the 5 closed idle-drifted trees are one summary line, not five" % s,
+           "5 idle tree(s) are harness-drifted" in x["text"]
+           and not any(i in x["own"] for i in x["idle"]), x["text"])
+        ok("%s: ...each marked `drift_folded` in the JSON, and the parked one not" % s,
+           all(j.get("drift_folded") is (j["crawler"] in x["idle"]) for j in x["json"]),
+           [(j["crawler"], j.get("drift_folded")) for j in x["json"]])
+
+    # THE COMPANION: a LIVE drifted Crawler is as loud as before. The drift leads whenever the
+    # ladder says LIVE or BLOCKED; where it says PARKED, PARKED leads -- the lead has dealt with
+    # that Crawler -- and the drift follows, alive or not. Both prefixes print yellow.
+    for s, also in (("plain live", "LIVE — do not disturb"),
+                    ("unparked, blocked, alive", "BLOCKED — alive"),
+                    ("parked, alive", "LIVE — do not disturb; its leaf is parked — waiting on "
+                                      "review")):
+        x = _drift_shape(s, "drifted")
+        ok("%s, drifted: still leads with HARNESS DRIFTED (LIVE)" % s,
+           x["verdict"].startswith("HARNESS DRIFTED (LIVE)"), x["verdict"])
+        ok("%s, drifted: ...and still states what it is doing (%s)" % (s, also),
+           also in x["verdict"], x["verdict"])
+        ok("%s, drifted: ...and is printed, never folded" % s,
+           x["printed"] and not x["f"].get("drift_folded"), x["text"])
+    x = _drift_shape("parked, stood down, alive", "drifted")
+    ok("parked, stood down, alive, drifted: PARKED leads and the live drift follows it",
+       x["verdict"].startswith("PARKED — waiting on review")
+       and "HARNESS DRIFTED (LIVE)" in x["verdict"] and "still running" in x["verdict"],
+       x["verdict"])
+    ok("parked, stood down, alive, drifted: ...printed, never folded",
+       x["printed"] and not x["f"].get("drift_folded"), x["text"])
+    x = _drift_shape("parked, alive", "clean")
+    eq("parked, alive, clean: LIVE leads and names the parked leaf, as `waiting` lists it",
+       (x["verdict"], x["lists"]),
+       ("LIVE — do not disturb; its leaf is parked — waiting on review", ["parked_crawlers"]))
+    x = _drift_shape("plain live", "undetermined")
+    ok("plain live, undetermined: still leads with HARNESS UNDETERMINED",
+       x["verdict"].startswith("HARNESS UNDETERMINED"), x["verdict"])
+    x = _drift_shape("plain live", "clean")
+    eq("plain live, clean: the verdict is exactly LIVE, with no harness note",
+       (x["verdict"], x["f"].get("harness_note")), ("LIVE — do not disturb", None))
+
+
 # A LOOPING WAKER STOPS ONLY WHEN IT RINGS OR ITS CLOCK PASSES ITS BUDGET. Under a fake clock that
 # stands still, or creeps 10 s at a time toward a week-long budget, a waker that never rings is a
 # suite that never ends: neutering `waker.poll` made the sweep report SUITE HUNG, no measurement,
@@ -33439,7 +33758,7 @@ def test_design_bin_and_brief():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

@@ -157,11 +157,10 @@ in the same order — the ladder *is* the severity:
 
 | verdict | what is true | what to do |
 |:--|:--|:--|
-| **HARNESS DRIFTED** | its rules or harness scripts no longer match the project's | its commit gate owes something else, so anything it certifies means less than it appears. Do not integrate on the strength of its own gate |
-| **HARNESS UNDETERMINED** | cannot tell whether its rules match | same posture, less information |
 | **BLOCKED** | **alive and inert** at a refused turn-end | send it a message in its room. Never wait |
-| **LIVE** | working | do not disturb |
-| **PARKED** | paused at a usage limit, or waiting on its own waiter (`waiting` names its `watcher_pid`); the claim survives on purpose | nothing — `unpark` when the limit resets; a dead watcher shows up as BLOCKED |
+| **LIVE** | working; on a parked leaf it also names the park and its reason | do not disturb |
+| **PARKED** | paused at a usage limit, or waiting on its own waiter (`waiting` names its `watcher_pid`); the claim survives on purpose | nothing — `unpark` when the limit resets |
+| **PARK LAPSED** | parked on its own waiter, and the waiter is gone; `waiting` no longer counts it as parked | unpark it, or re-park on a live waiter |
 | **ABANDONED** | the owner is not alive and the work is not integrated — or the branch never received a commit | `showrunner reap` (dry run) — and read `uncommitted` before anyone proposes deleting a tree |
 | **MERGED** | contained in base | `showrunner reap --apply` to clean up |
 | **DONE BUT NOT INTEGRATED** | leaf closed, branch still standing | `showrunner integrate` |
@@ -169,9 +168,15 @@ in the same order — the ladder *is* the severity:
 | **RETIRED** | leaf closed or refuted and the Crawler is no longer running | nothing. **This is not abandonment** — the close gate demanded a real artifact to get here |
 
 BLOCKED ranks above LIVE: it is alive and doing nothing, and every other signal reads healthy. Its
-line gets a flag of at most four words — `— needs a message` — and **no explanation**. The two
-HARNESS verdicts outrank even BLOCKED: they say the certification is suspect, not that one agent is
-stopped.
+line gets a flag of at most four words — `— needs a message` — and **no explanation**.
+
+The harness is not a rung: a tree whose rules drifted or could not be checked carries a second
+sentence beside its verdict. While the process is alive and the verdict is LIVE or BLOCKED, that
+sentence leads — **HARNESS DRIFTED (LIVE)** or **HARNESS UNDETERMINED** — and the line outranks
+even BLOCKED: the certification is suspect, not just one agent stopped, so do not integrate on the
+strength of its own gate. Otherwise the verdict leads (`… · harness drifted — …`) and you rank by
+the verdict. Drifted trees reading MERGED, NOTHING TO INTEGRATE, RETIRED or GONE, with nothing
+beneath them, are counted on one summary line.
 
 ## 4. Timestamps — where they come from
 

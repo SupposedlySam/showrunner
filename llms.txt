@@ -387,7 +387,8 @@ showrunner integrate --accepts "<phrase>: <reason>"
 # (last result line's terminal_reason: result, else last error line, else "no result line";
 # api_error is "(retryable)") and `showrunner resume <id>`. `waiting --porcelain` lists it
 # under `exited_crawlers` (not waiting), and the Crawler waker posts it once in its room.
-# It is never "harness drifted (idle) ... Harmless" — that is for closed or parked leaves.
+# It is never folded into the "... Harmless" idle-drift summary line: only drifted trees
+# reading MERGED — safe to clean up, NOTHING TO INTEGRATE, RETIRED or GONE are.
 #
 # A LEAF WHOSE ESTIMATE COLLIDES WITH A LIVE CLAIM IS REFUSED (exit 3). The estimate is
 # built from paths the brief names or declares, files carrying symbols it BACKTICKS, and
@@ -2135,6 +2136,18 @@ is ALSO inert so its owner learns the run is stalled. That holds after its harne
 `reconcile` and `waiting` both read it as PARKED, naming the stand-down and whether its process
 is still running or has exited, and `waiting` does not exit 3 for it. A Crawler parked with
 `--watcher-pid` is the exception: it is excused only while its watcher lives (next section).
+
+A tree's harness never replaces that verdict; it is a second sentence beside it. The harness
+leads — `HARNESS DRIFTED (LIVE) — ... · LIVE — do not disturb`, or `HARNESS UNDETERMINED` — only
+while the process is alive and the verdict is LIVE or BLOCKED. A PARKED verdict leads its line
+alive or not, and with no process the harness follows (`... · harness drifted — ...`), so nothing
+exited is called running. A Crawler running on a parked leaf reads `LIVE — do not disturb; its
+leaf is parked — <reason>`; a watcher park whose watcher is gone reads `PARK LAPSED — <why>`. So
+every Crawler in `waiting`'s `parked_crawlers` is printed by name by `reconcile`. The printed
+report counts on one line only findings with `drift_folded` true: drifted, a verdict of MERGED —
+safe to clean up, NOTHING TO INTEGRATE, RETIRED or GONE, and no questions, orphans or uncommitted
+changes beneath it. `reconcile --json` carries `harness`, `harness_note` (the sentence, or null)
+and `drift_folded`.
 
 A park is not always a usage limit: `spawn --launch` parks a leaf whose first turn failed, with
 `first turn failed: <the error>` as its reason. So `waiting` and `reconcile` state the reason the

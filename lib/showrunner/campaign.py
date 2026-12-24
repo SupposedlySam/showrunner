@@ -1139,6 +1139,55 @@ def park_why(reason):
             "no reason recorded — accounted for, not dead, and its claim survives")
 
 
+# THE VERDICTS THAT ASK NOTHING OF THE LEAD, and so may be summarised when only harness drift is
+# left to say about them. An allow-list, so a verdict added later prints by default: finished
+# work awaiting `integrate`, a tree that is the only copy and every alarm stay on their own line.
+DRIFT_FOLDABLE = ("MERGED — safe to clean up", "NOTHING TO INTEGRATE", "RETIRED", "GONE")
+
+_HARNESS_FACT = {
+    # (harness, alive) -> the sentence. Alive means a gate that can still refuse a commit.
+    ("drifted", True): ("HARNESS DRIFTED (LIVE) — this Crawler's rules or its harness scripts "
+                        "no longer match the project's; its commit gate owes something else, "
+                        "and its process is still running"),
+    ("drifted", False): ("harness drifted — its rules or harness scripts no longer match the "
+                         "project's, but no live process means its gate refuses nobody; "
+                         "re-provision on resume"),
+    ("undetermined", True): "HARNESS UNDETERMINED — cannot tell whether its rules match",
+    ("undetermined", False): ("harness undetermined — cannot tell whether its rules match; "
+                              "check before resuming"),
+}
+
+
+def _with_harness_fact(f):
+    """State the harness beside the verdict, never in its place; set `harness_note` and
+    `drift_folded`.
+
+    The drift LEADS only while the process is alive and the ladder said LIVE or BLOCKED: that is
+    a gate still answering a different question than the lead's, which is louder than LIVE.
+    Wherever the ladder said PARKED, PARKED leads -- the lead has already dealt with that
+    Crawler -- and the fact follows, alive or not. With no process the fact always follows.
+
+    `drift_folded` marks a finding the printed report may count instead of listing: drifted,
+    nothing running, and a verdict from DRIFT_FOLDABLE with nothing else on it to read.
+    """
+    note = _HARNESS_FACT.get((f.get("harness"), bool(f.get("alive"))))
+    f["harness_note"] = note
+    # No `alive` test: the ladder gives a live Crawler LIVE, BLOCKED or PARKED, never a
+    # foldable verdict, so the allow-list already excludes it.
+    f["drift_folded"] = bool(
+        f.get("harness") == "drifted"
+        and f["verdict"].startswith(DRIFT_FOLDABLE)
+        and not f.get("orphans") and not f.get("questions")
+        and not f.get("uncommitted") and not f.get("uncommitted_unknown"))
+    if not note:
+        return f
+    if f.get("alive") and f["verdict"].startswith(("LIVE", "BLOCKED")):
+        f["verdict"] = "%s · %s" % (note, f["verdict"])
+    else:
+        f["verdict"] = "%s · %s" % (f["verdict"], note)
+    return f
+
+
 def is_dead_holder(entry, leaf_status, parked):
     """A LAUNCHED Crawler whose leaf is still claimed and open, and whose process is gone.
 
@@ -1868,31 +1917,12 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
         # died, nor that `resume` is the remedy — and when the tree was also harness-drifted it
         # said "harmless", which is the line that let two first-turn deaths sit for hours.
         f["dead_holder"] = _dead_holder(cfg, entry, f, _latest)
-        if f["harness"] == "drifted" and (f["alive"] or f["blocked"]):
-            # Louder than LIVE: this tree's gate is answering a different question than the
-            # orchestrator's, so anything it certifies means less than it appears to.
-            f["verdict"] = ("HARNESS DRIFTED (LIVE) — this Crawler's rules or its harness "
-                            "scripts no longer match the project's; its commit gate owes "
-                            "something else, and it is still working")
-        elif f["harness"] == "drifted" and not f["dead_holder"]:
-            # IDLE DRIFT IS INERT BY CONSTRUCTION (#66). The cost of drift is a refused commit
-            # on finished work — which needs somebody still working in the tree. A closed leaf
-            # with no live holder cannot pay it.
-            #
-            # Reported at the same severity, it trained the reader to skim: measured in one real
-            # campaign, 48 trees carrying a harness, 42 drifted, ZERO live. Forty-two identical
-            # lines is how the one that matters gets scrolled past — the same collapse this repo
-            # refuses in the inert-Crawler gate, where an allow nobody is told about cannot be
-            # told from a check that ran and was content.
-            #
-            # And the count moved the wrong way: re-provisioning the main checkout, which was
-            # the correct action, raised drift from 26 to 42. A reader taking the number as
-            # "how much is wrong" learned the opposite of the truth.
-            f["verdict"] = ("harness drifted (idle) — no live holder, so its gate cannot refuse "
-                            "anybody; re-provision on resume")
-        elif f["harness"] == "undetermined":
-            f["verdict"] = "HARNESS UNDETERMINED — cannot tell whether its rules match"
-        elif f["blocked"] and f["parked"] and not f["park_lapsed"]:
+        # WHAT THE CRAWLER IS DOING IS THE VERDICT; ITS HARNESS IS A SECOND FACT. The ladder
+        # below answers the first question only, and `_with_harness_fact` states the second
+        # beside it once it has answered. A harness rung that REPLACED the verdict hid a parked
+        # Crawler behind "idle" drift, called an exited one "still working", and folded a
+        # never-committed tree into the summary line that `reap` and the reader both skip.
+        if f["blocked"] and f["parked"] and not f["park_lapsed"]:
             # A PARKED LEAF IS ACCOUNTED FOR, refused or not: that is what `park` is for, and
             # `waiting` lists this Crawler as parked. Ranked above BLOCKED so the two verbs say
             # the same thing about it; the refusal is still named, and whether anything is
@@ -1914,9 +1944,19 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
             f["verdict"] = ("BLOCKED — alive but refused at a turn-end and nothing here can "
                             "prompt it; send it a message or it stays inert")
         elif f["alive"]:
-            f["verdict"] = "LIVE — do not disturb"
-        elif f["parked"]:
+            # Parked and still running: LIVE leads, because it protects the tree, and the park
+            # is named, because `waiting` lists this Crawler as parked and the two verbs must
+            # agree on every one of them.
+            f["verdict"] = "LIVE — do not disturb" + (
+                "; its leaf is parked — %s" % ((f.get("park_reason") or "").strip()
+                                               or "no reason recorded")
+                if f["parked"] and not f["park_lapsed"] else "")
+        elif f["parked"] and not f["park_lapsed"]:
             f["verdict"] = "PARKED — %s" % park_why(f.get("park_reason"))
+        elif f["parked"]:
+            # A watcher park whose watcher is gone no longer counts -- `waiting` drops it from
+            # the parked list -- so this report must not call it parked either.
+            f["verdict"] = "PARK LAPSED — %s" % f["park_lapsed"]
         elif f["empty"] and f["leaf_status"] not in ("closed", "refuted"):
             # Contained in base only because it never contributed anything.
             f["verdict"] = "ABANDONED — the branch never received a commit"
@@ -1989,6 +2029,7 @@ def reconcile(cfg, graph, base="HEAD", deep=True, record=True, live_status=True)
             f["verdict"] = "RETIRED — leaf %s and the Crawler is no longer running" % f["leaf_status"]
         else:
             f["verdict"] = "ABANDONED — owner is not alive and the work is not integrated"
+        _with_harness_fact(f)
         findings.append(f)
     # SAVED UNDER `record=False` TOO. That flag keeps the campaign record unwritten; this file
     # is derived local state under scratch, not a record, and `snapshot` -- a `record=False`

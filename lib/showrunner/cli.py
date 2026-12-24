@@ -4504,7 +4504,11 @@ def cmd_reconcile(args):
     # The line stays present as a count, because dropping it entirely would make "no idle drift"
     # and "idle drift not reported" the same output, which is the collapse this repo spends its
     # time removing.
-    idle_drift = [f for f in findings if f["verdict"].startswith("harness drifted (idle)")]
+    #
+    # ONLY WHAT `reconcile` MARKED FOLDABLE: drifted, nothing running, and a verdict that asks
+    # nothing of the lead. A parked Crawler, a tree that is the only copy and finished work
+    # awaiting `integrate` keep their own lines whatever their harness says.
+    idle_drift = [f for f in findings if f.get("drift_folded")]
     if idle_drift:
         findings = [f for f in findings if f not in idle_drift]
         print("%s%d idle tree(s) are harness-drifted%s — no live holder, so no gate of theirs can "
