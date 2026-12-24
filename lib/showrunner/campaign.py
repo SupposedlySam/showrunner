@@ -2685,6 +2685,29 @@ def crawler_watch_lapsed(leaf):
                               "unpark it and carry on, or re-park on a live waiter" % why)
 
 
+def crawler_leaf_ids(cfg):
+    """The leaf ids some Crawler record names. A record that cannot be read names none, so every
+    park reads as one that counts: the answer from before a lapse could be told at all."""
+    try:
+        return {c.get("leaf") for c in load(cfg).get("crawlers") or []}
+    except Exception:                                           # noqa: BLE001
+        return set()
+
+
+def park_lapsed(leaf, crawler_leaves):
+    """Why a parked leaf's park no longer counts, or "" while it does or there is none.
+
+    ONE RULE FOR EVERY SURFACE THAT PRINTS A PARK. A Crawler's watcher park lapses when its
+    watcher dies (`crawler_watch_lapsed`); a lead's own park, which no Crawler record names, is
+    judged by `waiting` against its watcher and deadline, a different question, and is never
+    called lapsed here. `crawler_leaves` is `crawler_leaf_ids(cfg)`, read once by the caller.
+    """
+    leaf = leaf or {}
+    if not leaf.get("parked") or leaf.get("id") not in crawler_leaves:
+        return ""
+    return crawler_watch_lapsed(leaf)
+
+
 # THE FORMS game_loop's `authorize --expires` TAKES, plus epoch seconds, because drops' deadline
 # file holds an epoch. A bare number below EPOCH_FLOOR is refused for the reason authorize refuses
 # one: "2" read as minutes lapses during the call, read as days it silences a week, and nothing

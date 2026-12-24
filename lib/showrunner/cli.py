@@ -1185,6 +1185,15 @@ def crawler_funding(entry):
             "funding_env_file": entry.get("funding_env_file")}
 
 
+def _in_progress_rows(cfg, in_prog):
+    """The `in_progress` rows `status --json` and `snapshot` print. `parked` is the raw column;
+    `park_lapsed` is why that park no longer counts (`campaign.park_lapsed`), or "" while it
+    does or there is none, so a reader of `parked` alone sees what it always saw."""
+    crawler_leaves = campaign.crawler_leaf_ids(cfg)
+    return [{"id": x["id"], "actor": x.get("actor"), "parked": bool(x.get("parked")),
+             "park_lapsed": campaign.park_lapsed(x, crawler_leaves)} for x in in_prog]
+
+
 def _status_json(cfg, ready, in_prog):
     crawlers = []
     for c in campaign.load(cfg).get("crawlers") or []:
@@ -1193,8 +1202,7 @@ def _status_json(cfg, ready, in_prog):
         row.update(crawler_funding(c))
         crawlers.append(row)
     print(json.dumps({"ready": [x["id"] for x in ready],
-                      "in_progress": [{"id": x["id"], "actor": x.get("actor"),
-                                       "parked": bool(x.get("parked"))} for x in in_prog],
+                      "in_progress": _in_progress_rows(cfg, in_prog),
                       "crawlers": crawlers}, indent=2, sort_keys=True))
     return 0
 
@@ -1218,13 +1226,20 @@ def cmd_status(args):
     # what `resume` needs. Only a LAUNCHED Crawler (a recorded pid) can be called dead; a claim
     # nobody dispatched is a different question.
     dead = campaign.dead_holders(cfg, in_prog)
+    crawler_leaves = campaign.crawler_leaf_ids(cfg)
     for leaf in in_prog:
         d = dead.get(leaf["id"])
         # EXITED BEFORE PARKED: only a park that does not count (a dead watcher) can have a dead
-        # holder, and that park accounts for nobody.
-        tag = "exited" if d else ("parked" if leaf.get("parked") else "claimed")
-        print("  %s%s%s %-16s %-9s %s" % (RED if d else YEL, tag, OFF, leaf["id"],
+        # holder, and that park accounts for nobody. A LAPSED park on a Crawler that is still
+        # running is not a park either, so it is not tagged as one; the row still carries the
+        # park, so the line under it says it lapsed and why.
+        lapsed = "" if d else campaign.park_lapsed(leaf, crawler_leaves)
+        tag = ("exited" if d else "lapsed" if lapsed
+               else "parked" if leaf.get("parked") else "claimed")
+        print("  %s%s%s %-16s %-9s %s" % (RED if d or lapsed else YEL, tag, OFF, leaf["id"],
                                           leaf.get("actor") or "?", leaf.get("title", "")[:70]))
+        if lapsed:
+            print("        park lapsed: %s" % lapsed)
         if d:
             # EXITED WITHOUT CLOSING (#125), with how: the CLI's own result line when the log
             # has one, else its last error line, else "no result line".
@@ -3380,9 +3395,12 @@ def cmd_plan(args):
     if live:
         print("%sLIVE CLAIMS%s — %d claimed leaf/leaves are being worked NOW, and the waves "
               "above do not account for them:" % (BOLD, OFF, len(live)))
+        crawler_leaves = campaign.crawler_leaf_ids(cfg)
         for leaf in live:
-            print("  %s%-16s claimed by %s%s%s" % (DIM, leaf["id"], leaf.get("actor") or "?",
-                                                   " (PARKED)" if leaf.get("parked") else "", OFF))
+            print("  %s%-16s claimed by %s%s%s"
+                  % (DIM, leaf["id"], leaf.get("actor") or "?",
+                     " (PARK LAPSED)" if campaign.park_lapsed(leaf, crawler_leaves)
+                     else " (PARKED)" if leaf.get("parked") else "", OFF))
         if caveat:
             eprint("  %s%s%s" % (YEL, caveat, OFF))
     for leaf_id, found in sorted(conflicts.items()):
@@ -3507,7 +3525,8 @@ def _live_collision_check(cfg, g, leaf, despite, rehearsing=False):
     for c in blocking:
         who = c.get("actor") or "?"
         lines.append("  %s (live, claimed by %s%s)%s"
-                     % (c["leaf"], who, ", PARKED" if c["parked"] else "",
+                     % (c["leaf"], who, ", PARK LAPSED" if c.get("park_lapsed")
+                        else ", PARKED" if c["parked"] else "",
                         " — NO estimable blast radius on one side, so it is treated as "
                         "colliding with everything" if c["blind"] else ""))
         for f in c["files"][:8]:
@@ -4248,9 +4267,9 @@ def _first_turn_verdict(g, leaf, out, park=True):
     if park and leaf.get("id"):
         try:
             g.park(leaf["id"], "first turn failed: %s" % first["error"])
-            eprint("%sPARKED %s%s — fix what the line above names, then `showrunner unpark %s` "
-                   "and `showrunner resume %s`. The worktree is kept."
-                   % (YEL, leaf["id"], OFF, leaf["id"], leaf["id"]))
+            # `resume` ends the park itself when it launches, so it is the whole remedy.
+            eprint("%sPARKED %s%s — fix what the line above names, then `showrunner resume %s`. "
+                   "The worktree is kept." % (YEL, leaf["id"], OFF, leaf["id"]))
         except Exception as exc:  # noqa: BLE001
             eprint("%sCOULD NOT PARK %s: %s%s" % (RED, leaf["id"], exc, OFF))
     return 2
@@ -4726,8 +4745,7 @@ def cmd_snapshot(args):
         "follow_up": harness.follow_up(cfg),
         "ready": [{"id": x["id"], "title": x.get("title", ""),
                    "lane": lanes.route(cfg, x)["lane"]} for x in ready],
-        "in_progress": [{"id": x["id"], "actor": x.get("actor"),
-                         "parked": bool(x.get("parked"))} for x in in_prog],
+        "in_progress": _in_progress_rows(cfg, in_prog),
         # MERGE STATE, so a viewer can tell work that landed from work waiting on review without
         # calling `reconcile`, which records. Leaves close and their PRs merge on GitHub with
         # nobody running `integrate`, so the verdict alone calls long-merged work unintegrated.

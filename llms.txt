@@ -380,7 +380,8 @@ showrunner integrate --accepts "<phrase>: <reason>"
 #
 # SPAWN --LAUNCH AND RESUME WATCH THE FIRST TURN for up to dispatch.first_turn_seconds
 # (default 5; 0 = off). Exit with an error marker ("API Error", ...) in the session.log:
-# the line is printed, the leaf parked with it as the reason, exit 2. Output = producing.
+# the line is printed, the leaf parked with it as the reason, exit 2, remedy `showrunner resume
+# <id>` alone (resume ends the park when it launches). Output = producing.
 # Neither within the bound = "still running", exit 0 — a slow start is not a failure.
 #
 # A DEAD HOLDER (leaf in_progress, launched Crawler's process gone) EXITED WITHOUT CLOSING:
@@ -391,7 +392,11 @@ showrunner integrate --accepts "<phrase>: <reason>"
 # A park excuses it only while the park counts: under a watcher park whose watcher is gone it
 # is a dead holder too, its `exited_crawlers` entry carrying the dead watcher in `why` and as
 # `watcher`; `status` then tags it `exited`, and `reconcile` reads PARK LAPSED with the EXITED
-# WITHOUT CLOSING line beneath.
+# WITHOUT CLOSING line beneath. A Crawler still RUNNING under a lapsed watcher park is tagged
+# `lapsed` in `status`, with a `park lapsed: <why>` line; `plan`'s LIVE CLAIMS and the
+# live-overlap refusal say PARK LAPSED; the `in_progress` rows of `status --json` and `snapshot`
+# keep `parked` as the raw column and add `park_lapsed` (the why, or "" while the park counts).
+# One rule, `campaign.park_lapsed`; a lead's own park is never called lapsed by it.
 # It is never folded into the "... Harmless" idle-drift summary line: only drifted trees
 # reading MERGED — safe to clean up, NOTHING TO INTEGRATE, RETIRED or GONE are.
 #

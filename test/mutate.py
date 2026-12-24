@@ -2656,7 +2656,7 @@ TARGETS = [
      "None if True else "),
     ("status tags a dead holder exited before parked", "cli.cmd_status",
      "lib/showrunner/cli.py",
-     r"(        tag = )(?=\"exited\" if d else)",
+     r"(        tag = \()(?=\"exited\" if d else)",
      "\"parked\" if leaf.get(\"parked\") else "),
     # EXITED WITHOUT CLOSING (#125). Each producer is witnessed by the exit group's message,
     # ring or status line; each restraint by a case that would tell twice were it gone.
@@ -2922,6 +2922,48 @@ TARGETS = [
      r"(def crawler_watch_lapsed\(leaf\):\n)",
      "    return 'lapsed' if park_watch(leaf) else ''\n"
      "def _neutered_crawler_watch_lapsed(leaf):\n"),
+    # ONE RULE FOR EVERY SURFACE THAT PRINTS A PARK. Never lapsed: `status`, `plan`, the overlap
+    # refusal and the JSON call a live Crawler on a dead watcher parked, and the stop gate
+    # excuses it. Lapsed for every park: a lead's own dead-watcher park is called lapsed too.
+    ("a printed park lapsing", "campaign.park_lapsed", "lib/showrunner/campaign.py",
+     r"(def park_lapsed\(leaf, crawler_leaves\):\n)",
+     "    return ''\ndef _neutered_park_lapsed(leaf, crawler_leaves):\n"),
+    ("a lead's park is never lapsed", "campaign.park_lapsed", "lib/showrunner/campaign.py",
+     r"(def park_lapsed\(leaf, crawler_leaves\):\n)",
+     "    return crawler_watch_lapsed(leaf) if (leaf or {}).get('parked') else ''\n"
+     "def _neutered_park_lapsed(leaf, crawler_leaves):\n"),
+    ("the leaves a Crawler record names", "campaign.crawler_leaf_ids", "lib/showrunner/campaign.py",
+     r"(def crawler_leaf_ids\(cfg\):\n)",
+     "    return set()\ndef _neutered_crawler_leaf_ids(cfg):\n"),
+    # EACH SURFACE ASKS IT. One line each, so a surface that stops asking is caught on its own.
+    ("status: the lapsed tag", "cli.cmd_status", "lib/showrunner/cli.py",
+     r'(        lapsed = )"" if d else campaign\.park_lapsed\(leaf, crawler_leaves\)\n',
+     '""\n'),
+    ("status: the lapse line", "cli.cmd_status", "lib/showrunner/cli.py",
+     r'(        if lapsed:\n)            print\("        park lapsed: %s" % lapsed\)\n',
+     "            pass\n"),
+    ("status/snapshot json: park_lapsed", "cli._in_progress_rows", "lib/showrunner/cli.py",
+     r'(             "park_lapsed": )campaign\.park_lapsed\(x, crawler_leaves\)\}',
+     '""}'),
+    ("plan: PARK LAPSED", "cli.cmd_plan", "lib/showrunner/cli.py",
+     r'(                     )" \(PARK LAPSED\)" if campaign\.park_lapsed\(leaf, crawler_leaves\)\n'
+     r'                     else ',
+     '"" if False else '),
+    ("overlap: the lapse is computed", "collide.live_conflicts", "lib/showrunner/collide.py",
+     r'(            "park_lapsed": )campaign\.park_lapsed\(other, crawler_leaves\),\n',
+     '"",\n'),
+    ("overlap: PARK LAPSED", "cli._live_collision_check", "lib/showrunner/cli.py",
+     r'(                     % \(c\["leaf"\], who, )", PARK LAPSED" if c\.get\("park_lapsed"\)\n'
+     r'                        else ',
+     '"" if False else '),
+    ("stop gate: asks park_lapsed", "gates.stop_gate", "lib/showrunner/gates.py",
+     r'(            why = )campaign\.park_lapsed\(x, crawler_leaves\)\n',
+     '""\n'),
+    ("first turn: resume alone", "cli._first_turn_verdict", "lib/showrunner/cli.py",
+     r'(            eprint\("%sPARKED %s%s — fix what the line above names, then )`showrunner resume %s`\. "\n'
+     r'                   "The worktree is kept\." % \(YEL, leaf\["id"\], OFF, leaf\["id"\]\)\)\n',
+     '`showrunner unpark %s` "\n                   "and `showrunner resume %s`. The worktree is kept."'
+     ' % (YEL, leaf["id"], OFF, leaf["id"], leaf["id"]))\n'),
     # Reading no watcher off any leaf: both gates fall back to the plain-park excuse, so a dead
     # waiter is never noticed.
     ("a parked leaf's recorded watcher (#121)", "campaign.park_watch", "lib/showrunner/campaign.py",

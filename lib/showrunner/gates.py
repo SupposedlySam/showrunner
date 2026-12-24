@@ -306,15 +306,11 @@ def stop_gate(cfg, graph, leaf_id=None, tree=None, jobs=None):
     lapsed = {}
     if any(x.get("parked") and x.get("park_watch") for x in open_leaves):
         from . import campaign
-        try:
-            crawler_leaves = {c.get("leaf") for c in campaign.load(cfg).get("crawlers") or []}
-        except Exception:                                       # noqa: BLE001
-            crawler_leaves = set()
+        crawler_leaves = campaign.crawler_leaf_ids(cfg)
         for x in open_leaves:
-            if x.get("parked") and x["id"] in crawler_leaves:
-                why = campaign.crawler_watch_lapsed(x)
-                if why:
-                    lapsed[x["id"]] = why
+            why = campaign.park_lapsed(x, crawler_leaves)
+            if why:
+                lapsed[x["id"]] = why
     parked = [x for x in open_leaves if x.get("parked") and x["id"] not in lapsed]
     claimed = [x for x in open_leaves if not x.get("parked") or x["id"] in lapsed]
 
