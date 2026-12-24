@@ -1220,7 +1220,9 @@ def cmd_status(args):
     dead = campaign.dead_holders(cfg, in_prog)
     for leaf in in_prog:
         d = dead.get(leaf["id"])
-        tag = "parked" if leaf.get("parked") else ("exited" if d else "claimed")
+        # EXITED BEFORE PARKED: only a park that does not count (a dead watcher) can have a dead
+        # holder, and that park accounts for nobody.
+        tag = "exited" if d else ("parked" if leaf.get("parked") else "claimed")
         print("  %s%s%s %-16s %-9s %s" % (RED if d else YEL, tag, OFF, leaf["id"],
                                           leaf.get("actor") or "?", leaf.get("title", "")[:70]))
         if d:

@@ -1188,14 +1188,18 @@ def _with_harness_fact(f):
     return f
 
 
-def is_dead_holder(entry, leaf_status, parked):
+def is_dead_holder(entry, leaf_status, parked, park_lapsed):
     """A LAUNCHED Crawler whose leaf is still claimed and open, and whose process is gone.
 
     Launched means a recorded pid: a Crawler spawned without --launch never had a process to
-    lose. Parked is excluded — a park is a deliberate pause and the claim survives on purpose.
+    lose. A park that COUNTS is excluded — a deliberate pause, and the claim survives on purpose.
+    A watcher park whose watcher is gone (`park_lapsed`, from `crawler_watch_lapsed`) does not
+    count, so it accounts for nobody: an exited Crawler under it is a dead holder like any other.
+    `park_lapsed` is required, so no caller can get the old "every park excludes" by omission.
     Finished and retired entries are excluded: their leaf closing is what ended them.
     """
-    return bool(entry.get("pid") and leaf_status == "in_progress" and not parked
+    return bool(entry.get("pid") and leaf_status == "in_progress"
+                and not (parked and not park_lapsed)
                 and entry.get("state") not in ("finished", "retired") and not live(entry))
 
 
@@ -1209,7 +1213,8 @@ def dead_holders(cfg, leaves):
     out = {}
     for leaf in leaves:
         e = latest.get(leaf["id"])
-        if e and is_dead_holder(e, leaf.get("status"), leaf.get("parked")):
+        if e and is_dead_holder(e, leaf.get("status"), leaf.get("parked"),
+                                crawler_watch_lapsed(leaf) if leaf.get("parked") else ""):
             out[leaf["id"]] = {"crawler": e.get("crawler"), "pid": e.get("pid"),
                                "error": _dispatch.log_error(cfg, e),
                                "ended": _dispatch.exit_result(cfg, e)}
@@ -1224,10 +1229,11 @@ def exit_key(entry):
 
 def _dead_holder(cfg, entry, f, latest):
     """A DEAD HOLDER (#125): the latest Crawler on its leaf, launched, its process gone, its
-    leaf still in_progress and not parked, and NOT a stand-down — that one is reported as
+    leaf still in_progress and not under a park that counts, and NOT a stand-down — that one is reported as
     blocked. {error, ended, summary, remedy, key} or None. One log read, for dead holders only."""
     if (latest.get(entry.get("leaf")) is not entry or f.get("blocked")
-            or not is_dead_holder(entry, f.get("leaf_status"), f.get("parked"))):
+            or not is_dead_holder(entry, f.get("leaf_status"), f.get("parked"),
+                                  f.get("park_lapsed") or "")):
         return None
     from . import dispatch as _dispatch
     ended = _dispatch.exit_result(cfg, entry)
@@ -2911,9 +2917,13 @@ def waiting(cfg, graph, base="HEAD", record=True):
             # EXITED WITHOUT CLOSING (#125): not waiting — nothing is left to wait on — and not
             # blocked, since no harness refused it. Listed so the waker, which reads only this
             # classification, can tell the lead; the verdict above does not change.
+            # A LAPSED WATCHER PARK lands here too: it accounts for nobody, so the dead watcher
+            # is named beside how the Crawler ended, and carried as the blocked entry carries it.
             _d = f["dead_holder"]
             exited.append({"crawler": f["crawler"], "leaf": f["leaf"], "pid": f.get("pid"),
-                           "key": _d["key"], "ended": _d["ended"], "why": _d["summary"],
+                           "key": _d["key"], "ended": _d["ended"],
+                           "why": _d["summary"] + ("; " + lapsed if lapsed else ""),
+                           "watcher": watch if lapsed else None,
                            "remedy": _d["remedy"]})
 
     # A LEAF THE LEAD CLAIMED AND PARKED ITSELF (#114): no Crawler record names it, so the loop

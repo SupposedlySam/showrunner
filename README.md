@@ -890,7 +890,10 @@ with plain-text output it is the log's last error line, and with neither it says
 line". An `api_error`, or a plain `API Error:` line, is called retryable. `reconcile` prints an
 EXITED WITHOUT CLOSING line under the tree's verdict with the same reason and remedy, and a dead
 holder is never folded into the harmless-drift summary line. The Crawler waker tells you, once
-per exit (see below).
+per exit (see below). A park excuses a dead holder only while the park counts: a watcher park
+whose watcher is gone accounts for nobody, so a Crawler that exited under one is reported EXITED
+WITHOUT CLOSING by `status`, `reconcile` and `waiting`, which names the dead watcher beside how the
+run ended.
 
 **Config is four layers, and only the middle one ships.** Each is overlaid on the one above:
 
@@ -1757,8 +1760,10 @@ on an outside event. It starts the waiter in the background, runs `showrunner pa
 --reason "..." --watcher-pid <the waiter's pid>`, ends its turn, and runs `showrunner unpark
 <leaf>` when the waiter wakes it. While that pid and start time are alive, `waiting` lists the
 Crawler under `parked_crawlers` with its `watcher_pid`, and neither the inert-Crawler gate nor its
-own `stop-gate` refuses. Once the waiter exits, the park no longer excuses it: it is listed as
-BLOCKED with the dead watcher named, and its own turn-end is refused. `park` refuses the Crawler's
+own `stop-gate` refuses. Once the waiter exits, the park no longer excuses it: a Crawler still
+running is listed as BLOCKED with the dead watcher named, and its own turn-end is refused; one
+whose process has exited too, without a stand-down, is listed as EXITED WITHOUT CLOSING, with the
+dead watcher named and `showrunner resume <leaf>` as the remedy. `park` refuses the Crawler's
 own claim pid and the calling session's pid. It also refuses `--until` on a Crawler's leaf, because
 a Crawler waits on a process it started, not on a deadline it declares. A Crawler park without a
 watcher is a usage-limit pause and is excused as before.
