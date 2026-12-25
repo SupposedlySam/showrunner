@@ -10807,6 +10807,74 @@ def test_stop_hook_heartbeat():
        "blocking-earlier-hook reading as a candidate",
        "does not establish WHY" in out and "candidate" in out, out[-400:])
 
+    # THE NEWEST IS TAKEN OVER REGISTERED STOP HOOKS ONLY. github-waker.sh stamps
+    # `github-waker-start` when a session starts, which is not a turn end; a resumed session
+    # with no turn end yet must not make every Stop hook read as unreached. Measured shape:
+    # three Stop hooks at 09:47, the session-start stamp at 11:27, all three warned 100m behind.
+    with open(settings, "w") as fh:
+        json.dump({"hooks": {"Stop": [{"hooks": [
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/alpha-gate.sh'},
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/beta-gate.sh'},
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/gamma-gate.sh'}]}]}}, fh)
+
+    def stamp(rows):
+        with open(hb, "w") as fh:
+            for h, ts in rows:
+                fh.write(json.dumps({"hook": h, "ts": ts}) + "\n")
+
+    T = t - 6000
+    stamp([("alpha-gate", T), ("beta-gate", T), ("gamma-gate", T),
+           ("github-waker-start", T + 6000)])
+    out = doctor()
+    ok("a session-start stamp 100m after three Stop hooks stamped together warns about none "
+       "of them — a session start is not a turn end", "BEHIND the newest" not in out, out[-600:])
+    ok("...and all three still read as in step with each other",
+       out.count("in step with the others") == 3, out[-600:])
+
+    # THE COMPANION: the filter must not also hide a real straggler. Its gap is to its
+    # siblings (480m), not to the session start (580m).
+    stamp([("alpha-gate", T - 8 * 3600), ("beta-gate", T), ("gamma-gate", T),
+           ("github-waker-start", T + 6000)])
+    out = doctor()
+    behind = [l for l in out.splitlines() if "BEHIND the newest" in l]
+    eq("with a session-start stamp present, the one hook 8h behind its siblings is still the "
+       "only one warned about", [("alpha-gate" in l) for l in behind], [True])
+    ok("...by the gap to its siblings (480m), not to the session start (580m)",
+       behind and "480m BEHIND" in behind[0], behind)
+
+    # A hook no longer registered stamped last: it is nobody's sibling.
+    stamp([("alpha-gate", T), ("beta-gate", T), ("gamma-gate", T),
+           ("retired-gate", T + 6000)])
+    out = doctor()
+    ok("a newer stamp from a hook that is not registered warns about nobody",
+       "BEHIND the newest" not in out and out.count("in step with the others") == 3,
+       out[-600:])
+
+    # ONE THAT RAN, NOTHING TO COMPARE IT WITH. "in step with the others" would then be a
+    # relation nobody measured.
+    with open(settings, "w") as fh:
+        json.dump({"hooks": {"Stop": [{"hooks": [
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/alpha-gate.sh'}]}]}}, fh)
+    stamp([("alpha-gate", t - 60), ("github-waker-start", t)])
+    out = doctor()
+    line = [l for l in out.splitlines() if "`alpha-gate`" in l]
+    ok("with one registered Stop hook, its line does not claim it is in step with 'others'",
+       line and "others" not in line[0], line)
+    ok("...says it ran and that there is no other Stop hook to compare it with, at level ok",
+       line and "stamped an invocation" in line[0] and "no other Stop hook" in line[0]
+       and "ok" in line[0], line)
+    with open(settings, "w") as fh:
+        json.dump({"hooks": {"Stop": [{"hooks": [
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/alpha-gate.sh'},
+            {"command": '"$CLAUDE_PROJECT_DIR"/.showrunner/hooks/beta-gate.sh'}]}]}}, fh)
+    stamp([("alpha-gate", t - 60)])
+    out = doctor()
+    line = [l for l in out.splitlines() if "`alpha-gate`" in l]
+    ok("with two registered and only one ever stamped, the stamped one does not claim 'others' "
+       "either", line and "others" not in line[0] and "no other Stop hook" in line[0], line)
+    ok("...while the one that never stamped is still reported as such",
+       "`beta-gate` has NEVER stamped" in out, out[-600:])
+
     # AND THE SUITE MUST NOT BE ABLE TO FORGE THE REPO'S OWN READING. This is the positive
     # control for the redirect above: run the real gate the way the other tests do, then prove
     # the checkout's own heartbeat did not grow. Without it, the redirect is a line of setup
