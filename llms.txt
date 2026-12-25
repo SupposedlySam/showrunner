@@ -1641,13 +1641,17 @@ redirects writer and reader alike.
 
 ```
 ok    Stop hook `future-tense-gate` stamped an invocation 3m ago, in step with the others
+ok    Stop hook `solo-gate` stamped an invocation 3m ago — no other Stop hook has stamped to compare it with
 warn  Stop hook `alpha-gate` last ran 8h ago, 480m BEHIND the newest Stop hook invocation
 warn  Stop hook `beta-gate` has NEVER stamped an invocation  (cannot tell which)
 ```
 
 showrunner does not schedule turn-ends and cannot know when one happened, so any age threshold
-would be invented. The newest stamp across all Stop hooks is a proxy for the last turn-end that
-reached anything; a hook far behind that was registered and not reached. **It does not assert a
+would be invented. The newest stamp across the **registered** Stop hooks is a proxy for the last
+turn-end that reached anything; a hook far behind that was registered and not reached. Other names
+in the file never set the newest: `github-waker-start` is stamped at session start, which is not a
+turn end, and a hook no longer registered is nobody's sibling. When only one registered Stop hook
+has stamped, there is nothing to compare it with, and the line says that instead of "in step". **It does not assert a
 cause** — a stamp proves a gate did not run, not why. An earlier blocking hook in the Stop array
 is offered as a candidate, not a diagnosis.
 

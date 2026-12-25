@@ -269,6 +269,24 @@ def _check_appendable(path):
         raise PermissionError(13, "Permission denied", probe)
 
 
+def _stop_hook_stamps(stamps, expected):
+    """The heartbeat stamps doctor compares: registered Stop hooks that have stamped. A session
+    start (`github-waker-start`) or a hook no longer registered stamps the same file and is not
+    a turn end, so it never sets the newest."""
+    return {n: stamps[n] for n in expected if stamps.get(n)}
+
+
+def _stop_hook_ok_line(name, ago, siblings):
+    """The ok line for a Stop hook that stamped. `siblings` is how many registered Stop hooks
+    have stamped, this one included; below two there is nothing to be in step WITH."""
+    if siblings < 2:
+        return ("Stop hook `%s` stamped an invocation %s ago — evidence it RAN, not that it is "
+                "registered. There is no other Stop hook that has stamped to compare it with."
+                % (name, ago))
+    return ("Stop hook `%s` stamped an invocation %s ago, in step with the others — evidence "
+            "it RAN, not that it is registered." % (name, ago))
+
+
 def cmd_doctor(args):
     # LINE BUFFERED, so a slow or killed doctor still shows every section it got through (#136).
     # Into a pipe stdout is block-buffered: one reported doctor hung in a size probe, was killed
@@ -856,9 +874,13 @@ def cmd_doctor(args):
     # checks are facts about a FILE and about the PAST, and none is a fact about this turn.
     #
     # THE RELATION IS BETWEEN THE HOOKS, not against a tolerance somebody invents. The NEWEST
-    # stamp across all of them is a proxy for the last turn-end that reached anything; a hook
-    # whose own newest stamp sits far behind that was registered and not reached. That question
-    # is answerable without knowing when turns happen, which showrunner does not schedule.
+    # stamp across the REGISTERED Stop hooks is a proxy for the last turn-end that reached
+    # anything; a hook whose own newest stamp sits far behind that was registered and not
+    # reached. That question is answerable without knowing when turns happen, which showrunner
+    # does not schedule. Other names in the file never set the newest: `github-waker-start` is
+    # stamped at session start, which is not a turn end, and a hook no longer registered is
+    # nobody's sibling. With only one registered hook stamped there is nothing to compare, and
+    # the line says so instead of calling it in step.
     #
     # ONE RESOLVER FOR READER AND WRITER: `lostring.heartbeat_path`, which is the path the
     # shims stamp — `$SHOWRUNNER_HEARTBEAT`, else the repo root's `.showrunner/`, never the
@@ -899,7 +921,8 @@ def cmd_doctor(args):
         print("  %s no Stop hook of showrunner's own is registered, so there is nothing here to "
               "have run or not run." % (GRN + "ok   " + OFF))
     else:
-        _newest = max(_stamps.values()) if _stamps else 0
+        _ran = _stop_hook_stamps(_stamps, _expected)
+        _newest = max(_ran.values()) if _ran else 0
         for _name in sorted(_expected):
             _t = _stamps.get(_name, 0)
             if not _t:
@@ -921,9 +944,8 @@ def cmd_doctor(args):
                       "Stop array is one candidate."
                       % (YEL + "warn " + OFF, _name, _ago, _behind // 60))
             else:
-                print("  %s Stop hook `%s` stamped an invocation %s ago, in step with the "
-                      "others — evidence it RAN, not that it is registered."
-                      % (GRN + "ok   " + OFF, _name, _ago))
+                print("  %s %s" % (GRN + "ok   " + OFF,
+                                   _stop_hook_ok_line(_name, _ago, len(_ran))))
 
     # THE WORKTREE GUARD'S WIRING. Not "does the verb work" — the suite answers that — but
     # "would it ever run". The guard fails OPEN by design, so nothing at runtime can be loud

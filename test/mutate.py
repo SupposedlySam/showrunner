@@ -1413,6 +1413,18 @@ TARGETS = [
      "lib/showrunner/lostring.py", r"(def heartbeat_path\(cfg\):\n)",
      "    return os.path.join(cfg.state_dir, \"hook-heartbeat.jsonl\")\n"
      "def _neutered_heartbeat_path(cfg):\n"),
+    # Every stamp counting is the reported fault: a session-start stamp sets the newest and
+    # every Stop hook reads as BEHIND it until a turn ends.
+    ("the stamps doctor compares Stop hooks against", "cli._stop_hook_stamps",
+     "lib/showrunner/cli.py", r"(def _stop_hook_stamps\(stamps, expected\):\n)",
+     "    return {n: t for n, t in stamps.items() if t}\n"
+     "def _neutered_stop_hook_stamps(stamps, expected):\n"),
+    # Always "in step with the others" claims a relation nobody measured when only one ran.
+    ("the ok line for a Stop hook that stamped", "cli._stop_hook_ok_line",
+     "lib/showrunner/cli.py", r"(def _stop_hook_ok_line\(name, ago, siblings\):\n)",
+     "    return ('Stop hook `%s` stamped an invocation %s ago, in step with the others'\n"
+     "            % (name, ago))\n"
+     "def _neutered_stop_hook_ok_line(name, ago, siblings):\n"),
     ("every leaf key in a config layer", "cli._flatten_leaves", "lib/showrunner/cli.py",
      r"(def _flatten_leaves\(data, prefix=\"\"\):\n)",
      "    return {}\ndef _neutered_flatten(data, prefix=\"\"):\n"),
