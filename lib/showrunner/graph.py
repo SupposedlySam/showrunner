@@ -27,7 +27,8 @@ import sqlite3
 import time
 import urllib.parse
 
-from .util import (Refused, boot_token, caller_session, caller_tree, die, eprint, now,
+from .util import (Refused, boot_token, caller_session, caller_tree, die, eprint, is_resolved,
+                   now,
                    pid_alive, pid_readable, run, same_session, session_pid,
                    same_boot, slug, transcript_activity)
 
@@ -160,7 +161,7 @@ def _claim_pid():
     pid, basis = session_pid()
     # ONLY THE STRONG BASIS. `ppid-fallback` can be the very shell that is about to exit, which
     # is the defect wearing a different hat.
-    return pid if basis == "ancestor-claude" else None
+    return pid if is_resolved(basis) else None
 
 
 def _caller_is_claimant(tree, session):

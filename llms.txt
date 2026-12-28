@@ -872,6 +872,29 @@ second session opens the directory and starts editing. A lease's holder is a liv
 answer comes from walking an ancestry, which can land on a weaker fact. Read it: a lease resting
 on `ppid-fallback` is worth less than one resting on `ancestor-claude`.
 
+The walk takes the NEAREST session process of either harness: `claude` gives `ancestor-claude`,
+a Codex process gives `ancestor-codex`, and a Codex `app-server` gives
+`ancestor-codex-app-server`. A Codex process is matched by name (`codex`, the legacy
+`codex-<arch>-…` binaries, the standalone `codex-app-server`), never by prefix, so Codex's own
+helpers (`codex-linux-sandbox`, `codex-exec-server`, …) are passed over. An app-server is told
+apart by its standalone name or by `app-server` in the subcommand position of its argv; a prompt
+that contains the word does not count. All three are "resolved", and one predicate,
+`util.is_resolved`, says so for every caller: a lease, a seat, a leaf claim, a re-seat after a
+reload and the Stop gate's jobs hint all treat a Codex basis exactly as a Claude one. `util.run`
+reports a program it cannot start (exec denied, no execute bit) as exit 126 with the reason,
+never an exception. Where `ps` cannot run, the walk reads each process through libproc on macOS:
+parent, short name, program path and argv (KERN_PROCARGS2). The short name is the file's, so a
+Claude is also matched by path (`claude.exe`, `.../claude/versions/<n>`), and a Codex whose argv
+cannot be read takes the app-server basis, the weaker claim.
+
+An app-server hosts many threads, so its pid proves only that the Codex app is running, not that
+the holder's thread is open. A lease resting on it stays HELD after that thread closes, until the
+app exits, so the `enter` prompt, `guard`'s denial and `lease status` say so on that basis and
+print the lock directory to remove once the reader knows the thread is gone. Inside a Linux PID
+namespace (Codex runs commands under `bwrap --unshare-pid`) no process outside the sandbox can be
+seen, so nothing above it resolves and a seat or lease recorded from outside reads STALE from
+inside.
+
 It does **not** stop a human in an editor, a shell script or a `git checkout` — only Claude Code
 sessions consult it. And it protects the *tree*: two sessions in different trees still share the
 git common dir, the lock root, the graph and the campaign record.
@@ -1340,6 +1363,26 @@ walking the process ancestry — `util.session_pid`, with a `basis` separating "
 that cannot be resolved is REFUSED rather than recorded, following `lease`: a claim with no
 liveness is not a weaker claim, it is a lock nothing can ever reclaim.
 
+**An agent's dead-on-arrival claim is refused too.** When a harness names the session
+(`CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID` or `CODEX_THREAD_ID` is set) and no session process
+resolves, the only pid left is the calling shell's own, which exits with the command. `role claim`
+without `--pid` then takes nothing, exits 1, and says how to find the session's process and pass
+it with `--pid`; inside a PID namespace it says to claim from outside the sandbox instead, and when
+it cannot tell, it prints both as conditions. Where `ps` itself is refused (Codex's macOS seatbelt
+sandbox answers "operation not permitted: ps") and libproc reads nothing either (any platform but
+macOS), the refusal quotes what `ps` said and says to claim outside the sandbox, without pointing
+at `ps`; under the seatbelt (`CODEX_SANDBOX=seatbelt`) it also names `role claim ROLE --pid
+$PPID`, typed directly in the command, whose parent is the codex process. A person's terminal sets
+none of those names, so
+there the claim is still taken on the fallback pid, with a NOTE that it reads STALE once that pid
+exits. A claim resting on a Codex app-server prints a NOTE naming `role release`, because the seat
+stays HELD after the thread closes; under SRCode, whose `SRCODE_AGENT_SESSION` names the session
+and which ends the thread with its process, the NOTE is not printed.
+
+`role release` with no `--pid` gives the seat back when the caller's session id is the holder's,
+even where the walk cannot reach the recorded pid (a sandbox, or a claim made with `--pid`). An
+empty session id matches nothing, so a different or unnamed session still needs `--force`.
+
 **A WINDOW RELOAD DOES NOT COST THE SEAT.** Reloading a VS Code window restarts the extension
 host under a new pid, so the recorded holder is dead, `locks` correctly reports STALE, and the
 resolver skips it — correct, and useless, because the same logical session comes back and cannot
@@ -1357,13 +1400,17 @@ unidentified session inherit any unidentified seat. That rule is one function, `
 by every comparison — seats, lease ownership, lease release, mapped seats. A **different** session inherits nothing, no
 matter how dead the pid — the discriminator is the session, not that something died.
 
-**The session id is DISCOVERED, not demanded.** `role claim` reads `SHOWRUNNER_SESSION` first,
-then the harness's own `CLAUDE_CODE_SESSION_ID`, so a seat claimed the obvious way — no flag —
-already carries what the re-seat needs. A plain claim that recorded `""` would never match, and
-requiring `--session` would defeat a mechanism whose whole point is that nobody should have to
-think about it. The SessionStart hook reads `session_id` from its payload for
-the same reason, falling back to those variables; an empty or unparseable payload costs the
-session id and nothing else.
+**The session id is DISCOVERED, not demanded.** `role claim` reads `SHOWRUNNER_SESSION` first, then
+the harness's own `CLAUDE_CODE_SESSION_ID` (and `CLAUDE_SESSION_ID`), and Codex's `CODEX_THREAD_ID`
+last, so a seat claimed the obvious way — no flag — already carries what the re-seat needs.
+`CODEX_THREAD_ID` is read only when the nearest session process is not a Claude: a Claude started
+inside Codex inherits the thread's id, and without its own variable it records `""` rather than take
+the Codex thread's seat. `CODEX_SESSION_ID` is never read; it is the root thread's id, shared by
+every subagent thread, so it cannot tell two threads apart. A plain claim that recorded `""` would
+never match, and requiring `--session` would defeat a mechanism whose whole point is that nobody
+should have to think about it. The SessionStart hook reads `session_id` from its payload for the
+same reason, falling back to those variables; an empty or unparseable payload costs the session id
+and nothing else.
 
 `role roster` exists so that state can be seen: a dead claim is otherwise visible only by calling
 `roles.roster()` from Python, and a state nothing surfaces is a state nobody debugs.

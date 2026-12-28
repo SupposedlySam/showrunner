@@ -673,15 +673,187 @@ def transcript_activity(tree, session):
             "why": ""}
 
 
-SESSION_PROCESS = "claude"
-# The one basis that proves a resolved session process. Named because a caller
-# checking "did this actually resolve?" must not spell it a second time.
-RESOLVED_BASIS = "ancestor-claude"
+CLAUDE_BASIS = "ancestor-claude"
+CODEX_BASIS = "ancestor-codex"
+# A Codex app-server hosts many threads in one process (and the TUI starts one by default), so
+# its pid proves only that the app is running, not that this session's thread is still open.
+# Recorded under its own name so every reader can say that where it stands.
+CODEX_APP_SERVER_BASIS = "ancestor-codex-app-server"
+# The bases that name a session process found in the ancestry. Every "did it resolve?" asks
+# `is_resolved`, never a literal, so a new session kind is added here and nowhere else.
+RESOLVED_BASES = (CLAUDE_BASIS, CODEX_BASIS, CODEX_APP_SERVER_BASIS)
 MAX_ANCESTRY = 12
+# Exact names only. `codex-<arch>...` is the legacy npm and release-tarball binary (and its Linux
+# 15-character truncation); every other `codex-*` name is a one-command helper (the Linux
+# sandbox, the exec server, the code-mode host), and taking one of those for the session would
+# record a pid that dies with the command.
+_CODEX_NAME = re.compile(r"^codex(?:-app-server|-(?:x86_64|aarch64|arm64)(?:-.*)?)?$")
+# Global options of `codex` that take no value. After any other option the next word may be
+# its value, which is why the subcommand is found by position and not by token.
+_CODEX_FLAGS = {"--full-auto", "--oss", "--search", "--yolo", "--no-alt-screen",
+                "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"}
+
+
+def is_resolved(basis):
+    """True when `basis` names a session process found in the ancestry."""
+    return basis in RESOLVED_BASES
+
+
+def _codex_subcommand_is_app_server(args):
+    """True when `args` (a `ps -o args=` row) runs the `app-server` subcommand.
+
+    `ps` loses quoting, so `codex exec "fix the app-server"` carries an `app-server` word in
+    its prompt. Only the subcommand position counts: the first word after the global options
+    and their values. A word right after an option might be its value or the subcommand, so
+    `app-server` there counts and any other word is passed over. Ambiguity resolves toward the
+    app-server, whose basis is the weaker claim."""
+    words = (args or "").split()[1:]
+    after_option = False
+    for w in words:
+        if w.startswith("-"):
+            after_option = "=" not in w and w not in _CODEX_FLAGS
+            continue
+        if w == "app-server":
+            return True
+        if after_option:
+            after_option = False
+            continue
+        return False
+    return False
+
+
+def _is_claude_path(path):
+    """A native Claude install keeps each version as a file named for its version number
+    (`.../claude/versions/<n>`), so its file name alone says nothing."""
+    parts = (path or "").replace(os.sep, "/").split("/")
+    return len(parts) >= 3 and parts[-2] == "versions" and parts[-3] == "claude"
+
+
+def session_basis(comm, args=None, paths=()):
+    """The basis a process named `comm` gives, or None when it is not a session process.
+
+    `args` is the process's `ps -o args=` row, or a callable returning it; it is read only for
+    a Codex match, because only there does argv decide anything. None (argv unreadable) gives
+    the app-server basis, the weaker claim. `paths` are more names for the same process (the
+    kernel's short name, the program's path), matched like `comm`: a Claude that is not
+    recognized would let the walk step past it to an outer Codex, the wrong session."""
+    names = [os.path.basename((n or "").strip()) for n in (comm,) + tuple(paths)]
+    if (any(n.startswith("claude") for n in names)
+            or any(_is_claude_path(p) for p in (comm,) + tuple(paths))):
+        return CLAUDE_BASIS
+    codex = [n for n in names if _CODEX_NAME.match(n)]
+    if not codex:
+        return None
+    if "codex-app-server" in codex:
+        return CODEX_APP_SERVER_BASIS
+    row = args() if callable(args) else args
+    if row is None:
+        return CODEX_APP_SERVER_BASIS
+    return CODEX_APP_SERVER_BASIS if _codex_subcommand_is_app_server(row) else CODEX_BASIS
+
+
+def _ps_args(pid):
+    """The `ps -o args=` row of `pid`, or None when it cannot be read (`session_basis` then
+    takes the weaker app-server basis, as the libproc path does)."""
+    rc, out, _ = run(["ps", "-o", "args=", "-p", str(pid)])
+    return (out.strip() or None) if rc == 0 else None
+
+
+def _procargs(pid):
+    """argv of `pid` through sysctl KERN_PROCARGS2 (macOS), or None when it cannot be read."""
+    try:
+        import ctypes
+        import struct
+        libc = ctypes.CDLL(None, use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))     # CTL_KERN, KERN_PROCARGS2, pid
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = struct.unpack_from("<i", raw, 0)[0]
+        rest = raw[4:]
+        rest = rest[rest.index(b"\0"):].lstrip(b"\0")     # past the exec path and its padding
+        argv = [a.decode("utf-8", "replace") for a in rest.split(b"\0")[:argc]]
+        return argv if argc > 0 and len(argv) == argc else None
+    except Exception:
+        return None
+
+
+def _libproc_row(pid):
+    """(ppid, comm, path, argv-or-None) for `pid` through macOS libproc, or None.
+
+    The walk's second way to read a process, for when `ps` cannot run (Codex's macOS seatbelt
+    sandbox refuses it). `comm` here is the kernel's short name of the program FILE, not argv0
+    as `ps` prints it, so the program's path and its argv0 are read as well. Any failure means
+    "could not read", never an exception."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import struct
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(136)                  # struct proc_bsdinfo
+        if lib.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), buf, 136) != 136:
+            return None                                         # 3 = PROC_PIDTBSDINFO
+        raw = buf.raw
+        ppid = struct.unpack_from("<I", raw, 16)[0]             # pbi_ppid
+        comm = raw[48:64].split(b"\0")[0].decode("utf-8", "replace")   # pbi_comm
+        pbuf = ctypes.create_string_buffer(4096)
+        path = (pbuf.value.decode("utf-8", "replace")
+                if lib.proc_pidpath(int(pid), pbuf, 4096) > 0 else "")
+    except Exception:
+        return None
+    return ppid, comm, path, _procargs(pid)
+
+
+def in_pid_namespace(status_path="/proc/self/status"):
+    """True inside a nested PID namespace (Linux bwrap's `--unshare-pid`), False when proved
+    not, None when it cannot tell (macOS, or no /proc). Inside one, `ps` and `kill -0` see only
+    the namespace, so no session process outside it can be found or proved alive."""
+    if status_path == "/proc/self/status" and not sys.platform.startswith("linux"):
+        return False        # PID namespaces are a Linux feature; nothing else has them
+    try:
+        with open(status_path) as f:
+            for line in f:
+                if line.startswith("NSpid:"):
+                    return len(line.split()[1:]) > 1
+    except OSError:
+        return None
+    return None
+
+
+def ps_refusal():
+    """"" when `ps` runs here, else the last line it printed. A sandbox can refuse `ps` itself
+    (Codex's macOS seatbelt sandbox answers "operation not permitted: ps"), and then the walk
+    reads no row at all: not the same finding as a walk that ran and found no session process,
+    and the way out it needs is different."""
+    rc, out, err = run(["ps", "-o", "pid=", "-p", str(os.getpid())])
+    if rc == 0 and out.strip():
+        return ""
+    said = (err or out or "").strip().splitlines()
+    return said[-1].strip() if said else "ps exited %d and printed nothing" % rc
+
+
+# The names a HARNESS sets for its session, as opposed to `SHOWRUNNER_SESSION`, which a person
+# may export in their own terminal. A harness name means an agent ran this command.
+HARNESS_SESSION_VARS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID")
+
+
+def agent_session_env():
+    """True when a harness names this session (one of `HARNESS_SESSION_VARS` is set)."""
+    return any(os.environ.get(v) for v in HARNESS_SESSION_VARS)
 
 
 def session_pid(start=None):
-    """The Claude Code process this call sits under. Returns (pid, basis).
+    """The agent session process this call sits under. Returns (pid, basis).
+
+    The NEAREST session process of either kind wins: a `claude` (`ancestor-claude`) or a Codex
+    binary (`ancestor-codex`, or `ancestor-codex-app-server` for a shared app-server);
+    `session_basis` holds the names. A Claude started inside Codex resolves to the Claude, and
+    a Codex started inside Claude to the Codex.
 
     WL-01 settled that no PID reaches a hook. The spec says so verbatim and game_loop — hooks
     on every event, and the consumer that would simply be using such a field if it existed —
@@ -697,22 +869,28 @@ def session_pid(start=None):
     arriving one layer up.
 
     What this does NOT establish: that the process found is *this* session rather than another
-    `claude` in the same ancestry. Nothing observed suggests that shape and nothing here would
-    detect it, which is why a lease records the session id beside the pid — the pid answers
+    in the same ancestry, nor, for a Codex app-server, that this session's thread is still
+    open. Nothing here would detect either, which is why a lease records the session id beside the pid — the pid answers
     "alive?", the session id answers "who?", and neither is asked to do the other's job.
     """
     pid = int(start or os.getpid())
     first_parent = None
     for _ in range(MAX_ANCESTRY):
         rc, out, _ = run(["ps", "-o", "ppid=,comm=", "-p", str(pid)])
-        if rc != 0 or not out.strip():
-            break
-        parts = out.strip().split(None, 1)
-        if len(parts) != 2:
-            break
-        ppid, comm = parts[0].strip(), os.path.basename(parts[1].strip())
-        if comm.startswith(SESSION_PROCESS):
-            return pid, RESOLVED_BASIS
+        parts = out.strip().split(None, 1) if rc == 0 else []
+        if len(parts) == 2:
+            ppid, comm = parts[0].strip(), parts[1].strip()
+            basis = session_basis(comm, lambda p=pid: _ps_args(p))
+        else:
+            # `ps` gave no row: read the same facts through libproc where it exists.
+            row = _libproc_row(pid)
+            if not row:
+                break
+            ppid, kcomm, path, argv = str(row[0]), row[1], row[2], row[3]
+            basis = session_basis(argv[0] if argv else kcomm,
+                                  " ".join(argv) if argv else None, paths=(kcomm, path))
+        if basis:
+            return pid, basis
         if first_parent is None:
             first_parent = ppid
         if ppid in ("0", "1"):
@@ -806,6 +984,12 @@ def run(cmd, cwd=None, check=False, timeout=None, env=None, input=None):
         )
     except FileNotFoundError as exc:
         return 127, "", "command not found: %s" % (exc.filename or cmd)
+    except OSError as exc:
+        # Any other refusal to START the program, reported the same way: a sandbox that denies
+        # exec (Codex's macOS seatbelt refuses `ps`) raises PermissionError, and a file without
+        # its execute bit does too.
+        return 126, "", "cannot start %s: %s" % (
+            cmd if isinstance(cmd, str) else (cmd[0] if cmd else cmd), exc.strerror or exc)
     except subprocess.TimeoutExpired:
         # 124, which is what `timeout(1)` returns, so a caller reading the code gets the same
         # answer it would from the shell. Distinct from 127 on purpose: "it never started" and
@@ -861,10 +1045,18 @@ def caller_session():
     ORDER IS EXPLICIT-FIRST. `SHOWRUNNER_SESSION` is showrunner's own override and stays ahead of
     the harness's variable, so a caller that sets it deliberately is never second-guessed.
     """
-    return (os.environ.get("SHOWRUNNER_SESSION")
-            or os.environ.get("CLAUDE_CODE_SESSION_ID")
-            or os.environ.get("CLAUDE_SESSION_ID")
-            or "")
+    named = (os.environ.get("SHOWRUNNER_SESSION")
+             or os.environ.get("CLAUDE_CODE_SESSION_ID")
+             or os.environ.get("CLAUDE_SESSION_ID"))
+    if named:
+        return named
+    thread = os.environ.get("CODEX_THREAD_ID")
+    # LAST, and only when the nearest session process is not a Claude: a Claude started inside
+    # Codex inherits the Codex thread's id and must not take it for its own. `CODEX_SESSION_ID`
+    # is never read: it is the root thread's id, shared by every subagent thread.
+    if thread and session_pid()[1] != CLAUDE_BASIS:
+        return thread
+    return ""
 
 
 def same_session(a, b):
