@@ -34762,6 +34762,20 @@ def test_a_codex_session_holds_its_seat_across_shells():
        "role claim owner --pid $PPID" in e5, e5)
     eq("...and nothing is claimed", _seat_rows(o4), [])
 
+    # A `ps` THAT READS THE ROW BUT NOT THE ARGV: an argv that cannot be read is not an argv
+    # without the app-server, so the claim takes the weaker app-server basis.
+    halfps = tmpdir("ps-no-args")
+    with open(os.path.join(halfps, "ps"), "w") as fh:
+        fh.write('#!/bin/sh\ncase "$*" in *args=*) exit 1;; esac\nexec /bin/ps "$@"\n')
+    os.chmod(os.path.join(halfps, "ps"), 0o755)
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "half"]],
+                      env=dict(t1, PATH=halfps + os.pathsep + os.environ.get("PATH", "")),
+                      cwd=cfg.root)
+    ok("where ps gives the row but not the argv, a codex claim takes the app-server basis",
+       r["outs"][0][0] == 0 and "ancestor-codex-app-server" in r["outs"][0][1]
+       and ("pid %s " % r["pids"][0]) in r["outs"][0][1], (r["pids"], r["outs"][0]))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
     # A WALK THAT READS NO ROW AT ALL (ps refused and no libproc: any platform but macOS),
     # under an agent, is the agent refusal, not the generic one, so its remedy is printed.
     orig_walk, keep_thread = R.session_pid, os.environ.get("CODEX_THREAD_ID")

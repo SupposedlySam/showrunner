@@ -200,19 +200,20 @@ checkout — so `doctor` names which arrangement you are in, and warns when you 
 fact, and nothing consulted that record when a second session opened the directory and started
 editing. So a lease's holder is a **live process**, and `pid_basis` records how that pid was
 learned, because a hook is handed no PID and the answer comes from walking an ancestry: a lease
-resting on `ppid-fallback` is worth less than one resting on `ancestor-claude` or on a Codex
-process (`ancestor-codex`). The walk takes the nearest session process of either harness, matches
-Codex by exact name so its `codex-*` helpers are passed over, and `util.is_resolved` is the one
-predicate every caller asks. Where a sandbox cannot start `ps` (Codex's macOS seatbelt), the
-walk reads the same facts through libproc, and matches the program's path as well as its name,
-because the kernel's short name is the file's (`claude.exe`, or a version number under
-`claude/versions/`): a Claude it failed to recognize would hand the seat to an outer Codex. A Codex app-server (`ancestor-codex-app-server`) hosts many threads,
-so a lease on it outlives the holder's thread; the prompt, the denial and `lease status` say that
-its pid proves only that the app is running, and name the lock directory to remove. `enter` never
-blocks — a SessionStart hook cannot — so `enter` is where the prompt lives and `guard` is where the
-enforcement lives. It denies on exactly one condition: HELD by a different live session. FREE,
-STALE and UNREADABLE all allow, and none is an oversight — a stale holder is proved dead, and an
-unreadable one cannot be adjudicated, so refusing on it would wedge a tree on a partial write.
+resting on `ppid-fallback` is worth less than one resting on `ancestor-claude` or on a Codex process
+(`ancestor-codex`). The walk takes the nearest session process of either harness, matches Codex by
+exact name so its `codex-*` helpers are passed over, and `util.is_resolved` is the one predicate
+every caller asks. Where a sandbox cannot start `ps` (Codex's macOS seatbelt), the walk reads the
+same facts through libproc, and matches the program's path as well as its name, because the kernel's
+short name is the file's (`claude.exe`, or a version number under `claude/versions/`): a Claude it
+failed to recognize would hand the seat to an outer Codex. A Codex app-server
+(`ancestor-codex-app-server`) hosts many threads, so a lease on it outlives the holder's thread; the
+prompt, the denial and `lease status` say that its pid proves only that the app is running, and name
+the lock directory to remove. `enter` never blocks — a SessionStart hook cannot — so `enter` is
+where the prompt lives and `guard` is where the enforcement lives. It denies on exactly one
+condition: HELD by a different live session. FREE, STALE and UNREADABLE all allow, and none is an
+oversight — a stale holder is proved dead, and an unreadable one cannot be adjudicated, so refusing
+on it would wedge a tree on a partial write.
 
 The general lesson stands unchanged: **isolation has to be reasoned about per-resource, not granted
 wholesale by the worktree** — and the per-resource answers legitimately differ, since a harness may

@@ -753,8 +753,10 @@ def session_basis(comm, args=None, paths=()):
 
 
 def _ps_args(pid):
+    """The `ps -o args=` row of `pid`, or None when it cannot be read (`session_basis` then
+    takes the weaker app-server basis, as the libproc path does)."""
     rc, out, _ = run(["ps", "-o", "args=", "-p", str(pid)])
-    return out.strip() if rc == 0 else ""
+    return (out.strip() or None) if rc == 0 else None
 
 
 def _procargs(pid):

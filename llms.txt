@@ -1400,17 +1400,17 @@ unidentified session inherit any unidentified seat. That rule is one function, `
 by every comparison — seats, lease ownership, lease release, mapped seats. A **different** session inherits nothing, no
 matter how dead the pid — the discriminator is the session, not that something died.
 
-**The session id is DISCOVERED, not demanded.** `role claim` reads `SHOWRUNNER_SESSION` first,
-then the harness's own `CLAUDE_CODE_SESSION_ID` (and `CLAUDE_SESSION_ID`), and Codex's
-`CODEX_THREAD_ID` last, so a seat claimed the obvious way — no flag — already carries what the
-re-seat needs. `CODEX_THREAD_ID` is read only when the nearest session process is not a Claude: a
-Claude started inside Codex inherits the thread's id, and without its own variable it records
-`""` rather than take the Codex thread's seat. `CODEX_SESSION_ID` is never read; it is the root
-thread's id, shared by every subagent thread, so it cannot tell two threads apart. A plain claim that recorded `""` would never match, and
-requiring `--session` would defeat a mechanism whose whole point is that nobody should have to
-think about it. The SessionStart hook reads `session_id` from its payload for
-the same reason, falling back to those variables; an empty or unparseable payload costs the
-session id and nothing else.
+**The session id is DISCOVERED, not demanded.** `role claim` reads `SHOWRUNNER_SESSION` first, then
+the harness's own `CLAUDE_CODE_SESSION_ID` (and `CLAUDE_SESSION_ID`), and Codex's `CODEX_THREAD_ID`
+last, so a seat claimed the obvious way — no flag — already carries what the re-seat needs.
+`CODEX_THREAD_ID` is read only when the nearest session process is not a Claude: a Claude started
+inside Codex inherits the thread's id, and without its own variable it records `""` rather than take
+the Codex thread's seat. `CODEX_SESSION_ID` is never read; it is the root thread's id, shared by
+every subagent thread, so it cannot tell two threads apart. A plain claim that recorded `""` would
+never match, and requiring `--session` would defeat a mechanism whose whole point is that nobody
+should have to think about it. The SessionStart hook reads `session_id` from its payload for the
+same reason, falling back to those variables; an empty or unparseable payload costs the session id
+and nothing else.
 
 `role roster` exists so that state can be seen: a dead claim is otherwise visible only by calling
 `roles.roster()` from Python, and a state nothing surfaces is a state nobody debugs.
