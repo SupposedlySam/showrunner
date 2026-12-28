@@ -50,6 +50,18 @@ in [Confirmed only with a signed-in Codex](#confirmed-only-with-a-signed-in-code
 | S11 | `codex exec -s read-only -C <main checkout> resume <id>` | The command ran in the main checkout and the write was denied. A resumed cwd follows the latest turn. | measured |
 | S12 | `codex exec resume <id> -m <other model>` | A warning item: ``This session was recorded with model `gpt-5.5` but is resuming with `<other>` ``; the turn runs on the new model. | measured |
 
+Rows S13–S18 use the narrow profile of section 1.3a. Each turn runs `git add -A && git commit` in the
+worktree and writes a file in the Crawler's scratch.
+
+| # | Command or setting | Deciding output | |
+|---|---|---|---|
+| S13 | `codex exec -s workspace-write -c default_permissions="narrow" -c approval_policy="never" -C <tree>`, and the same with `-c default_permissions` before `-s` | **`-s` wins in both orders.** The commit fails as in X3 and the scratch write prints `zsh:1: operation not permitted: <scratch>/…`. turn_context `active_permission_profile` is null and `sandbox_policy` names no extra writable roots. | measured |
+| S14 | `codex exec -c default_permissions="narrow" -c approval_policy="never" -C <tree>`, no `-s` | Commit made, `SCRATCH_WROTE`, `CODEX_SANDBOX=seatbelt`. turn_context `active_permission_profile {"id":"narrow","extends":":workspace"}`, `sandbox_policy` `workspace-write` with the profile's six roots. | measured |
+| S15 | `codex exec resume <id>` with no flags after S14 (the profiles are in `config.toml`, `default_permissions` came only from `-c`) | rc 1, stderr ``Error: config defines `[permissions]` profiles but does not set `default_permissions` ``. No turn runs. | measured |
+| S16 | `codex exec resume <id> -c default_permissions="narrow" -c approval_policy="never"` after S14 | Commit made, `SCRATCH_WROTE`; the same thread id | measured |
+| S17 | `codex exec -s workspace-write -c approval_policy="never" resume <id>` after S14 | The commit and the scratch write are both denied; turn_context `sandbox_policy` has no extra roots | measured |
+| S18 | `default_permissions = "narrow"` and `approval_policy = "never"` at the top of the per-Crawler `config.toml`; bare `codex exec -C <tree>`, then bare `codex exec resume <id>` | Both turns: commit made, `SCRATCH_WROTE`, `active_permission_profile` `narrow`, six writable roots | measured |
+
 ### 1.2 Sandbox and approvals in a linked worktree
 
 The setup is a git repo `main/` with a linked worktree `main/.worktrees/w`, Codex cwd = the worktree.
@@ -87,7 +99,7 @@ Each command is a separate command in the same `codex exec -s workspace-write` t
 | V3 | cwd main: `showrunner whoami` | `you are the SOLO here` … `role: probe-lead (claimed)`. The seat resolves by session id. | measured |
 | V4 | cwd main: `showrunner role release probe-lead` | A traceback ending `PermissionError: [Errno 1] Operation not permitted: 'ps'` in `util.session_pid` through `util.run`, rc 1 | measured |
 | V5 | cwd worktree: `showrunner role claim probe-lead --pid $PPID` | It never completed. Codex returned control to the model and the turn went on without it. The earlier seat's holder had exited, so the seat was stale. | measured |
-| V5a | A cause that fits V5 | `locks.Lock.acquire` on a STALE lock does `rmtree(ignore_errors=True)` and retries with no pause and no deadline, so where the lock folder cannot be written it spins. Reproduced separately, without Codex (about 14,500 attempts in 5 s with `wait=0`); it matches what was seen but is not proven to be V5's cause. It is its own leaf. | reproduced separately |
+| V5a | A cause that fits V5 | `locks.Lock.acquire` on a STALE lock does `rmtree(ignore_errors=True)` and retries with no pause and no deadline, so where the lock folder cannot be written it spins. Reproduced separately, without Codex (about 14,500 attempts in 5 s with `wait=0`); it matches what was seen but is not proven to be V5's cause. A Codex Crawler claiming from its worktree needs this spin bounded; that change is not part of this plan. | reproduced separately, not proven |
 | V6 | cwd worktree: `showrunner whoami` | `you are the CRAWLER here` … `CLAIM IT: … role claim probe-lead` | measured |
 | V7 | `python3 -c 'from showrunner.util import session_pid; session_pid()'` in the sandbox | The same `PermissionError … 'ps'` traceback | measured |
 | V8 | the same with the sandbox off, Codex started from a Claude Code session | `session_pid` returned the **Claude Code process that launched Codex**, basis `ancestor-claude`, not Codex. `whoami` then said the seat `records pid <codex>, which is STILL ALIVE, and you are a different process`, and `role release` was refused with `not the lock owner`. | measured |
@@ -144,6 +156,7 @@ The **wide** profile replaces the four git entries with `<main>/.git/refs` and `
 | W15 | `git pack-refs --all` | `Unable to create '<main>/.git/packed-refs.lock': Operation not permitted` | the same | measured |
 | W16 | `codex exec -c default_permissions="narrow" -c approval_policy="never"`, commit + scratch + curl in the turn | commit made (the commit's last stderr line was the same `packed-refs.lock` refusal; the cause was not established), scratch `WROTE`, curl `ok rc=0`, `CODEX_SANDBOX=seatbelt` | — | measured |
 | W17 | any `git` from `/usr/bin` in the sandbox | stderr `git: error: couldn't create cache file '<TMPDIR>/xcrun_db-…' (errno=Operation not permitted)`; the command still runs | the same | measured |
+| W18 | A profile whose write root does not exist yet (`<r>/not-yet/gitdir`): `codex sandbox -P p -- true`, then `mkdir -p` that root from inside, then the root made from outside and written from inside | `true` rc 0: the profile is accepted. `mkdir: <r>/not-yet: Operation not permitted`. Once made from outside: `WROTE`. | — | measured |
 
 What each narrow root opens beyond the Crawler's own need:
 
@@ -156,6 +169,35 @@ What each narrow root opens beyond the Crawler's own need:
 | `.showrunner/campaigns/<c>` | its scratch, the campaign record, close | the whole record and every Crawler's scratch in that campaign (W7, W8); not other campaigns (W12), not hooks or config (W10, W11) |
 | `.showrunner/locks` | lock and lease folders | every lock on the machine's resources, including other Crawlers' leases |
 | loopback | llm_chat, the showrunner server | every service on 127.0.0.1 |
+
+### 1.3b showrunner's verbs under the narrow profile
+
+The setup is a throwaway repo with a real `showrunner init`, `campaign use labc`, `add 'Lab leaf'
+--id lab-leaf` and `spawn lab-leaf` (no `--launch`; no session starts). The environment has a
+made-up `SHOWRUNNER_SESSION` and `SHOWRUNNER_CRAWLER` (one id), bound from outside with
+`showrunner campaign use labc --session <id>`, which is what `spawn` does for a launched session.
+There is no `CLAUDE_*` variable. Each verb ran as
+`codex sandbox -P narrow -C <main>/.worktrees/crawler-lab-leaf -- sh -c '<verb>'`, with the narrow
+profile of 1.3a written for this worktree and campaign. "Control" is the same command without the
+sandbox.
+
+| # | Verb | Deciding output | Needs | |
+|---|---|---|---|---|
+| N1 | `show lab-leaf` | rc 0, the leaf's JSON | — | measured |
+| N2 | `whoami` | rc 0, `you are the CRAWLER here` … `the campaign record for labc names its leaf lab-leaf` | — | measured |
+| N3 | `park lab-leaf --reason probe` | rc 0, `parked lab-leaf — the claim survives; …` | — | measured |
+| N4 | `unpark lab-leaf` | rc 1, a traceback ending `PermissionError: [Errno 1] Operation not permitted: 'ps'` through `cli.cmd_unpark` → `graph.unpark` → `graph._claim_pid` → `util.session_pid` → `util.run`. Control: rc 0 `unparked lab-leaf — claimant's own session; claim pid is now <pid>`. | No path. Needs `session_pid` to resolve a sandboxed Codex without `ps` (`codex-session-process`, not landed when this was measured) | measured; expected failure |
+| N5 | `design status` | rc 1, `no — no design note yet at <main>/.showrunner/campaigns/labc/scratch/crawler-lab-leaf/design.md`. That is the verb's "no" answer: it resolved the leaf and read the scratch path. The control ran after N9 had closed the leaf, so it is not a comparison. | — | measured |
+| N6 | `lock run device -- true`, then `lock status device` | rc 0; then `device FREE` | — | measured |
+| N7 | `lock acquire device --holder lab; lock release device` in one shell | `ACQUIRED device (pid A — lab)`, then rc 2 `not the lock owner (holder pid A, you are B)`. **The same in the control**: `acquire` records a holder that exits at once, as its own NOTE says. Not a sandbox failure. | — | measured |
+| N8 | `git add -A && git commit` | Commit made; the last stderr line is the `packed-refs.lock` refusal seen in W16 | — | measured |
+| N9 | proof written to `campaigns/labc/scratch/crawler-lab-leaf/proof.md`, then `close lab-leaf --proof <it> --premise holds --premise-read notes/a.md` | rc 0, `closed lab-leaf (.showrunner/campaigns/labc/scratch/crawler-lab-leaf/proof.md)`, `spun down crawler-lab-leaf — no channel` | — | measured |
+| N10 | N1–N7 before the session id was bound to `labc` | The session resolves the repo-wide campaign. `show`: `no such leaf: lab-leaf`. `whoami`: `campaign (repo-wide) records no Crawlers at all`. `unpark`: `sqlite3.OperationalError: unable to open database file` (the repo-wide graph, `<main>/.showrunner/graph.db`, is outside the roots). `lock acquire`: `the event journal is not writable ([Errno 1] Operation not permitted: '<main>/.showrunner/events.jsonl.lock')`. | No path. The session id must be bound before the first turn; widening to `<main>/.showrunner` would hide a wrong campaign | measured |
+| N11 | `echo hello \| llm_chat say lab-room --as crawler-lab-leaf --file -`, with `LLM_CHAT_SERVER` naming a loopback stand-in that logs requests and answers `{"ok":true}` | The CLI's first request (`GET /db/list?…channels…`) **reached the stand-in through both `http://localhost:<port>` and `http://127.0.0.1:<port>`**, although the profile allows only `"127.0.0.1"`. `say` then printed `no such channel: lab-room` (the stand-in's answer), identically in the control, and identically with `CLAUDE_PROJECT_DIR` and `CLAUDE_CODE_SESSION_ID` set or absent. A real post was not run: it needs the real store, so how `say` resolves the Crawler's identity with no `CLAUDE_*` variable is not established. | — | measured (to the first request) |
+
+So, under the narrow profile, every verb works except `unpark`, which waits on `session_pid`. The
+other failure needs a step, not a path: bind the session before launch (N10). Hand-run
+`lock acquire` behaves the same with or without the sandbox (N7).
 
 ### 1.4 Hooks
 
@@ -177,6 +219,9 @@ What each narrow root opens beyond the Crawler's own need:
 | H14 | An equivalent of Claude Code's `asyncRewake` | None. Handlers may be `async`, but nothing wakes an idle session. | read |
 | H15 | Other events | `PermissionRequest`, `Subagent*`, `Pre/PostCompact`, `Interrupt`, `Pre/PostModelRequest` exist | read |
 | H16 | Nested tool calls in code mode | Carry `parent_tool_use_id` | read |
+| H17 | A PreToolUse and a Stop hook, run with the narrow profile, each writing a file outside every root and running `ps -o comm= -p $PPID` | **Hooks run outside the sandbox.** In the hook: `CODEX_SANDBOX` unset, the outside write `WROTE`, `ps` rc 0 naming the native `codex` binary, `os.kill(ppid, 0)` ok. In the same turn the shell command's outside write printed `operation not permitted` and its `CODEX_SANDBOX` was `seatbelt`. | measured |
+| H18 | `SRCODE_TOKEN` with `shell_environment_policy.ignore_default_excludes=false` | Present in both hooks' environment; absent in the shell command (`TOKEN=absent`) | measured |
+| H19 | Hooks given only on the command line: `-c 'hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command="…",timeout=30}]}]'` | Fire with `--dangerously-bypass-hook-trust`; silently do not run without it | measured |
 
 ### 1.5 Delivering a message to a Codex Crawler
 
@@ -184,7 +229,7 @@ What each narrow root opens beyond the Crawler's own need:
 |---|---|---|---|
 | M1 | PostToolUse `additionalContext` | Arrives mid-turn, at the next tool boundary (H12) | measured |
 | M2 | Stop `block` with a reason | Arrives at turn end, and the turn continues (H11) | measured |
-| M3 | `codex exec resume <id> "<message>"` after the process exited | A new turn in the same thread (S6), with the sandbox flags restated (S7–S9) | measured |
+| M3 | `codex exec resume <id> "<message>"` after the process exited | A new turn in the same thread (S6). The fence comes back only from `config.toml` or a restated setting (S7, S15–S18). | measured |
 | M4 | Injecting into a running `codex exec` from outside | No path | read |
 | M5 | `codex queue` | Stored in `queue_1.sqlite` and delivered only by a process that has the thread loaded and idle (10 s poll); `--resume` needs a daemon or `--remote` | read |
 
@@ -210,9 +255,9 @@ What each narrow root opens beyond the Crawler's own need:
 
 | # | Setup | Deciding output | |
 |---|---|---|---|
-| P1 | `codex exec` via the npm launcher | The launcher `execve`s the native binary in its own pid, so no node process remains. Tree: caller → `codex` → `/bin/zsh -lc <command>`. | measured |
+| P1 | `codex exec` via the npm launcher | The launcher `execve`s the native binary in its own pid, so no node process remains. Tree: caller → `codex` → `/bin/zsh -c <command>` (`ps -o args=`). The `command_execution` item's text says `/bin/zsh -lc '…'`, but the process runs `-c`, and `[[ -o login ]]` inside it prints `NOT_LOGIN`. | measured |
 | P2 | `-s workspace-write` | The same tree, with no `sandbox-exec` process between them | measured |
-| P3 | `codex app-server` | caller → `codex app-server` → `/bin/zsh -lc` | measured |
+| P3 | `codex app-server` | caller → `codex app-server` → `/bin/zsh -lc` (`ps -o args=`), a login shell, unlike exec (P1) | measured |
 | P4 | Environment of a shell command | `CODEX_THREAD_ID` = `CODEX_SESSION_ID` = thread id; `CODEX_SANDBOX=seatbelt` when sandboxed, unset otherwise | measured |
 | P5 | The TUI (`codex` with no subcommand) with the sandbox off | Installs `CODEX_HOME/packages/app-server-daemon/releases/0.180.0-…/bin/codex` and starts `app-server --listen unix:// … --managed-daemon` plus `app-server daemon pid-update-loop`. **Both survive the TUI's SIGTERM** and are reparented to pid 1. | measured |
 | P6 | The TUI's shell parent | Not established | — |
@@ -227,9 +272,31 @@ What each narrow root opens beyond the Crawler's own need:
 |---|---|---|---|
 | C1 | `codex debug models --bundled` | JSON catalog, rc 0. Slugs on 0.180.0: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-daybreak-blue-latest`, `gpt-daybreak-red-latest`, `gpt-5.5`, `codex-auto-review` | measured |
 | C2 | `codex debug models` without `--bundled` | The catalog the signed-in server returns | read |
-| C3 | `codex login status` | stderr `Not logged in` rc 1 (measured); `Logged in using ChatGPT` rc 0; `API key configured - <first 8>…<last 5>` rc 0 (read) | measured / read |
+| C3 | `codex login status` | Empty home: stderr `Not logged in`, rc 1. A made-up API-key `auth.json` (`{"OPENAI_API_KEY":"sk-madeup-…"}`): rc 0, `Authentication is checked when you send a request.`, with or without a model provider configured (A1). `Logged in using ChatGPT` rc 0 for ChatGPT tokens (read). | measured / read |
 | C4 | Which plan | `chatgpt_plan_type` inside the `id_token` in `CODEX_HOME/auth.json` | read |
 | C5 | Reading plan usage | app-server methods `account/read` and `account/rateLimits/read`; per turn, `token_count.rate_limits` (R6) | read |
+
+### 1.9 Credentials for a per-Crawler CODEX_HOME
+
+A per-Crawler `CODEX_HOME` starts with no `auth.json`, so it is not signed in (R13). The measured
+rows used a made-up API-key `auth.json` (`{"OPENAI_API_KEY":"sk-madeup-…"}`, mode 0600) in a
+stand-in for the person's home. The **read** rows come from `codex-rs/login/src/auth/manager.rs`,
+`storage.rs` and `storage_commit.rs`, and from the Seatbelt policy in `codex-rs/sandboxing`.
+
+| # | What | Deciding output | |
+|---|---|---|---|
+| A1 | `codex login status` with the made-up `auth.json` as a regular file, and with a second `CODEX_HOME` whose `auth.json` is a symlink to it | Both: rc 0, `Authentication is checked when you send a request.` After status the link is still a link and the target is still 0600. | measured |
+| A2 | What a sandboxed command can **read** under the narrow profile | `cat` succeeded on: the `auth.json` link and its target (`{"OPENAI_API_KEY": "sk-madeup-…`), a file in `HOME`, the main checkout's `README`, a file in another campaign, and `CODEX_HOME/config.toml`. `:workspace` grants read on the whole filesystem (Seatbelt `(allow file-read*)`), and no default rule denies `CODEX_HOME` or `auth.json`. | measured; the policy read |
+| A3 | The narrow profile plus `"<CODEX_HOME>/auth.json" = "deny"` and `"<target>" = "deny"` | `cat: <run>/ch/auth.json: Operation not permitted` and `cat: <person home>/auth.json: Operation not permitted`. Codex itself still ran the turn (rc 0): it reads `auth.json` outside the sandbox. | measured |
+| A4 | Only the link denied | Both `cat`s refused, the target's too | measured |
+| A5 | Two `codex exec` at once in one `CODEX_HOME` | Both rc 0, two thread ids, two new rollouts | measured |
+| A6 | When `auth.json` is read | Once, when the auth manager is built; again just before a refresh (a guarded reload that logs `Skipping token refresh because auth changed after guarded reload.` when another process already refreshed), on a 401, and on an explicit reload. No file watcher. | read |
+| A7 | When a token is refreshed | The access token expires within 5 minutes, or no expiry and `last_refresh` older than 8 days, or a 401. No timer. | read |
+| A8 | Rotation and reuse | A refresh returns a new refresh token, which replaces the old one in `auth.json`. A refresh token sent twice gets `refresh_token_reused`, shown as `Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.` That error is kept in memory for that loaded copy of `auth.json` and clears when a reload finds a different file. `auth.json` is not deleted. | read |
+| A9 | Locking | The refresh request holds no lock across processes, so two processes can send the same refresh token. The save is compare-and-save: under `auth.json.lock` beside the resolved target (a 5 s try, shared by every home linked to that target) and `CODEX_HOME/auth.lock`, it writes only if the stored tokens still equal the ones it refreshed from, otherwise `Account credentials changed during refresh.` | read |
+| A10 | Saving | A temp file `.auth-*` beside the **resolved** target, fsync, rename, mode 0600. A symlinked `auth.json` is followed (up to 40 links) and the target is replaced, so the link stays a link and every home linked to it sees the new tokens. A read-only or hard-linked target is refused. Logout removes only the link. | read |
+| A11 | `cli_auth_credentials_store` | `file` (default), `keyring`, `auto` (keyring, else file), `ephemeral` (memory only). The keyring entry is service `Codex Auth`, account `cli\|<first 16 hex of sha256(CODEX_HOME)>`: one entry per home, so a per-Crawler home finds none. A keyring save removes `auth.json`. | read |
+| A12 | Other places a credential can come from | `CODEX_API_KEY` (exec, API key only), `CODEX_ACCESS_TOKEN` (an access token for the ChatGPT backend), a provider's `env_key` or auth command. **No setting moves `auth.json` out of `CODEX_HOME`**, and `CODEX_HOME/.env` cannot set `CODEX_*` variables. | read |
 
 ---
 
@@ -307,17 +374,20 @@ they assume.
 `util.run` turns `FileNotFoundError` and `TimeoutExpired` into exit codes, but a refused exec
 raises `PermissionError`, and that escapes.
 
-**The sibling leaf `codex-session-process` does three of these:**
+**This plan depends on three changes it does not make.** They belong to the leaf
+`codex-session-process`, which had not landed when this was measured (its branch had no commits
+past this plan's base). The plan needs:
 
-- `util.run` converts a refused program into an exit code;
-- `util.session_pid` falls back to libproc on macOS;
-- the walk takes the nearest of `codex` and `claude`, so it stops at Codex before a launching Claude (V8).
+- `util.run` to convert a refused program into an exit code;
+- `util.session_pid` to resolve a sandboxed Codex without `ps` (libproc on macOS);
+- the walk to take the nearest of `codex` and `claude`, so that it stops at Codex before a
+  launching Claude (V8).
 
-The rest of this plan builds on that. The callers it leaves running `ps`, `pgrep` or `lsof` are
+Until then, N4 fails as measured. The callers those changes leave on `ps`, `pgrep` or `lsof` are
 `util.process_ppid_command`, `util.process_cwds`, `campaign._children_since` and
-`campaign.jobs_before`, plus `util.process_started`, which degrades to None. After that leaf they
-answer "unreadable" instead of crashing, and leaf 2 below gives them a reader that works in the
-sandbox.
+`campaign.jobs_before`, plus `util.process_started`, which degrades to None. Once `util.run`
+converts a refused program, they answer "unreadable" instead of crashing, and leaf 2 below gives
+them a reader that works in the sandbox.
 
 `session_pid` is called from:
 
@@ -350,19 +420,21 @@ nothing else in the code names "claude" or "codex".
 | Method | Claude (today's code) | Codex |
 |---|---|---|
 | `preflight(cfg, model)` | `claude_bin` exists; funding found | binary and version; `codex login status` rc 0; model in `debug models`; profile written (section 3, Refusal) |
-| `command(record, model, prompt)` | `build_command` | `codex exec --json -s workspace-write -c approval_policy="never" -C <tree> [-m model] "<prompt>"`, stdin `/dev/null` |
-| `session_id(log)` | the uuid chosen before launch | the `thread_id` of the first `thread.started` line in `session.log` (S1) |
-| `resume_command(id, msg)` | `claude --resume` | `codex exec -s workspace-write -C <tree> resume <id> "<msg>"` (restating the sandbox, S7) |
-| `env(tree, session)` | `crawler_env` + `funding_env` | `crawler_env` minus `CLAUDE_*`, plus `CODEX_HOME=<per-Crawler>` and `SHOWRUNNER_SESSION=<thread id>` on resume |
+| `command(record, model, prompt)` | `build_command` | `codex exec --json -C <tree> [-m model] "<prompt>"`, stdin `/dev/null`. **No `-s`**: it overrides the profile in either order (S13). The fence, approval policy and shell environment policy come from the per-Crawler `config.toml` (S18). |
+| `session_id(log)` | the uuid chosen before launch | the `thread_id` of the first `thread.started` line in `session.log` (S1), kept for `resume_command` and the rollout; the showrunner session id is chosen before launch (`env`) |
+| `resume_command(id, msg)` | `claude --resume` | `codex exec --json -C <tree> resume <thread id> "<msg>"`, the same `CODEX_HOME`. The profile comes back from `config.toml` (S18). Never `-s` (S17); without `default_permissions` in `config.toml` a bare resume refuses to start (S15). |
+| `env(tree, session)` | `crawler_env` + `funding_env` | `crawler_env`'s values without any `CLAUDE_*` name, plus `CODEX_HOME=<per-Crawler>`, and `SHOWRUNNER_SESSION` = `SHOWRUNNER_CRAWLER` = an id `spawn` chooses and binds to the campaign before launch (N10), the same on every resume |
 | `process_names` | `("claude",)` | `("codex",)` |
 | `transcript(session)` | the Claude JSONL readers | a rollout reader (R1–R11) |
-| `hooks(tree)` | `.claude/settings*.json` registration | `[[hooks]]` and `[hooks.state]` with trusted hashes in the per-Crawler `CODEX_HOME/config.toml` |
+| `hooks(tree)` | `.claude/settings*.json` registration | `[[hooks]]` and `[hooks.state]` with trusted hashes in the per-Crawler `CODEX_HOME/config.toml`. Hooks run outside the sandbox (H17), so a hook keeps `ps`, the full environment and writes anywhere. |
+| `credentials(home)` | `funding_env` | the `auth.json` symlink and its two `deny` entries (section 3, Credentials) |
 | `hook_payload(raw)` | today's payload | maps `apply_patch`'s patch text to the paths it touches; `Bash` is unchanged |
 | `failure(line)` | `ERROR_MARKERS` | R9's texts and `turn.failed` |
 | `carried()` | everything | the list in section 4 |
 
-Claude's behaviour does not change. The first leaf moves the code without editing it, and the
-existing suite runs unchanged against it.
+Claude's behaviour does not change: the Claude side of each method is today's function, called
+through the seam, and the existing suite runs unchanged against it. The methods join the seam in
+the leaf that first needs their Codex side (section 5), not all at once.
 
 **No fallback, in either direction.** A record names its provider when it is claimed, and every
 later step (resume, relaunch, waker, doctor) reads it from the record. A Codex preflight that fails
@@ -375,7 +447,10 @@ model call. A Codex configuration is refused when any of these fail:
 
 1. The `codex` binary is missing, or `codex --version` (run with the per-Crawler `CODEX_HOME`,
    P10) is not a version this plan was measured on.
-2. `codex login status` exits non-zero (R13). An API key only in the environment does not count.
+2. `codex login status`, run in the temporary `CODEX_HOME` once its `auth.json` link is made,
+   exits non-zero (R13, A1). An API key only in the environment does not count. rc 0 does not
+   prove a stored API key works: status prints `Authentication is checked when you send a request.`
+   (C3).
 3. The model is not in `codex debug models` (C1, C2). Codex itself runs an unknown model on
    fallback metadata (R12).
 4. The narrow permissions profile of section 1.3a cannot be written for this worktree, branch and
@@ -386,10 +461,80 @@ model call. A Codex configuration is refused when any of these fail:
 5. A hook the Crawler must carry did not get a trusted hash (H1, H3).
 6. `dispatch.permission_mode` asks for no sandbox. The bypass (X11) is never chosen by default.
 
+**Refusals 4 and 5 run before the worktree, branch and home exist.** Every input is known
+before `worktree.spawn`: the worktree path (`.worktrees/crawler-<leaf>`), the branch (the prefix
+plus the leaf, or `--branch`), the campaign, the main checkout's git common dir
+(`git rev-parse --git-common-dir`) and the locks folder. So:
+
+- **Refusal 4** builds the profile text from those paths and refuses a branch outside the prefix,
+  a git common dir that is not `<main>/.git`, or a locks folder outside `.showrunner/locks`. It
+  then writes the profile into a temporary `CODEX_HOME` and runs
+  `codex sandbox -P narrow -C <main> -- true`. A profile may name a root that does not exist yet
+  (W18), so the worktree's gitdir does not have to exist for this check.
+- **Refusal 5** writes the hooks into the same temporary `CODEX_HOME`, reads each hook's hash with
+  app-server `hooks/list` and writes `[hooks.state]`. A second `hooks/list` must report every hook
+  trusted. The hash changes with the hook's command (H3). The commands name the main checkout's
+  showrunner and harness by absolute path, not the worktree, so the hash does not wait for the
+  worktree. Whether `hooks/list` needs a command's path to exist was not measured.
+
+If both pass, `spawn` claims, makes the worktree, and then moves the temporary home into place
+as the per-Crawler home.
+
+**Cleanup when a later step fails:**
+
+- **Before the claim** (refusals 1–6): the temporary `CODEX_HOME` is removed. Its `auth.json`
+  link is removed with `unlink`, never followed. Nothing else was made.
+- **After the claim and the worktree**, when the launch or the first turn fails: today's rule
+  applies (`cmd_spawn`: park, do not roll back). The leaf is parked with the launch error as its
+  reason, and the worktree stays, since it may hold work. The per-Crawler home stays with it, so
+  that `unpark` and a relaunch find the same profile and trusted hashes. It goes when the worktree
+  goes: leaf 5 makes the step that removes a Crawler's worktree remove its home too, unlinking
+  `auth.json` first.
+- **The session binding** made before launch (N10) is removed only with the claim, never on a
+  failed first turn, because the parked claim still names that session.
+
+### Credentials for a per-Crawler CODEX_HOME
+
+**Recommendation: the per-Crawler `auth.json` is a symlink to the person's signed-in
+`auth.json`, `cli_auth_credentials_store = "file"`, and the narrow profile denies reading both the
+link and its target.**
+
+| Option | What happens on a refresh | Verdict |
+|---|---|---|
+| A copy per Crawler | The first holder to refresh rotates the refresh token (A8). Every other copy, and the person's own file, still holds the old one. Their next refresh gets `refresh_token_reused` and stays failed until someone signs in again. | Rejected |
+| A symlink per Crawler | Codex saves through the link onto the target (A10), under a lock every linked home shares (A9). Every home reads the new tokens at its next reload (A6). The link survives `login status` (A1). | **Chosen** |
+| One shared `CODEX_HOME`, with the profile and hooks given per run by `-c` | Two runs in one home work (A5), and `-c` hooks fire (H19). But hooks given by `-c` ran only with the trust bypass (H19; trusting them through `-c` was not measured), and a profile's filesystem table cannot be given by `-c` (`unknown configuration field` for `permissions.*.filesystem`). The Crawlers would also write into the person's `config.toml`, sessions and history. | Rejected |
+| A setting that puts credentials elsewhere | None moves `auth.json` (A12). `keyring` keys its entry by `CODEX_HOME` (A11), so a per-Crawler home finds no entry. `CODEX_API_KEY` covers API keys only, and its value would sit in the Crawler's environment, where `ignore_default_excludes=false` hides it from shell commands but not from hooks (H18). | Rejected; `CODEX_API_KEY` stays possible for an API-key-only person |
+
+**Two Crawlers and the person, when a token is refreshed.** Each process refreshes on its own
+(A7). Usually one refreshes first and saves through the shared target. The others, at their next
+refresh, re-read the file in the guarded reload, find newer tokens and skip their own refresh
+(A6). Two refreshes started at once both send the same refresh token, since no lock spans the
+request (A9). The server rotates it once. The later save fails the compare (`Account credentials
+changed during refresh.`), or the later request gets `refresh_token_reused`. That process stays
+failed for that loaded copy and recovers when a reload finds the newer file (A8). The person's own
+Codex is just one more process on the same file. Whether the server revokes the whole token family
+on a reuse needs a real sign-in.
+
+**What a sandboxed command can read.** Under `:workspace`, all of it: the person's `HOME`, the
+main checkout, other campaigns, `CODEX_HOME/config.toml`, and `auth.json` through the link or the
+target (A2). Without `deny` entries the link would only put a second path to a file the command can
+already read. A Claude Crawler today can also read the person's `~/.codex/auth.json`, so the link
+makes nothing easier to read. With the two `deny` entries it is harder than today: both `cat`s are
+refused and Codex still runs (A3). Denying the link alone also refused the target (A4), but the
+plan denies both by name rather than lean on that. Hooks run outside the sandbox (H17) and can read
+it. They are showrunner's, SRCode's and the harness's own code, as they are for Claude Crawlers.
+
+**Where the per-Crawler home lives:** outside every writable root, at
+`<main>/.showrunner/codex/<crawler>`, not in the campaign's scratch. A command that could write its
+own `config.toml` could widen its profile or drop its hooks for the next resume, and W12 shows that
+a path outside the roots is not writable. Codex itself writes sessions there from outside the
+sandbox.
+
 ### Process inspection that works in the sandbox
 
-`codex-session-process` gives `run` and `session_pid` their sandbox answers (section 2). This plan
-adds one reader, `util.proc_info(pid)` → `(ppid, comm, started)` through libproc
+This plan needs `run` and `session_pid` to have sandbox answers, from `codex-session-process`
+(section 2). It adds one reader, `util.proc_info(pid)` → `(ppid, comm, started)` through libproc
 `proc_pidinfo(PROC_PIDTBSDINFO)` (X16), with sysctl `KERN_PROC_PID` (X15) as the second source. It
 is used by `process_ppid_command`, `process_started`, `_children_since` and `jobs_before`. A child
 list comes from `proc_listchildpids`, which was not measured here. `process_cwds` stays on `lsof`
@@ -463,7 +608,9 @@ same orchestrator-side waker that reads `owed` today. Mid-turn, PostToolUse `add
 | Project hooks from the repo | H5 | `doctor` reports per-Crawler `CODEX_HOME` hooks instead, with each hook's trust state |
 | A turn that fails when the provider is down | R11 | `provider-unreachable` after `dispatch.codex.unreachable_after` (section 3), shown by `spawn`, `status` and `doctor` |
 | Writes outside the narrow roots | section 1.3a | `spawn` prints the roots it granted; the opened rows of 1.3a are listed by `doctor` |
-| A sandbox that survives resume on its own | S7 | built into `resume_command`; `doctor` checks the last `turn_context.sandbox_policy` of a running Codex Crawler |
+| `unpark` from its own shell, until `session_pid` resolves a sandboxed Codex | N4 | `doctor` lists it; the orchestrator unparks from outside |
+| `SRCODE_TOKEN` in shell commands | P8, H18; SRCode's Crawler token works only for `ask-first --crawler`, which runs as a hook (section 6) | `doctor` notes it under `provider codex` |
+| A sandbox that survives resume on its own | S7, S15 | `default_permissions` in the per-Crawler `config.toml` (S18); `doctor` checks that the last `turn_context.active_permission_profile` of a running Codex Crawler is `narrow` |
 | `packed-refs` writes | X9, W15 | `doctor` notes it; a `git pack-refs` inside the Crawler fails |
 | Children killed with the session | R10, P5 | `reap` covers the Crawler's process group; the TUI is never used for a Crawler |
 
@@ -477,21 +624,24 @@ checks each one for every running Codex Crawler. A degraded hook fails quietly i
 
 | # | Leaf | Files | Tests | After |
 |---|---|---|---|---|
-| 1 | **provider-seam**: `provider.py` with `ClaudeProvider` built by moving today's functions; call sites in section 2 go through it | `provider.py`, `dispatch.py`, `cli.py`, `util.py`, `lease.py`, `crawlerwaker.py`, `roles.py` | The existing suite unchanged; one test asserts `ClaudeProvider.command` gives exactly today's `build_command` argv; mutate the seam | — |
+| 1 | **provider-seam**: `provider.py` with four methods only: `command`, `resume_command`, `env` and `transcript`. `ClaudeProvider` calls today's `build_command`, `_resume`, `crawler_env` + `funding_env` and the transcript readers. `CodexProvider` builds the S14/S18 argv and the `env` of section 3, and `transcript` raises "not yet" for Codex until leaf 4. Only `dispatch.launch`, `dispatch._resume`/`relaunch` and the transcript callers in `dispatch` change. Every other method joins the seam in the leaf that needs it (`process_names` in 2, `preflight` in 3, `credentials` and `health` in 5, `hooks` and `hook_payload` in 6). | `provider.py`, `dispatch.py` | The existing suite unchanged; `ClaudeProvider.command` gives exactly today's `build_command` argv; `CodexProvider.command` and `resume_command` never contain `-s` and put `-C` before `resume` (S10, S13, S17); `env` has no `CLAUDE_*` name; mutate the seam | — |
 | 2 | **proc-inspect**: `util.proc_info` via libproc then sysctl, used by `process_ppid_command`, `process_started`, `_children_since`, `jobs_before`; `process_cwds` reports unreadable (`run`, `session_pid` and nearest-wins are `codex-session-process`'s) | `util.py`, `campaign.py` | With `ps`/`pgrep` refused: `reap`, `park`'s job check and the stop gate's job check give the same answer as with them; a recycled pid still reads as a different process | 1 and `codex-session-process` |
-| 3 | **codex-preflight**: `dispatch.provider`, lane `provider`, `(provider, model)` from `resolve_model`, the six refusals | `provider.py`, `dispatch.py`, `config.py`, `cli.py` (spawn, doctor) | A fake `codex` script for each refusal: nothing claimed, no worktree, no `CODEX_HOME` left behind; Claude config unaffected | 1 |
+| 3 | **codex-preflight**: `dispatch.provider`, lane `provider`, `(provider, model)` from `resolve_model`, the six refusals in a temporary `CODEX_HOME` (refusals 4 and 5 before the worktree exists) | `provider.py`, `dispatch.py`, `config.py`, `cli.py` (spawn, doctor) | A fake `codex` script for each refusal: nothing claimed, no worktree, no `CODEX_HOME` left behind, the person's `auth.json` untouched; Claude config unaffected | 1 |
 | 4 | **codex-rollout**: rollout readers behind `provider.transcript` (activity, in flight, model, tokens, limits, failures, crash) | `provider.py`, `util.py`, `ownstate.py` | Fixture rollouts in the measured shapes R1–R11, including a killed turn and the reconnect loop | 1 |
-| 5 | **codex-launch**: per-Crawler `CODEX_HOME` with the narrow profile (1.3a), `shell_environment_policy`, model; `command`, `session_id`, `resume_command`, `health` with `provider-unreachable` | `provider.py`, `dispatch.py`, `worktree.py` | A fake `codex` emitting `thread.started` / `turn.failed` / reconnect lines; resume argv restates the profile; reconnect lines with a still rollout read unreachable, a pending `function_call` with a still rollout does not | 3, 4 |
+| 5 | **codex-launch**: the per-Crawler `CODEX_HOME` at `.showrunner/codex/<crawler>`: `config.toml` with `default_permissions`, the narrow profile (1.3a) plus the two `auth.json` denies, `approval_policy`, `shell_environment_policy`; the `auth.json` link; the session binding before launch (N10); `session_id`, `health` with `provider-unreachable`; removing the home with the worktree | `provider.py`, `dispatch.py`, `worktree.py` | A fake `codex` emitting `thread.started` / `turn.failed` / reconnect lines; the written `config.toml` sets `default_permissions` so a bare resume starts (S15, S18); a sandboxed `cat` of both `auth.json` paths is refused; reconnect lines with a still rollout read unreachable, a pending `function_call` with a still rollout does not | 3, 4 |
 | 6 | **codex-hooks**: hook config and trusted hashes per Crawler; `apply_patch` payload mapping; Stop gates through the rollout reader; doctor trust check | `provider.py`, `lease.py`, `cli.py`, `reach.py`, `harness.py`, `templates/` | Each verdict in section 3 against fixture payloads; a changed hook reads degraded in `doctor` | 4, 5 |
-| 7 | **codex-wake**: external resume for crawler-waker and llm_chat; `NOT CARRIED` block in spawn | `crawlerwaker.py`, `dispatch.py`, `cli.py` | A fake idle Codex Crawler is resumed with the message and the sandbox flag | 5 |
+| 7 | **codex-wake**: external resume for crawler-waker and llm_chat; `NOT CARRIED` block in spawn | `crawlerwaker.py`, `dispatch.py`, `cli.py` | A fake idle Codex Crawler is resumed with the message, with no `-s` in the argv and the profile from `config.toml` | 5 |
 
-Leaves 2, 3 and 4 may run together after 1 (2 also waits for `codex-session-process`). Leaf 5
-follows 3 and 4. Leaves 6 and 7 may run together after 5. The stale-lock spin (V5a) is its own
-leaf, outside this list, and leaf 5 needs it before a Codex Crawler may claim from its worktree.
+Leaf 1 is not a pure move. It adds the Codex side of the four methods it introduces, and it
+touches only `provider.py` and `dispatch.py`. Leaves 2, 3 and 4 may run together after 1. Leaf 2
+also needs `util.run` and `session_pid` to answer in the sandbox (`codex-session-process`). Leaf 5
+follows 3 and 4. Leaves 6 and 7 may run together after 5. Before a Codex Crawler may claim from its
+worktree, leaf 5 needs the stale-lock spin of V5a bounded. That change is outside this list.
 
 ### Confirmed only with a signed-in Codex
 
-- What `codex login status` prints for a ChatGPT plan and for a stored API key (C3), and the plan in `auth.json` (C4).
+- What `codex login status` prints for a ChatGPT plan (C3), and the plan in `auth.json` (C4).
+- A real token refresh: the save through the `auth.json` symlink (A10, read, not run), and whether the server revokes the whole token family when a refresh token is reused (A8).
 - Real `token_count.rate_limits` values, and whether `account/rateLimits/read` gives plan usage (R6, C5).
 - The server's catalog from `codex debug models` and whether it matches `--bundled` (C1, C2).
 - The real error bodies for an unknown model, a usage limit and a rate limit (R9).
@@ -504,11 +654,12 @@ leaf, outside this list, and leaf 5 needs it before a Codex Crawler may claim fr
 
 | Decision | Options | Recommendation |
 |---|---|---|
-| Fence | narrow profile (1.3a) / wide profile / `--add-dir` (X7) / no sandbox (X11) | The narrow profile, selected with `-c default_permissions=<name>` (W16). The wide one lets a Crawler move `main` and rewrite the hooks that guard it (W3, W10). `--add-dir` does not allow a commit. |
+| Fence | narrow profile (1.3a) / wide profile / `--add-dir` (X7) / no sandbox (X11) | The narrow profile, selected by `default_permissions = "narrow"` in the per-Crawler `config.toml`, with no `-s` on any command (S13, S18). `-c default_permissions` works for one turn (S14), but a bare resume then refuses to start (S15). The wide one lets a Crawler move `main` and rewrite the hooks that guard it (W3, W10). `--add-dir` does not allow a commit. |
+| Credentials | copy / symlink / shared home / another store | A symlink to the person's `auth.json`, file store, with both paths denied to commands (section 3, Credentials). |
 | What the narrow profile still opens | accept / move writes out of the Crawler | Accept the object store and `showrunner/*` refs, which a Claude Crawler can write today. Move the campaign record and other Crawlers' scratch out of reach later by having `close` and `claim` go through a showrunner process outside the sandbox; that is a larger change and not needed to start. |
 | Approval policy | `never` / `on-request` | `never`: exec rejects every request anyway (X1), and the rejection only costs turns. |
-| Secrets in shell commands | default (P7) / `ignore_default_excludes=false` (P8) / an exclude list (P9) | `ignore_default_excludes=false`. No showrunner variable a command needs matches `*KEY*`, `*SECRET*` or `*TOKEN*` (P8 kept `PLAIN`), and hooks still receive the full environment (H13). |
-| How a command knows its session | `CODEX_THREAD_ID` (P4) / `SHOWRUNNER_SESSION` set on resume | `CodexProvider.env` removes every `CLAUDE_*` variable, and `caller_session` reads `CODEX_THREAD_ID` after `SHOWRUNNER_SESSION` and before the Claude ones. It names the thread in every shell command, first turn or resumed. |
+| Secrets in shell commands | default (P7) / `ignore_default_excludes=false` (P8) / an exclude list (P9) | `ignore_default_excludes=false`. No showrunner variable a command needs matches `*KEY*`, `*SECRET*` or `*TOKEN*` (P8 kept `PLAIN`), and hooks still receive the full environment, `SRCODE_TOKEN` included (H13, H18). **What a Crawler under SRCode loses:** `SRCODE_TOKEN` in its shell commands, and nothing it can use. Read in SRCode's `tool/srcode` (read only): the CLI reads the variable in `ask-first`, `heavy-route`, `crawler-start`, `turn-check`, `api-key`, `doctor`, `dev` and others, but the token SRCode mints for a Crawler "holds only ask-first --crawler (every other endpoint refuses it)", and `ask-first --crawler` runs as a PreToolUse hook, which keeps the variable. `SRCODE_CLI` and `SRCODE_SERVER` match no exclude pattern and stay. The recommendation stands. |
+| How a command knows its session | `SHOWRUNNER_SESSION` chosen by `spawn` / `CODEX_THREAD_ID` (P4) | `CodexProvider.env` sets `SHOWRUNNER_SESSION` to the id `spawn` binds before launch (N10), on the first turn and every resume, and removes every `CLAUDE_*` variable. `caller_session` keeps `SHOWRUNNER_SESSION` first and reads `CODEX_THREAD_ID` **last**, and only when the nearest session process is not Claude, because SRCode sets the Claude names on purpose for a Codex agent. With no `CLAUDE_*` name in a Crawler's environment, last is reached. A Codex not started by `spawn` is then named by its thread id. |
 | Paying | ChatGPT plan / API key | Accept either, refuse when `login status` is non-zero, and record which one `spawn` saw. Park on `usage_limit_reached` (R9), as Claude Crawlers park on a usage limit. |
 | `exec` or the TUI | `exec` / TUI | `exec`. The TUI leaves an app-server daemon behind (P5) and needs a keypress to start. |
 | Codex version | pin / follow | Pin the measured version in preflight (refusal 1) and re-measure before raising it. Where a flag may go depends on the subcommand (S10), and a hook stops running silently when its trusted hash no longer matches (H3). |
