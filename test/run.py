@@ -4647,7 +4647,8 @@ def test_worktree_lease():
     # a basis always comes back, and a resolved pid is a real live process.
     pid, basis = util.session_pid()
     ok("session_pid always reports the BASIS of what it found, never a bare pid",
-       isinstance(basis, str) and basis in ("ancestor-claude", "ppid-fallback", "unresolved"),
+       isinstance(basis, str) and (util.is_resolved(basis) or basis in ("ppid-fallback",
+                                                                         "unresolved")),
        (pid, basis))
     if pid:
         ok("...and a pid it resolved is genuinely alive, whichever basis it used",
@@ -6819,9 +6820,9 @@ def test_role_seat_verbs():
     eq("...and the seat is still HELD once the claiming process has EXITED — the CLI process is "
        "gone by the time this reads, which is exactly the case that produced STALE",
        [(e.get("role"), e.get("state")) for e in _after], [("campaign-lead#0", locks.HELD)])
+    _basis = ((_after[0] if _after else {}).get("holder") or {}).get("pid_basis")
     ok("...on a pid that is NOT the exited CLI process, which is the whole mechanism",
-       ((_after[0] if _after else {}).get("holder") or {}).get("pid_basis")
-       in ("ancestor-claude", "ppid-fallback"), _after)
+       util.is_resolved(_basis) or _basis == "ppid-fallback", _after)
     R.release(cfg, "campaign-lead", force=True)
 
 
@@ -16797,7 +16798,7 @@ def test_cli():
     sweep = subprocess.Popen(["sh", "-c", "true && eval 'sleep 30 # the sweep' < /dev/null"])
     try:
         time.sleep(0.3)
-        _cli_bg.util_session_pid = lambda: (os.getpid(), util.RESOLVED_BASIS)
+        _cli_bg.util_session_pid = lambda: (os.getpid(), util.CLAUDE_BASIS)
         os.chdir(cfg.root)
         with _err_bg(err_bg):
             rc_bg = _cli_bg.main(["stop-gate", "--leaf", "cli1", "--tree", cfg.root])
@@ -34569,6 +34570,523 @@ def test_design_bin_and_brief():
     ok("...and that showrunner does not check headings", "does not check" in text, "")
 
 
+# A SESSION'S PROCESS, AS A REAL PROCESS TREE. Each stand-in is a symlink to bash named like the
+# program and run by its path: on Linux `comm` is the link's name, and on macOS `ps` reports
+# argv[0]. Each level is a script the named process runs, and every command it runs is a `bash`
+# child of its own, which is the shape of one tool call's shell.
+SESSION_ENV_VARS = ("SHOWRUNNER_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+                    "CODEX_THREAD_ID", "CODEX_SESSION_ID", "SRCODE_AGENT_SESSION",
+                    "SHOWRUNNER_CAMPAIGN", "CLAUDE_PROJECT_DIR", "SHOWRUNNER_CRAWLER")
+
+
+def _session_tree(home, chain, shells, env=None, args=(), orphan=False, cwd=None, exe=None,
+                  wrap=()):
+    """Run `shells` under a stand-in process chain. Returns {"outs": [(rc, out, err)...],
+    "pids": [the pid of each chain level]}.
+
+    `chain` is outermost first, e.g. ["claude", "codex"]. Each shell is a showrunner argv, or
+    (argv, {VAR: value}) to run that one shell with more environment. The shells run one after
+    another as separate processes under the INNERMOST level, so a seat claimed in the first is
+    read by a later one of the same session. `args` go to the innermost level's argv (an
+    `app-server` subcommand). `orphan` cuts the ancestry first: the chain's parent exits, so the
+    walk finds no session process above it, this suite's own claude ancestor included. `wrap`
+    is a command the whole tree runs under (a `sandbox-exec` profile).
+    """
+    import shlex
+    d = tmpdir("session-tree")
+    os.makedirs(os.path.join(d, "bin"), exist_ok=True)
+    links = []
+    for name in chain:
+        link = os.path.join(d, "bin", name)
+        if not os.path.lexists(link):
+            os.symlink("/bin/bash", link)
+        links.append(link)
+    exe = exe or os.path.join(ROOT, "bin", "showrunner")
+    lines = []
+    for i, shell in enumerate(shells):
+        argv, extra = (shell, {}) if isinstance(shell, list) else shell
+        sh_path = os.path.join(d, "shell%d.sh" % i)
+        with open(sh_path, "w") as fh:
+            for k, v in sorted(extra.items()):
+                fh.write("export %s=%s\n" % (k, shlex.quote(v)))
+            fh.write("%s %s %s </dev/null >%s/out%d 2>%s/err%d\necho $? >%s/rc%d\n"
+                     % (shlex.quote(sys.executable), shlex.quote(exe),
+                        " ".join(shlex.quote(a) for a in argv), d, i, d, i, d, i))
+        lines.append("/bin/bash %s </dev/null" % shlex.quote(sh_path))
+    body = "\n".join(lines) + "\ntrue\n"
+    for depth in range(len(chain) - 1, -1, -1):
+        lvl = os.path.join(d, "level%d.sh" % depth)
+        with open(lvl, "w") as fh:
+            fh.write("echo $$ >%s/pid%d\n%s" % (d, depth, body))
+        extra = (" ".join(shlex.quote(a) for a in args)) if depth == len(chain) - 1 else ""
+        # The script arrives on stdin (`-s`), so the stand-in's argv is `codex -s <args>` and
+        # an `app-server` argument sits where a real one does: after the global options.
+        body = "%s -s %s <%s\ntrue\n" % (shlex.quote(links[depth]), extra, shlex.quote(lvl))
+    top = os.path.join(d, "top.sh")
+    with open(top, "w") as fh:
+        fh.write(body + "touch %s/done\n" % d)
+    run_env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV_VARS}
+    run_env.update(XDG_CONFIG_HOME=home, NO_COLOR="1")
+    run_env.update(env or {})
+    if orphan:
+        subprocess.run(["/bin/bash", "-c", "( /bin/bash %s & ) ; exit 0" % shlex.quote(top)],
+                       env=run_env, cwd=cwd, stdin=subprocess.DEVNULL)
+        deadline = time.time() + 120
+        while not os.path.exists(os.path.join(d, "done")) and time.time() < deadline:
+            time.sleep(0.2)
+    else:
+        subprocess.run(list(wrap) + ["/bin/bash", top], env=run_env, cwd=cwd,
+                       stdin=subprocess.DEVNULL)
+
+    def read(name):
+        try:
+            with open(os.path.join(d, name)) as fh:
+                return fh.read()
+        except OSError:
+            return ""
+    outs = []
+    for i in range(len(shells)):
+        rc = read("rc%d" % i).strip()
+        outs.append((int(rc) if rc.isdigit() else None, read("out%d" % i), read("err%d" % i)))
+    pids = [int(p) if p.isdigit() else None
+            for p in (read("pid%d" % k).strip() for k in range(len(chain)))]
+    return {"outs": outs, "pids": pids}
+
+
+def _seat_rows(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return []
+
+
+def _first_holder(text):
+    rows = _seat_rows(text)
+    return ((rows[0] if isinstance(rows, list) and rows else {}) or {}).get("holder") or {}
+
+
+def test_a_codex_session_holds_its_seat_across_shells():
+    group("a Codex session's seat is held by the Codex process, so it outlives the shell that "
+          "claimed it; the nearest session process of either kind wins")
+    if not have("git"):
+        skip("the codex-session group", "git is not installed")
+        return
+    from showrunner import locks as L, roles as R
+    cfg, home, sr, _w = _tier_world()
+    alpha = config.load(cfg.root, campaign="alpha")
+
+    def seat_state():
+        rows = _with_user_roles(home, lambda: R.roster(alpha))
+        return [(e.get("role"), e.get("state")) for e in rows]
+
+    t1 = {"SHOWRUNNER_CAMPAIGN": "alpha", "CODEX_THREAD_ID": "T-ONE"}
+
+    # THE REPORTER'S STEPS: claim in one shell, then ask in the next shell of the same session.
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "lead-a"],
+                                        ["whoami", "--porcelain"],
+                                        ["role", "roster", "--json"],
+                                        (["whoami", "--porcelain"], {"CODEX_THREAD_ID": "T-TWO"}),
+                                        (["role", "claim", "owner", "--who", "other"],
+                                         {"CODEX_THREAD_ID": "T-TWO"})],
+                      env=t1, cwd=cfg.root)
+    (crc, cout, cerr), (_wrc, wout, _we), (_rrc, rout, _re), (_orc, oout, _oe), \
+        (irc, iout, ierr) = r["outs"]
+    codex_pid = r["pids"][0]
+    eq("a claim run in one shell under codex succeeds", crc, 0)
+    ok("...on the codex process, with a basis that says codex resolved it",
+       ("pid %s " % codex_pid) in cout and "ancestor-codex)" in cout, (codex_pid, cout, cerr))
+    ok("...and without the dead-on-arrival NOTE", "NOTE: liveness" not in cerr, cerr)
+    who = _seat_rows(wout) or {}
+    eq("a SECOND shell of the same session resolves to the role it claimed", who.get("role"),
+       "owner")
+    ok("...with its dispatch rights",
+       "worker" in ((who.get("policy") or {}).get("may_create") or []), who)
+    eq("...and the seat reads HELD from a third shell",
+       [(e.get("role"), e.get("state")) for e in _seat_rows(rout)], [("owner#0", L.HELD)])
+    eq("...recorded under the codex thread's id, the only name the session has",
+       _first_holder(rout).get("session"), "T-ONE")
+    other = _seat_rows(oout) or {}
+    ok("ANOTHER THREAD under the same codex process does not resolve to the seat",
+       other.get("role") != "owner" and "role" in other, other)
+    ok("...and its claim of the seat is BLOCKED", irc == 1 and "BLOCKED" in ierr,
+       (irc, iout, ierr))
+    eq("once the codex process has exited, the seat reads STALE", seat_state(),
+       [("owner#0", L.STALE)])
+    eq("(cleanup) the stale seat is released",
+       sr("role", "release", "owner", "--force", campaign="alpha")[0], 0)
+
+    # A RELOAD under codex: the same thread comes back as a new process, and the seat follows it.
+    r = _session_tree(home, ["codex"],
+                      [["role", "claim", "owner", "--who", "reload", "--pid", "999998"],
+                       ["whoami"], ["role", "roster", "--json"]], env=t1, cwd=cfg.root)
+    ok("a codex thread whose recorded pid died is RE-SEATED on its codex process",
+       "RE-SEATED" in r["outs"][1][1] and _first_holder(r["outs"][2][1]).get("pid")
+       == str(r["pids"][0]), (r["outs"][1][1][:300], _first_holder(r["outs"][2][1])))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+    # THE SEAT'S OWN SESSION GIVES IT BACK, even where the walk cannot reach the recorded pid
+    # (here a claim made with --pid naming another live process).
+    r = _session_tree(home, ["codex"],
+                      [["role", "claim", "owner", "--who", "pinned", "--pid", str(os.getpid())],
+                       (["role", "release", "owner"], {"CODEX_THREAD_ID": "T-TWO"}),
+                       ["role", "release", "owner"]], env=t1, cwd=cfg.root)
+    (c0, _o0, e0), (x1, o1, e1), (x2, o2, e2) = r["outs"]
+    eq("(setup) a seat is claimed with --pid naming another live process", c0, 0)
+    ok("ANOTHER thread cannot release it", x1 not in (0, None) and "RELEASED" not in o1,
+       (x1, o1, e1))
+    ok("...while the seat's own thread releases it, though its pid is not the recorded one",
+       x2 == 0 and "RELEASED owner#0" in o2, (x2, o2, e2))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+    # A `ps` THAT FAILS and no session process: the refusal quotes what ps said and does not
+    # send the reader to walk with ps. Under Codex's seatbelt it may name --pid $PPID.
+    noisy = tmpdir("ps-refused")
+    with open(os.path.join(noisy, "ps"), "w") as fh:
+        fh.write("#!/bin/sh\necho 'operation not permitted: ps' >&2\nexit 1\n")
+    os.chmod(os.path.join(noisy, "ps"), 0o755)
+    boxed = {"PATH": noisy + os.pathsep + os.environ.get("PATH", "")}
+    r = _session_tree(home, ["codex-linux-sandbox"],
+                      [["role", "claim", "owner", "--who", "boxed"],
+                       (["role", "claim", "owner", "--who", "boxed"],
+                        {"CODEX_SANDBOX": "seatbelt"}),
+                       ["role", "roster", "--json"]],
+                      env=dict(t1, **boxed), orphan=True, cwd=cfg.root)
+    (x3, _o3, e3), (_x5, _o5, e5), (_x4, o4, _e4) = r["outs"]
+    flat = re.sub(r"\s+", " ", e3)
+    eq("a claim where ps fails and nothing resolves is REFUSED, exit 1", x3, 1)
+    ok("...quoting what ps said and naming the sandbox as the way out",
+       "operation not permitted: ps" in flat and "outside the sandbox" in flat, e3)
+    ok("...and not sending the reader to walk with ps", "ps -o pid=" not in flat, e3)
+    ok("...nor naming $PPID outside Codex's seatbelt", "$PPID" not in flat, e3)
+    ok("under Codex's seatbelt it names `role claim --pid $PPID`, typed in the command",
+       "role claim owner --pid $PPID" in e5, e5)
+    eq("...and nothing is claimed", _seat_rows(o4), [])
+
+    # A WALK THAT READS NO ROW AT ALL (ps refused and no libproc: any platform but macOS),
+    # under an agent, is the agent refusal, not the generic one, so its remedy is printed.
+    orig_walk, keep_thread = R.session_pid, os.environ.get("CODEX_THREAD_ID")
+    try:
+        R.session_pid = lambda: (None, "unresolved")
+        os.environ["CODEX_THREAD_ID"] = "T-NOROW"
+        nr_ok, nr = _with_user_roles(home, lambda: R.claim(alpha, "owner", "T-NOROW"))
+    finally:
+        R.session_pid = orig_walk
+        if keep_thread is None:
+            os.environ.pop("CODEX_THREAD_ID", None)
+        else:
+            os.environ["CODEX_THREAD_ID"] = keep_thread
+    ok("a walk that reads no row under an agent is the agent refusal, with no fallback pid",
+       not nr_ok and nr.get("refused") == "unresolved-agent" and nr.get("fallback_pid") is None,
+       nr)
+
+    # A SANDBOX THAT CANNOT START `ps` at all, as a real process tree: macOS sandbox-exec with
+    # exec of /bin/ps denied, the way Codex's seatbelt refuses it. The walk reads the same facts
+    # through libproc, so the claim resolves with no flag and release does not crash.
+    if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+        deny = ["/usr/bin/sandbox-exec", "-p",
+                '(version 1)(allow default)(deny process-exec (literal "/bin/ps"))']
+        probe = subprocess.run(deny + [sys.executable, "-c",
+                                       "import sys; sys.path.insert(0, %r); "
+                                       "from showrunner import util; "
+                                       "print(util.run(['ps', '-p', '1'])[0])"
+                                       % os.path.join(ROOT, "lib")],
+                               capture_output=True, text=True)
+        eq("(control) inside that profile ps cannot be started, and util.run says so with a "
+           "non-zero code instead of raising", probe.stdout.strip(), "126")
+        r = _session_tree(home, ["codex"],
+                          [["role", "claim", "owner", "--who", "sandboxed"],
+                           ["whoami", "--porcelain"], ["role", "release", "owner"]],
+                          env=t1, cwd=cfg.root, wrap=deny)
+        (s0, so0, se0), (_s1, so1, _se1), (s2, so2, se2) = r["outs"]
+        ok("where ps cannot start, a claim under codex resolves through libproc, no flag",
+           s0 == 0 and ("pid %s " % r["pids"][0]) in so0 and "ancestor-codex)" in so0,
+           (s0, so0, se0))
+        eq("...the next shell holds the role", (_seat_rows(so1) or {}).get("role"), "owner")
+        ok("...and release gives it back without crashing", s2 == 0 and "RELEASED" in so2,
+           (s2, so2, se2))
+        r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "app"]],
+                          env=t1, cwd=cfg.root, wrap=deny,
+                          args=("app-server", "--listen", "unix://"))
+        ok("...an app-server is still told apart there, from argv",
+           "ancestor-codex-app-server" in r["outs"][0][1], r["outs"][0])
+        sr("role", "release", "owner", "--force", campaign="alpha")
+        r = _session_tree(home, ["codex", "claude"],
+                          [["role", "claim", "owner", "--who", "inner"]],
+                          env=t1, cwd=cfg.root, wrap=deny)
+        ok("...and the nearest session process still wins: a claude under codex is the claude",
+           "ancestor-claude" in r["outs"][0][1] and ("pid %s " % r["pids"][1]) in r["outs"][0][1],
+           (r["pids"], r["outs"][0]))
+        sr("role", "release", "owner", "--force", campaign="alpha")
+    else:
+        skip("the sandbox-exec process tree", "sandbox-exec is macOS only")
+
+    # NEAREST WINS, both nestings. Claude started under codex records claude, and the codex
+    # thread id it inherited is not its session id.
+    r = _session_tree(home, ["codex", "claude"],
+                      [["role", "claim", "owner", "--who", "inner-claude"],
+                       ["role", "roster", "--json"]],
+                      env=dict(t1, CODEX_THREAD_ID="T-OUTER"), cwd=cfg.root)
+    holder = _first_holder(r["outs"][1][1])
+    eq("claude started under codex: the claude process is the session, not codex",
+       (holder.get("pid"), holder.get("pid_basis")), (str(r["pids"][1]), "ancestor-claude"))
+    ok("...and the codex thread id it inherited is NOT taken for its session",
+       r["outs"][0][0] == 0 and not holder.get("session"), (holder, r["outs"][0]))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+    r = _session_tree(home, ["claude", "codex"],
+                      [["role", "claim", "owner", "--who", "inner-codex"],
+                       ["role", "roster", "--json"]], env=t1, cwd=cfg.root)
+    holder = _first_holder(r["outs"][1][1])
+    eq("codex started under claude: the codex process is the session",
+       (holder.get("pid"), holder.get("pid_basis"), holder.get("session")),
+       (str(r["pids"][1]), "ancestor-codex", "T-ONE"))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+    # A ONE-COMMAND HELPER that merely starts with `codex` is not the session.
+    r = _session_tree(home, ["codex", "codex-linux-sandbox"],
+                      [["role", "claim", "owner", "--who", "sandboxed"],
+                       ["role", "roster", "--json"]], env=t1, cwd=cfg.root)
+    holder = _first_holder(r["outs"][1][1])
+    eq("under a codex-linux-sandbox helper, the OUTER codex is the session",
+       (holder.get("pid"), holder.get("pid_basis")), (str(r["pids"][0]), "ancestor-codex"))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+    # THE REFUSAL. A harness names the session (CODEX_THREAD_ID) and no session process is
+    # above the command: only a helper, and the ancestry cut above it.
+    r = _session_tree(home, ["codex-linux-sandbox"],
+                      [["role", "claim", "owner", "--who", "helper-only"]],
+                      env=t1, orphan=True, cwd=cfg.root)
+    hrc, hout, herr = r["outs"][0]
+    eq("a helper alone is never taken for the session, so the claim is REFUSED", hrc, 1)
+    ok("...as dead on arrival, not as a seat somebody else holds",
+       "REFUSED" in herr and "BLOCKED" not in herr and "CLAIMED" not in hout, (hout, herr))
+    eq("...and no seat was taken", seat_state(), [])
+    ok("...and it says how to claim with --pid and how to find the session's process",
+       "--pid <that pid>" in herr and "ps -o pid=,ppid=,comm=,args= -p $PPID" in herr, herr)
+    # The person's terminal: no harness variable, so its long-lived shell is still recorded.
+    r = _session_tree(home, ["bash"], [["role", "claim", "owner", "--who", "jo"]],
+                      env={"SHOWRUNNER_CAMPAIGN": "alpha", "SHOWRUNNER_SESSION": "PERSON"},
+                      orphan=True, cwd=cfg.root)
+    prc, pout, perr = r["outs"][0]
+    ok("a person's terminal still claims, with the NOTE that the shell is its liveness",
+       prc == 0 and "ppid-fallback" in pout and "NOTE: liveness" in perr, (prc, pout, perr))
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+    # A SHARED APP-SERVER: the pid proves only that the app runs.
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "app"]],
+                      env=t1, args=("app-server", "--listen", "unix://"), cwd=cfg.root)
+    arc, aout, aerr = r["outs"][0]
+    ok("a claim under a codex app-server records the app-server basis",
+       arc == 0 and "ancestor-codex-app-server" in aout, (arc, aout, aerr))
+    ok("...and says the seat can outlive this thread, naming `role release`",
+       "app-server" in aerr and "role release owner" in aerr, aerr)
+    sr("role", "release", "owner", "--force", campaign="alpha")
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "app"]],
+                      env=t1, args=("exec", "fix", "the", "app-server"), cwd=cfg.root)
+    ok("a codex exec whose PROMPT holds the word app-server is not an app-server",
+       r["outs"][0][0] == 0 and "ancestor-codex)" in r["outs"][0][1]
+       and "role release" not in r["outs"][0][2], r["outs"][0])
+    sr("role", "release", "owner", "--force", campaign="alpha")
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "app"]],
+                      env=dict(t1, SRCODE_AGENT_SESSION="T-ONE"), args=("app-server",),
+                      cwd=cfg.root)
+    ok("an app-server SRCode says is this session's alone claims without that note",
+       r["outs"][0][0] == 0 and "ancestor-codex-app-server" in r["outs"][0][1]
+       and "role release" not in r["outs"][0][2], r["outs"][0])
+    sr("role", "release", "owner", "--force", campaign="alpha")
+    r = _session_tree(home, ["codex"], [["role", "claim", "owner", "--who", "app"]],
+                      env=dict(t1, SRCODE_AGENT_SESSION="SOMEONE-ELSE"), args=("app-server",),
+                      cwd=cfg.root)
+    ok("...while one SRCode names for ANOTHER session still gets it",
+       r["outs"][0][0] == 0 and "role release owner" in r["outs"][0][2], r["outs"][0])
+    sr("role", "release", "owner", "--force", campaign="alpha")
+
+
+def test_one_rule_says_a_session_process_resolved():
+    group("one predicate says a basis proves a session process; Codex names, argv and thread "
+          "ids are read exactly")
+    from showrunner import util as U, cli as C
+    for basis in ("ancestor-claude", "ancestor-codex", "ancestor-codex-app-server"):
+        ok("%s is a resolved session process" % basis, U.is_resolved(basis), basis)
+    for basis in ("ppid-fallback", "unresolved", "supplied", "", None, "ancestor-codex-linux"):
+        ok("%r is not" % (basis,), not U.is_resolved(basis), basis)
+    names = {"codex": "ancestor-codex", "codex-app-server": "ancestor-codex-app-server",
+             "codex-x86_64-un": "ancestor-codex", "codex-aarch64-apple-darwin": "ancestor-codex",
+             "/opt/homebrew/bin/codex": "ancestor-codex",
+             "claude": "ancestor-claude", "codex-linux-san": None, "codex-linux-sandbox": None,
+             "codex-exec-server": None, "codex-code-mode-host": None, "codexx": None,
+             "exe": None, "node": None, "bwrap": None, "sandbox-exec": None}
+    for name, want in sorted(names.items()):
+        eq("a process named %s is %s" % (name, want or "not a session process"),
+           U.session_basis(name, ""), want)
+    argvs = {"/opt/bin/codex -c x=1 app-server --listen unix://": "ancestor-codex-app-server",
+             "codex app-server": "ancestor-codex-app-server",
+             "codex --full-auto app-server": "ancestor-codex-app-server",
+             "codex --model app-server": "ancestor-codex-app-server",
+             "codex exec fix the app-server": "ancestor-codex",
+             "codex --model o3 exec fix the app-server": "ancestor-codex",
+             "codex exec --profile my-app-server-thing": "ancestor-codex",
+             "codex": "ancestor-codex"}
+    for argv, want in sorted(argvs.items()):
+        eq("argv %r is %s" % (argv, want), U.session_basis("codex", argv), want)
+
+    # A PROGRAM THAT CANNOT BE STARTED is a non-zero code, not an exception.
+    noexec = os.path.join(tmpdir("noexec"), "not-executable")
+    with open(noexec, "w") as fh:
+        fh.write("#!/bin/sh\necho ran\n")
+    os.chmod(noexec, 0o644)
+    try:
+        rc_ne, _o, err_ne = U.run([noexec])
+        ok("util.run turns a program it cannot start into a non-zero code and the reason",
+           rc_ne not in (0, None) and "cannot start" in err_ne, (rc_ne, err_ne))
+    except OSError as exc:
+        ok("util.run turns a program it cannot start into a non-zero code and the reason",
+           False, repr(exc))
+    # OTHER NAMES FOR ONE PROCESS (libproc's short name and path): a Claude is recognized by
+    # path too, so the walk never steps past it to an outer Codex.
+    eq("a native Claude kept as .../claude/versions/<n> is a Claude",
+       U.session_basis("bash", None, paths=("2.1.3", "/u/.local/share/claude/versions/2.1.3")),
+       U.CLAUDE_BASIS)
+    eq("...and claude.exe is a Claude", U.session_basis("claude.exe"), U.CLAUDE_BASIS)
+    eq("a file merely named for a version is nothing",
+       U.session_basis("2.1.3", None, paths=("/u/app/versions/2.1.3",)), None)
+    eq("a truncated short name is matched through the program's path",
+       U.session_basis("codex-app-serv", "", paths=("/x/bin/codex-app-server",)),
+       U.CODEX_APP_SERVER_BASIS)
+    eq("a codex whose argv cannot be read takes the app-server basis, the weaker claim",
+       U.session_basis("codex", None), U.CODEX_APP_SERVER_BASIS)
+    eq("...while a readable argv without the subcommand is plain codex",
+       U.session_basis("codex", "codex exec --json"), U.CODEX_BASIS)
+    if sys.platform == "darwin":
+        row = U._libproc_row(os.getpid())
+        ok("libproc reads this process's parent and its argv",
+           bool(row) and row[0] == os.getppid() and bool(row[3]), row)
+    eq("libproc of a pid that does not exist is None, not an exception",
+       U._libproc_row(2 ** 22 + 12345), None)
+
+    # A LEAF CLAIM binds to any resolved session process, and to nothing weaker.
+    orig_g = G.session_pid
+    try:
+        for basis, want in (("ancestor-codex", 4242), ("ancestor-codex-app-server", 4242),
+                            ("ancestor-claude", 4242), ("ppid-fallback", None)):
+            G.session_pid = lambda b=basis: (4242, b)
+            eq("a leaf claim under %s binds to %s" % (basis, want), G._claim_pid(), want)
+    finally:
+        G.session_pid = orig_g
+
+    # CALLER_SESSION: CODEX_THREAD_ID is read LAST, and CODEX_SESSION_ID never.
+    keep = {k: os.environ.get(k) for k in ("SHOWRUNNER_SESSION", "CLAUDE_CODE_SESSION_ID",
+                                           "CLAUDE_SESSION_ID", "CODEX_THREAD_ID",
+                                           "CODEX_SESSION_ID")}
+    orig_walk = U.session_pid
+    try:
+        for k in keep:
+            os.environ.pop(k, None)
+        U.session_pid = lambda start=None: (4242, "ancestor-codex")
+        os.environ["CODEX_SESSION_ID"] = "ROOT-THREAD"
+        eq("CODEX_SESSION_ID, shared by every subagent thread, is never taken for the session",
+           U.caller_session(), "")
+        os.environ["CODEX_THREAD_ID"] = "THREAD"
+        eq("CODEX_THREAD_ID names the session under codex", U.caller_session(), "THREAD")
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "CLAUDE"
+        eq("...after every Claude name", U.caller_session(), "CLAUDE")
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        os.environ["SHOWRUNNER_SESSION"] = "MINE"
+        eq("...and after showrunner's own override", U.caller_session(), "MINE")
+        del os.environ["SHOWRUNNER_SESSION"]
+        U.session_pid = lambda start=None: (4242, "ancestor-claude")
+        eq("a Claude under codex does not take the codex thread id it inherited",
+           U.caller_session(), "")
+        U.session_pid = lambda start=None: (None, "unresolved")
+        eq("...while a command with no session process above it still reads the thread id",
+           U.caller_session(), "THREAD")
+    finally:
+        U.session_pid = orig_walk
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # A PID NAMESPACE, read from the status file, and the refusal's words for each answer.
+    d = tmpdir("nspid")
+    for name, body, want in (("nested", "Name:\tbash\nNSpid:\t812\t3\n", True),
+                             ("flat", "Name:\tbash\nNSpid:\t812\n", False),
+                             ("old", "Name:\tbash\nPid:\t812\n", None)):
+        p = os.path.join(d, name)
+        with open(p, "w") as fh:
+            fh.write(body)
+        eq("an NSpid line %s reads as %r" % (name, want), U.in_pid_namespace(p), want)
+    eq("...and an unreadable status file is 'cannot tell'",
+       U.in_pid_namespace(os.path.join(d, "absent")), None)
+
+    class _A(object):
+        role = "owner"
+    cfg = make_repo()
+    words = {ns: C._unresolved_agent_refusal(cfg, _A(), {"why": "no process",
+                                                         "pid_namespace": ns})
+             for ns in (True, False, None)}
+    ok("inside a PID namespace the refusal says to run outside the sandbox, and offers no "
+       "--pid, which no pid seen from inside could satisfy",
+       "outside the sandbox" in words[True] and "--pid" not in words[True], words[True])
+    ok("...outside one it gives --pid and the ps walk, and no sandbox story",
+       "--pid <that pid>" in words[False] and "outside the sandbox" not in words[False],
+       words[False])
+    ok("...and when it cannot tell, it gives both as conditions",
+       "--pid <that pid>" in words[None] and "outside the sandbox" in words[None]
+       and "If it does not" in words[None], words[None])
+
+    # Callers no longer spell a basis: the literal must not come back in a comparison.
+    for mod in ("graph", "roles", "cli"):
+        src = open(os.path.join(ROOT, "lib", "showrunner", mod + ".py")).read()
+        ok("%s.py compares no basis literal" % mod,
+           not re.search(r"""basis["')\]]*\s*[!=]=\s*["']ancestor-""", src), mod)
+
+
+def test_a_lease_held_through_a_codex_app_server_says_what_its_pid_proves():
+    group("a worktree lease held through a Codex app-server stays HELD, and every reader is told "
+          "the pid proves only the app, with the lock path to remove")
+    cfg = make_repo()
+    tree = "codex-tree"
+    os.makedirs(os.path.join(cfg.worktree_root, tree), exist_ok=True)
+    lock_dir = lease.Lease(cfg, tree).lock.dir
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    env = {k: v for k, v in os.environ.items() if k not in SESSION_ENV_VARS}
+    env["NO_COLOR"] = "1"
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        for basis, says in ((util.CODEX_APP_SERVER_BASIS, True), ("ancestor-codex", False)):
+            lease.Lease(cfg, tree).release(force=True)
+            lease.Lease(cfg, tree).acquire("THREAD-A", who="codex-a", pid=live.pid, basis=basis)
+            eq("[%s] the lease reads HELD" % basis, lease.Lease(cfg, tree).state()[0],
+               locks.HELD)
+            allow, msg, _d = lease.guard(cfg, "THREAD-B", tool="Write", tool_input={
+                "file_path": os.path.join(cfg.worktree_root, tree, "f.txt")})
+            eq("[%s] another thread's write is DENIED" % basis, allow, False)
+            p = subprocess.run([sys.executable, exe, "worktree", "enter", "--session",
+                                "THREAD-B", "--path", os.path.join(cfg.worktree_root, tree)],
+                               cwd=cfg.root, capture_output=True, text=True, env=env,
+                               stdin=subprocess.DEVNULL)
+            prompt = p.stdout
+            s = subprocess.run([sys.executable, exe, "lease", "status"], cwd=cfg.root,
+                               capture_output=True, text=True, env=env).stdout
+            for where, text in (("the denial", msg), ("the prompt", prompt),
+                                ("lease status", s)):
+                flat = re.sub(r"\s+", " ", text)
+                if says:
+                    ok("%s says the pid proves only that the Codex app is running" % where,
+                       "proves only that" in text and "Codex app is running" in text
+                       and "thread is open" in text, text)
+                    ok("...and gives the exact lock path to remove", lock_dir in text, text)
+                else:
+                    ok("[%s] %s carries no app-server note" % (basis, where),
+                       "Codex app-server" not in flat and lock_dir not in flat
+                       and ("held" in text.lower() or "holds" in text), text)
+    finally:
+        live.terminate()
+        live.wait()
+        lease.Lease(cfg, tree).release(force=True)
+
+
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
     for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
@@ -34587,7 +35105,11 @@ def main():
                test_work_since_block,
                test_unconfigured_checks,
                test_concurrency,
-               test_integration, test_worktree_lease, test_worktree_guard_from_inside_a_worktree,
+               test_integration, test_worktree_lease,
+               test_a_lease_held_through_a_codex_app_server_says_what_its_pid_proves,
+               test_a_codex_session_holds_its_seat_across_shells,
+               test_one_rule_says_a_session_process_resolved,
+               test_worktree_guard_from_inside_a_worktree,
                test_self_pin, test_install_provenance, test_install_from_ref, test_self_vendored_pin, test_roles,
                test_harness_installer_provenance, test_void_run, test_dispatch_guard,
                test_seat_and_whoami, test_crawler_seat_resolves_to_a_role,

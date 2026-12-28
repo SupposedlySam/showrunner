@@ -150,7 +150,10 @@ long-lived session and already returned a `basis` separating "proved it" from "c
 `lease` already consumed it and refused when nothing resolved; `lock acquire` already printed the
 warning. The roles path shared `locks.Lock` with all three and inherited none of the mitigation. It
 does now, and `role roster` surfaces STALE, because the only way to see a dead claim used to be
-calling `roles.roster()` from Python (#42, #48).
+calling `roles.roster()` from Python (#42, #48). When a harness names the session and nothing
+resolves, `role claim` without `--pid` refuses outright: the fallback pid is the calling shell,
+which exits with the command, so the claim would be dead on arrival. A person's terminal names no
+harness session, so there the claim is still taken, with the NOTE.
 
 **And the identity layers have nowhere to live.** `FIELDS` covers the mechanism — acquire, capacity,
 reports_to, may_create, writes, notes — and an unknown key warns rather than rejecting, so nothing
@@ -197,7 +200,15 @@ checkout — so `doctor` names which arrangement you are in, and warns when you 
 fact, and nothing consulted that record when a second session opened the directory and started
 editing. So a lease's holder is a **live process**, and `pid_basis` records how that pid was
 learned, because a hook is handed no PID and the answer comes from walking an ancestry: a lease
-resting on `ppid-fallback` is worth less than one resting on `ancestor-claude`. `enter` never
+resting on `ppid-fallback` is worth less than one resting on `ancestor-claude` or on a Codex
+process (`ancestor-codex`). The walk takes the nearest session process of either harness, matches
+Codex by exact name so its `codex-*` helpers are passed over, and `util.is_resolved` is the one
+predicate every caller asks. Where a sandbox cannot start `ps` (Codex's macOS seatbelt), the
+walk reads the same facts through libproc, and matches the program's path as well as its name,
+because the kernel's short name is the file's (`claude.exe`, or a version number under
+`claude/versions/`): a Claude it failed to recognize would hand the seat to an outer Codex. A Codex app-server (`ancestor-codex-app-server`) hosts many threads,
+so a lease on it outlives the holder's thread; the prompt, the denial and `lease status` say that
+its pid proves only that the app is running, and name the lock directory to remove. `enter` never
 blocks — a SessionStart hook cannot — so `enter` is where the prompt lives and `guard` is where the
 enforcement lives. It denies on exactly one condition: HELD by a different live session. FREE,
 STALE and UNREADABLE all allow, and none is an oversight — a stale holder is proved dead, and an

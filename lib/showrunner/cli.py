@@ -17,7 +17,8 @@ import time
 from . import (__version__, brief, campaign, collide, config, design, dispatch, events,
                galley, gates, reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
                worktree)
-from .util import (RESOLVED_BASIS, Refused, caller_session, die, eprint, git, now,
+from .util import (CODEX_APP_SERVER_BASIS, HARNESS_SESSION_VARS, Refused, caller_session, die,
+                   eprint, git, is_resolved, now, same_session,
                    package_root,
                    session_pid as util_session_pid,
                    rel, resolve_from_caller, run, short_session, slug, stamp)
@@ -1821,7 +1822,7 @@ def cmd_stop_gate(args):
         # The session's own jobs, read only for a refusal's wording: the decision never rests
         # on them, so a failed read costs the hint and nothing else.
         pid, basis = util_session_pid()
-        jobs = campaign.jobs_before(pid, time.time()) if basis == RESOLVED_BASIS else []
+        jobs = campaign.jobs_before(pid, time.time()) if is_resolved(basis) else []
         if jobs:
             ok, msg = gates.stop_gate(cfg, _graph(cfg), leaf_id=args.leaf, tree=tree, jobs=jobs)
     (print if ok else eprint)(msg)
@@ -1928,7 +1929,7 @@ def _rebind_claim_to_this_session(cfg, tree, verdict):
         if not entry or not entry.get("leaf"):
             return
         pid, basis = util_session_pid()
-        if basis != "ancestor-claude":
+        if not is_resolved(basis):
             return
         g = _graph(cfg)
         leaf = g.show(entry["leaf"])
@@ -1999,6 +2000,7 @@ def cmd_worktree_enter(args):
             who=h.get("who") or "?", session=short_session(h.get("session")),
             pid=h.get("pid"), since=stamp(h.get("ts")),
             basis=h.get("pid_basis") or "unrecorded",
+            caveat=lease.app_server_caveat(cfg, tree, h),
             sr=brief.sr_bin(cfg), tree=tree))
 
     # THE GUARD'S OWN ABSENCE, said where the reader is standing. The guard fails OPEN, so it
@@ -2593,6 +2595,9 @@ def cmd_role_claim(args):
             print("ALREADY HELD %s#%d by this session as %r — nothing changed"
                   % (args.role, args.seat, holder.get("who")))
         return 0
+    if not ok and holder.get("refused") == "unresolved-agent":
+        eprint(_unresolved_agent_refusal(cfg, args, holder))
+        return 1
     if not ok and holder.get("pid_basis") == "unresolved":
         print("showrunner: %s.\n  Nothing was claimed; that is said out loud rather than left to "
               "look like success." % holder.get("why"))
@@ -2603,14 +2608,67 @@ def cmd_role_claim(args):
         return 1
     print("CLAIMED %s#%d (pid %s — liveness basis: %s)"
           % (args.role, args.seat, holder.get("pid"), holder.get("pid_basis") or "?"))
-    if holder.get("pid_basis") != RESOLVED_BASIS:
+    if not is_resolved(holder.get("pid_basis")):
         # DEAD ON ARRIVAL IS THE WORST OUTCOME, so it is named at the moment of claiming rather
         # than discovered later as a fallback role. `lock acquire` prints the same warning for
         # the same reason; this path shared its mechanism and not its mitigation.
         eprint("NOTE: liveness rests on %r, not on a resolved session process. If that pid exits, "
                "this seat reads STALE and `whoami` will announce the fallback again — check with "
                "`%s role roster`." % (holder.get("pid_basis") or "?", brief.sr_bin(cfg)))
+    elif (holder.get("pid_basis") == CODEX_APP_SERVER_BASIS
+          and not same_session(os.environ.get("SRCODE_AGENT_SESSION"), session)):
+        # A SHARED APP-SERVER OUTLIVES THE THREAD. The seat is still this session's alone (it is
+        # keyed by session id), but its liveness is the app's: when this thread closes the seat
+        # keeps reading HELD until the app exits. Under SRCode, which names the session it runs,
+        # SRCode ends the thread with the process, so the note is not printed there.
+        eprint("NOTE: pid %s is a Codex app-server, which hosts many threads. It proves only that "
+               "the Codex app is running, not that this thread is open, so this seat stays HELD "
+               "after the thread closes, until the app exits. Give it up when you are done: "
+               "`%s role release %s%s`."
+               % (holder.get("pid"), brief.sr_bin(cfg), args.role,
+                  (" --seat %d" % args.seat) if args.seat else ""))
     return 0
+
+
+def _unresolved_agent_refusal(cfg, args, holder):
+    """The words for a `role claim` refused as dead on arrival: what happened, and the way out
+    that works where the reader stands. Inside a PID namespace `--pid` is no way out: `ps` and
+    the liveness check there see only the namespace."""
+    sr = brief.sr_bin(cfg)
+    head = ("REFUSED: %s. An agent harness names this session (%s), so this command runs in a "
+            "shell that exits with it; a seat keyed to that shell would read STALE on your next "
+            "command." % (holder.get("why"), ", ".join(
+                v for v in HARNESS_SESSION_VARS if os.environ.get(v))))
+    pid_way = ("Find the session's long-lived process and pass it: walk up from this shell with\n"
+               "    ps -o pid=,ppid=,comm=,args= -p $PPID\n"
+               "  repeating with each ppid until the row is your agent's own process (claude, "
+               "codex, or the program that runs your session), then\n"
+               "    %s role claim %s --pid <that pid>" % (sr, args.role))
+    sandbox_way = ("this command cannot see the session's process, because it runs inside a "
+                   "sandbox with its own PID namespace (Codex on Linux runs commands under bwrap "
+                   "with --unshare-pid). A seat cannot be held or read from inside it: every "
+                   "pid outside reads as gone. Run `%s role claim %s` outside the sandbox."
+                   % (sr, args.role))
+    if holder.get("ps_error"):
+        text = ("%s\n  Nothing was claimed. `ps` could not run here (%s), and no session "
+                "process was found above this command. A sandbox that refuses `ps` is the usual "
+                "cause (Codex's macOS seatbelt sandbox does). Run `%s role claim %s` outside the "
+                "sandbox." % (head, holder.get("ps_error"), sr, args.role))
+        if os.environ.get("CODEX_SANDBOX") == "seatbelt":
+            # Measured under Codex's seatbelt: a command's own parent is the codex process,
+            # and the liveness check reads it as alive from inside the sandbox.
+            text += ("\n  Or, from inside it, typed directly in the command (not in a nested "
+                     "shell, whose parent would be that shell):\n    %s role claim %s --pid $PPID"
+                     % (sr, args.role))
+        return text
+    ns = holder.get("pid_namespace")
+    if ns:
+        return "%s\n  Nothing was claimed. %s" % (head, sandbox_way[0].upper() + sandbox_way[1:])
+    if ns is False:
+        return "%s\n  Nothing was claimed. %s" % (head, pid_way)
+    return ("%s\n  Nothing was claimed. Whether this command runs in its own PID namespace could "
+            "not be read, so both cases:\n  - If it does not: %s\n  - If it does: %s"
+            % (head, pid_way, sandbox_way))
 
 
 def cmd_role_release(args):
@@ -3230,6 +3288,8 @@ def cmd_lease_status(args):
               % ("", basis,
                  "  ← the session process was NOT identified; this pid is its parent, so a "
                  "dead session may still read as HELD" if basis == "ppid-fallback" else ""))
+        if r.get("caveat"):
+            print(r["caveat"].rstrip("\n"))
         if not r["exists"]:
             print("%-28s   NOTE: %s no longer exists on disk, but the lease does — a lease "
                   "outliving its tree is stale state, not a holder" % ("", r["path"]))

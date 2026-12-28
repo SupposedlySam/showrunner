@@ -35,7 +35,8 @@ import re
 import shutil
 
 from . import locks
-from .util import now, rel, same_session, session_pid, short_session, stamp
+from .util import (CODEX_APP_SERVER_BASIS, now, rel, same_session, session_pid, short_session,
+                   stamp)
 
 PREFIX = "worktree:"
 INTERACTIVE = "interactive"
@@ -173,7 +174,7 @@ This worktree is held by another live session.
   holder   {who}  (session {session}, pid {pid}, alive, this boot)
   since    {since}
   basis    {basis}
-
+{caveat}
 Your writes here will be DENIED while that holds: `worktree guard` is registered on
 PreToolUse and refuses exactly this case. Pick one:
 
@@ -185,12 +186,27 @@ showrunner: DENIED — {what} inside worktree {tree}, which another LIVE session
   holder   {who}  (session {session}, pid {pid}, alive, this boot)
   since    {since}
   basis    {basis}
-
+{caveat}
 Two sessions editing one tree lose work silently — the second write wins and neither session
 is told. This is the lease refusing, not a permissions error, and retrying will not help.
 
 """ + REMEDIES
 
+
+
+def app_server_caveat(cfg, tree, holder):
+    """The words a reader of a lease held through a Codex app-server needs, or "".
+
+    The lease stays HELD: the app-server is alive, and a live holder is never reclaimed by a
+    guess. But one app-server hosts many threads, so its pid proves only that the Codex app is
+    running, not that the holder's thread is still open, and only the reader can find that out.
+    So the reader is told that, and given the one path to remove once they know."""
+    if (holder or {}).get("pid_basis") != CODEX_APP_SERVER_BASIS:
+        return ""
+    return ("  NOTE     pid %s is a Codex app-server, which hosts many threads. It proves only "
+            "that\n           the Codex app is running, not that the holder's thread is open. "
+            "Once you\n           know that thread is gone, remove the lease:\n"
+            "             rm -r '%s'\n" % (holder.get("pid"), Lease(cfg, tree).lock.dir))
 
 def enter(cfg, session, path=None, who=None):
     """SessionStart: work out who holds this tree and say so. Never blocks, never denies.
@@ -792,7 +808,8 @@ def guard(cfg, session, tool=None, tool_input=None, cwd=None, sr=None):
             what=what, tree=tree, sr=sr,
             who=h.get("who") or "?", session=short_session(h.get("session")),
             pid=h.get("pid"), since=stamp(h.get("ts")),
-            basis=h.get("pid_basis") or "unrecorded"), {"tree": tree, "holder": h}
+            basis=h.get("pid_basis") or "unrecorded",
+            caveat=app_server_caveat(cfg, tree, h)), {"tree": tree, "holder": h}
 
     return _noticed("allow: %s held by nobody else" % ", ".join(trees),
                     {"trees": trees})
@@ -1831,6 +1848,7 @@ def status(cfg, tree=None):
             "state": state,
             "holder": h or {},
             "pid_basis": (lease.holder() or {}).get("pid_basis") if h else "",
+            "caveat": app_server_caveat(cfg, t, h) if state == locks.HELD else "",
             "path": os.path.join(cfg.worktree_root, t),
             "exists": os.path.isdir(os.path.join(cfg.worktree_root, t)),
             "checked": now(),

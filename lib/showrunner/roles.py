@@ -51,7 +51,9 @@ import json
 import os
 
 from . import locks
-from .util import (pid_alive, same_session, session_pid, short_session, slug,
+from .util import (agent_session_env, caller_session, in_pid_namespace, is_resolved, pid_alive,
+                   ps_refusal, same_session,
+                   session_pid, short_session, slug,
                    user_config_dir)
 
 # PRECEDENCE HERE IS THE OPPOSITE OF `config.json`'s, AND THAT IS DELIBERATE. Both files live in
@@ -637,10 +639,30 @@ def claim(cfg, role, session, pid=None, who=None, seat=0, quiet_stale=False):
     basis = "supplied"
     if pid is None:
         pid, basis = session_pid()
+        if pid is None and agent_session_env():
+            # Nothing at all to record, under an agent: the refusal says why, because the way
+            # out differs when `ps` itself was refused (a sandbox) from when the walk found none.
+            return False, {"pid_basis": basis, "role": role, "refused": "unresolved-agent",
+                           "fallback_pid": None, "pid_namespace": in_pid_namespace(),
+                           "ps_error": ps_refusal(),
+                           "why": "no session process was found above this command, so the "
+                                  "claim would have no liveness at all; it was NOT taken"}
         if pid is None:
             return False, {"pid_basis": basis, "role": role,
                            "why": "no session process could be resolved, so this claim would "
                                   "have no liveness at all and was NOT taken"}
+        if not is_resolved(basis) and agent_session_env():
+            # DEAD ON ARRIVAL, REFUSED. A harness named this session, so an agent ran this
+            # command, and an agent's command runs in a shell that exits with it: the fallback
+            # pid is that shell, and the seat would read STALE on the next call. A person's own
+            # terminal (only `SHOWRUNNER_SESSION`, or nothing) keeps the fallback, because there
+            # the parent is the long-lived interactive shell.
+            return False, {"pid_basis": basis, "role": role, "refused": "unresolved-agent",
+                           "fallback_pid": pid, "pid_namespace": in_pid_namespace(),
+                           "ps_error": ps_refusal(),
+                           "why": "no agent session process was found above this command, so "
+                                  "the only pid to record is this command's own shell, which "
+                                  "exits with it; the claim was NOT taken"}
     ok = lock.acquire(pid, who or session or "?", session=session,
                       extra={"role": role, "seat": str(seat), "pid_basis": basis},
                       quiet_stale=quiet_stale)
@@ -659,6 +681,13 @@ def release(cfg, role, pid=None, seat=0, force=False):
     before = lock.holder()
     if pid is None:
         pid = session_pid()[0] or os.getpid()
+        # THE SEAT'S OWN SESSION MAY GIVE IT UP. Where the walk cannot reach the recorded pid
+        # (a sandbox that refuses `ps`, or a claim made with `--pid`), the session id is what
+        # identifies the holder, as it does for a re-seat. An empty id matches nothing.
+        mine = caller_session()
+        if (before and not force and str(before.get("pid")) != str(pid) and mine
+                and same_session(before.get("session"), mine)):
+            pid = before.get("pid")
     return lock.release(pid=pid, force=force), before
 
 
@@ -1210,7 +1239,7 @@ def reseat_after_reload(cfg, session):
                 continue
             recorded = str(holder.get("pid") or "")
             mine, basis = session_pid()
-            if not mine or basis != "ancestor-claude" or recorded == str(mine):
+            if not mine or not is_resolved(basis) or recorded == str(mine):
                 return ""
             if pid_alive(recorded):
                 # NOT REBOUND, and the message must not imply you were denied the ROLE — you
