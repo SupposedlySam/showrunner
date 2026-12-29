@@ -583,16 +583,18 @@ same orchestrator-side waker that reads `owed` today. Mid-turn, PostToolUse `add
 |---|---|---|
 | showrunner `worktree-guard`, `dispatch-guard`, `pipeline-status-gate`, `wake-gate` (PreToolUse Bash) | works with a named change | registered in the per-Crawler `CODEX_HOME` with a trusted hash (H5: project hooks are not loaded in a worktree); paths absolute instead of `$CLAUDE_PROJECT_DIR`; `Write`/`Edit` parts read `apply_patch` |
 | showrunner `reach-gate` | works with a named change | as above; its `Read`, `TodoWrite`, `NotebookEdit` parts have no Codex tool and are not carried |
-| game_loop `guard-writes` | works with a named change | as above, `apply_patch` paths parsed |
-| game_loop `guard-mcp` | works with a named change | matcher `mcp__.*` (H9) |
-| game_loop `crongate` | cannot work | Codex has no CronCreate; not carried |
-| game_loop `limitgate` | cannot work as written | Codex limits come from `token_count.rate_limits` (R6), not a status line; a Codex limit reader replaces it |
+| game_loop `guard-writes` (PreToolUse `Write\|Edit\|NotebookEdit\|Bash`) | works with a named change | as above; its Bash branch reads `tool_input.command`, which Codex sends for the shell (H9); `apply_patch` reaches neither branch, so its paths are parsed from the patch text |
+| game_loop `guard-mcp` (PreToolUse `mcp__.*`) | works with a named change | registered as above; Codex names MCP tools `mcp__<server>__<tool>`, so the matcher is unchanged (H9) |
+| game_loop `crongate` (PreToolUse `CronCreate`) | cannot work | Codex has no CronCreate; not carried |
+| game_loop `limitgate` (PreToolUse `Write\|Edit\|NotebookEdit\|Bash`) | cannot work as written | its usage trigger reads the status-line snapshot, and its context trigger and spawn brake read the context size `stopgate` takes from a Claude transcript; Codex limits come from `token_count.rate_limits` (R6), so a Codex limit reader replaces both readings. The shell gate it also hosts judges only the Bash command text (H9) and works with the registration change above |
 | SRCode `ask-first`, `heavy-route` (PreToolUse) | works with a named change | registered and trusted per Crawler; `SRCODE_CLI` must reach the hook (H13 says it does) |
 | showrunner `whoami` (SessionStart) | works | `additionalContext` (H12) |
 | SRCode `crawler-start` (SessionStart) | works | same |
-| showrunner `future-tense-gate`, `unresearched-gate`, `inert-crawler-gate`; game_loop `stopgate` (Stop) | work with a named change | a block continues the turn (H11); each reads the rollout through `provider.transcript` |
-| game_loop `remindhook`, llm_chat `llm-chat-deliver` (PostToolUse, UserPromptSubmit) | work | `additionalContext` (H12) |
-| showrunner `github-waker`, `crawler-waker`; game_loop `watchdog`; llm_chat `llm-chat-wake` (asyncRewake) | cannot work as hooks | H14; replaced by the external resume step above |
+| game_loop `stopgate` (Stop) | works with a named change | it blocks with exit 2 and stderr, and only a JSON `decision: block` was measured (H11), so the exit-2 block is not measured; it reads the context size from the transcript, through `provider.transcript` |
+| showrunner `future-tense-gate`, `unresearched-gate`, `inert-crawler-gate` (Stop) | work with a named change | a block continues the turn (H11); each reads the rollout through `provider.transcript` |
+| game_loop `remindhook` (PreToolUse `Bash\|Write\|Edit\|NotebookEdit\|mcp__.*`, PostToolUse `.*`, UserPromptSubmit, Stop) | works with a named change | `additionalContext` on PostToolUse and UserPromptSubmit (H12); on PreToolUse it is not measured. On Stop a `block_stop` rule blocks one turn-end with JSON `decision: block` (H11), matched against the last assistant text, which it reads through `provider.transcript` |
+| llm_chat `llm-chat-deliver` (PostToolUse, UserPromptSubmit) | works | `additionalContext` (H12) |
+| showrunner `github-waker`, `crawler-waker`; game_loop `watchdog` (Stop); llm_chat `llm-chat-wake` (asyncRewake) | cannot work as hooks | H14; replaced by the external resume step above |
 | statusLine | cannot work | no equivalent |
 
 ---
