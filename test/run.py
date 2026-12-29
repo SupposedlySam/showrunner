@@ -1491,6 +1491,186 @@ def test_config_refusals():
            not bad, bad)
 
 
+# ===================================================== CORE: the reclaim gate is under locks/
+def test_a_reclaim_gate_leaves_the_tree_clean():
+    group("Taking over a dead lock leaves nothing git can see: a seat, a lease and a named lock, "
+          "under the ignore file init writes and under the one the previous version wrote")
+    import contextlib
+    import fcntl
+    import io
+
+    def status(cfg):
+        return sh(["git", "status", "--porcelain", "-uall"], cfg.root).stdout
+
+    def retake(lock):
+        lock.acquire(DeadPid().pid, "ghost")
+        with contextlib.redirect_stderr(io.StringIO()):
+            return lock.acquire(os.getpid(), "me", wait=0)
+
+    current = config.state_ignore_text()
+    # The previous version wrote exactly this text without the `*.reclaim` line.
+    previous = "".join(l for l in current.splitlines(True) if l.strip() != "*.reclaim")
+    ok("the ignore file init writes carries a rule for the reclaim gates older versions left "
+       "beside the lock, and the previous version's file is that text without it",
+       previous != current, current)
+    for label, text in (("the ignore file init writes", current),
+                        ("the previous version's ignore file", previous)):
+        cfg = make_repo()
+        with open(os.path.join(cfg.root, ".showrunner", ".gitignore"), "w") as fh:
+            fh.write(text)
+        sh(["git", "add", "-A"], cfg.root)
+        sh(["git", "commit", "-q", "-m", "ignore file"], cfg.root)
+        eq("%s: the tree starts clean" % label, status(cfg), "")
+
+        seat = roles._seat_lock(cfg, "orchestrator", 0)
+        roles.claim(cfg, "orchestrator", "S-dead", pid=DeadPid().pid, who="ghost")
+        got, _h = roles.claim(cfg, "orchestrator", "S-live", pid=os.getpid(), who="me",
+                              quiet_stale=True)
+        ok("%s: a seat held by a dead pid is taken over" % label,
+           got and seat.state()[0] == locks.HELD, (got, seat.state()))
+        lease_lock = lease.Lease(cfg, "t1").lock
+        named = locks.Lock(cfg.lock_root, "device")
+        for what, lock in (("a lease", lease_lock), ("a named lock", named)):
+            ok("%s: %s held by a dead pid is taken over" % (label, what), retake(lock),
+               lock.state())
+        eq("%s: after a seat, a lease and a named lock are taken over, git status is empty"
+           % label, status(cfg), "")
+        # THE COMPANION: an empty status is also what a reclaim that never used the gate leaves.
+        for what, lock in (("seat", seat), ("lease", lease_lock), ("named lock", named)):
+            ok("%s: ...and the %s's gate was really used: it is at %s" % (label, what, lock.gate),
+               os.path.isfile(lock.gate), sorted(os.listdir(os.path.dirname(lock.gate)))
+               if os.path.isdir(os.path.dirname(lock.gate)) else "no gate folder")
+        ok("%s: ...and the reclaim did not create a gate file beside the seat" % label,
+           not os.path.exists(seat.legacy_gate), seat.legacy_gate)
+
+        # A GATE AN OLDER VERSION LEFT beside the seat. The status check can see it, which is what
+        # makes the empty status above mean something, and only the ignore rule hides it.
+        open(seat.legacy_gate, "w").close()
+        rel = os.path.relpath(seat.legacy_gate, cfg.root)
+        if text is previous:
+            ok("%s: a gate left beside the seat by an older version IS reported by git status"
+               % label, rel in status(cfg), status(cfg))
+        else:
+            eq("%s: a gate left beside the seat by an older version is ignored" % label,
+               status(cfg), "")
+        seat.release(force=True)
+        lease_lock.release(force=True)
+        named.release(force=True)
+
+    # THE GATE ITSELF, at its path under locks/: held elsewhere, the reclaim loses, touches nothing.
+    root = tmpdir("reclaim-gate")
+    lock, dead = _stale(root, "n")
+    os.makedirs(os.path.dirname(lock.gate), exist_ok=True)
+    fd = os.open(lock.gate, os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        res = _bounded("a reclaim with the gate held elsewhere", 5,
+                       lambda: _caught(lambda: lock.acquire(os.getpid(), "N", wait=0)))
+        if res:
+            ok("while another reclaimer holds the gate under locks/, acquire returns False and "
+               "leaves the stale lock in place",
+               res[0] is None and res[1] is False and lock.state()[0] == locks.STALE,
+               (res, lock.state()))
+    finally:
+        os.close(fd)
+
+    # TWO VERSIONS AT ONCE. An older session flocks the gate beside the lock. Where that file
+    # exists, the reclaim takes it too, so the two cannot both be inside.
+    lock, dead = _stale(root, "o")
+    fd = os.open(lock.legacy_gate, os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        res = _bounded("a reclaim while an older version holds its gate", 5,
+                       lambda: _caught(lambda: lock.acquire(os.getpid(), "O", wait=0)))
+        if res:
+            ok("while an older version holds the gate beside the lock, acquire returns False "
+               "and leaves the stale lock in place",
+               res[0] is None and res[1] is False and lock.state()[0] == locks.STALE,
+               (res, lock.state()))
+    finally:
+        os.close(fd)
+    with contextlib.redirect_stderr(io.StringIO()):
+        ok("...and once the older version lets go, the reclaim succeeds",
+           lock.acquire(os.getpid(), "O", wait=0) is True, lock.state())
+    lock.release(force=True)
+    # Where it does not exist, the reclaim does not make it.
+    lock, dead = _stale(root, "p")
+    with contextlib.redirect_stderr(io.StringIO()):
+        got = lock.acquire(os.getpid(), "P", wait=0)
+    ok("with no gate beside the lock, the reclaim succeeds and does not create one",
+       got is True and not os.path.exists(lock.legacy_gate) and os.path.isfile(lock.gate),
+       sorted(os.listdir(root)))
+    lock.release(force=True)
+
+    # locks/ MADE BY SOMEBODY ELSE FIRST: the folder exists and holds no gate for this lock, which
+    # is what a reclaimer sees when another one has just created it.
+    root = tmpdir("reclaim-gate-dir-exists")
+    lock, dead = _stale(root, "q")
+    os.makedirs(os.path.dirname(lock.gate), exist_ok=True)
+    with contextlib.redirect_stderr(io.StringIO()):
+        res = _caught(lambda: lock.acquire(os.getpid(), "Q", wait=0))
+    ok("a locks/ folder that already exists is used, not an error",
+       res[0] is None and res[1] is True and os.path.isfile(lock.gate), res)
+    lock.release(force=True)
+
+    # A locks/ FOLDER THAT CANNOT BE WRITTEN: the gate cannot be created in it. That is a refusal
+    # naming the lock, never a lost race a --wait loop would keep retrying.
+    root = tmpdir("reclaim-gate-dir-frozen")
+    lock, dead = _stale(root, "r")
+    os.makedirs(os.path.dirname(lock.gate), exist_ok=True)
+    with _Frozen(os.path.dirname(lock.gate)):
+        res = _bounded("a reclaim whose locks/ folder is read-only", 5,
+                       lambda: _caught(lambda: lock.acquire(os.getpid(), "R", wait=0.3,
+                                                            poll=0.05)))
+    if res:
+        exc, got, err = res
+        ok("a locks/ folder the gate cannot be created in is refused as Unwritable, naming the "
+           "lock and the reason", _is_unwritable(exc) and lock.dir in str(exc)
+           and "Permission denied" in str(exc), (got, str(exc), err[-200:]))
+        eq("...and the lock is still STALE, still the dead holder's",
+           (lock.state()[0], str((lock.state()[1] or {}).get("pid"))), (locks.STALE, str(dead)))
+    _rmtree_writable(root)
+
+    # AN OLDER VERSION'S GATE THAT EXISTS AND CANNOT BE OPENED. Going ahead could put two
+    # reclaimers inside, and waiting cannot fix it, so it is the same refusal.
+    root = tmpdir("reclaim-legacy-unopenable")
+    lock, dead = _stale(root, "s")
+    open(lock.legacy_gate, "w").close()
+    os.chmod(lock.legacy_gate, 0)
+    try:
+        res = _bounded("a reclaim whose older gate cannot be opened", 5,
+                       lambda: _caught(lambda: lock.acquire(os.getpid(), "S", wait=0.3,
+                                                            poll=0.05)))
+    finally:
+        os.chmod(lock.legacy_gate, 0o644)
+    if res:
+        exc, got, err = res
+        ok("an older version's gate that exists and cannot be opened is refused as Unwritable, "
+           "naming the lock", _is_unwritable(exc) and lock.dir in str(exc)
+           and "Permission denied" in str(exc), (got, str(exc), err[-200:]))
+        eq("...and the lock is still STALE, still the dead holder's",
+           (lock.state()[0], str((lock.state()[1] or {}).get("pid"))), (locks.STALE, str(dead)))
+
+    # THE RENAME REFUSED, with the gate under locks/ already there: the flock is taken, and it is
+    # the move of the lock folder out of the read-only root that fails.
+    root = tmpdir("unwritable-rename-gate")
+    lock, dead = _stale(root, "x")
+    os.makedirs(os.path.dirname(lock.gate), exist_ok=True)
+    open(lock.gate, "w").close()
+    with _Frozen(root):
+        res = _bounded("a read-only root whose gate under locks/ exists", 5,
+                       lambda: _caught(lambda: lock.acquire(os.getpid(), "me", wait=0.3,
+                                                            poll=0.05)))
+    if res:
+        exc, got, err = res
+        ok("a stale lock whose folder cannot be MOVED is refused, naming it and the reason",
+           _is_unwritable(exc) and lock.dir in str(exc)
+           and "Permission denied" in str(exc), (got, str(exc), err[-200:]))
+        eq("...and it is still STALE, still the dead holder's",
+           (lock.state()[0], str((lock.state()[1] or {}).get("pid"))), (locks.STALE, str(dead)))
+    _rmtree_writable(root)
+
+
 # ==================================================== CORE: the user layer
 def test_user_config_layer():
     group("A user-level config.json, merged BENEATH the repo's")
@@ -36296,7 +36476,7 @@ def test_a_lease_held_through_a_codex_app_server_says_what_its_pid_proves():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,

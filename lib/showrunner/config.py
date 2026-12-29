@@ -80,7 +80,11 @@ STATE_IGNORE_SECTIONS = [
       "sessions.json",
       "routing.jsonl",
       "waiting.jsonl", "events.jsonl", "hook-heartbeat.jsonl", "fail-open.jsonl",
-      "*.lock", "baseline.json",
+      "*.lock",
+      # A reclaim flocks a file under locks/, which is ignored already; this covers the file
+      # older versions flock beside each lock, which nothing removes.
+      "*.reclaim",
+      "baseline.json",
       "integration-commit.json", "archive/",
       # Written by `add --body-file` (bodyfile.py) and by `integrate` (campaign.py) straight
       # into state_dir. Both reached a SHARED consumer untracked and unignored, and the first

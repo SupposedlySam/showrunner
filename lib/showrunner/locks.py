@@ -78,11 +78,23 @@ def _same_holder(a, b):
     return all((a or {}).get(k) == (b or {}).get(k) for k in ("pid", "boot", "ts"))
 
 
+# THE RECLAIM GATE'S FOLDER, under the lock's own root. Every `.showrunner/.gitignore` a
+# consumer has carries a slash-less `locks/`, which git matches at any depth, so a gate here is
+# ignored in every root inside the state dir with no installer run. Beside the lock it was not:
+# `*.lock` ignores the lock folders and nothing ignored the gate, so taking over a dead role seat
+# left `.showrunner/roles/.<seat>.reclaim` untracked. No reader lists `locks` as a lock or a
+# seat: they all list names ending in `.lock`.
+GATE_DIR = "locks"
+
+
 class Lock:
     def __init__(self, root, name):
         self.name = name
         self.root = root
         self.dir = os.path.join(root, "%s.lock" % name)
+        self.gate = os.path.join(root, GATE_DIR, ".%s.reclaim" % name)
+        # Where older versions flock the gate. Taken too when it exists; see `_hold_legacy_gate`.
+        self.legacy_gate = os.path.join(root, ".%s.reclaim" % name)
 
     # -- introspection -----------------------------------------------------
     def _read(self, key):
@@ -327,18 +339,27 @@ class Lock:
         holder that was judged dead. Raises `Unwritable` when the folder cannot be removed — it
         is then left exactly as it was, still STALE.
 
-        RECLAIMERS ARE SERIALISED by a flock on a hidden file beside the lock (it does not end in
-        `.lock`, so no reader lists it), and the state is read again INSIDE it. Two acquirers that
-        both read STALE would otherwise both delete: the second one's delete lands on the lock
-        the first has just made. With the gate, the second finds a holder that is not the one it
-        judged and leaves it alone, so nothing is ever renamed back.
+        RECLAIMERS ARE SERIALISED by a flock on a hidden file, `self.gate`, in the `locks/`
+        folder under the lock's root (see GATE_DIR), and the state is read again INSIDE it. Two
+        acquirers that both read STALE would otherwise both delete: the second one's delete lands
+        on the lock the first has just made. With the gate, the second finds a holder that is not
+        the one it judged and leaves it alone, so nothing is ever renamed back.
+
+        The folder is made here, and `exist_ok` lets two reclaimers make it at once. A root or a
+        `locks/` folder that cannot be written raises `Unwritable`, as an unopenable gate always
+        has: waiting cannot fix it, so it is never reported as a lost race.
+
+        The gate file is never removed. Unlinking a file that others flock lets the next opener
+        create a new one and lock that, and then two processes are inside "the" gate at once.
         """
-        gate = os.path.join(self.root, ".%s.reclaim" % self.name)
+        gate = self.gate
         try:
+            os.makedirs(os.path.dirname(gate), exist_ok=True)
             fd = os.open(gate, os.O_CREAT | os.O_RDWR, 0o644)
         except OSError as exc:
             raise self._unremovable(h, exc)
         try:
+            legacy = None
             if fcntl is not None:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -347,6 +368,9 @@ class Lock:
                         return False
                     # A filesystem without flock serialises nothing, which is what this did
                     # before the gate existed; refusing every reclaim there would wedge it.
+            taken, legacy = self._hold_legacy_gate(h)
+            if not taken:
+                return False
             state, now_h = self.state()
             if state != STALE or not _same_holder(now_h, h):
                 return False
@@ -355,7 +379,45 @@ class Lock:
             except OSError as exc:
                 raise self._unremovable(h, exc)
         finally:
+            if legacy is not None:
+                os.close(legacy)
             os.close(fd)
+
+    def _hold_legacy_gate(self, h):
+        """Also flock the gate older versions use, beside the lock, when that file exists.
+
+        Returns (taken, fd): (True, None) when there is no such file, (True, fd) when it is held,
+        (False, None) when another process holds it — a lost race, as for the gate itself.
+
+        TWO VERSIONS AT ONCE. An older session flocks `self.legacy_gate`; on separate gates the
+        two would not serialise, and the re-read inside the gate does not cover that: it is a
+        read followed later by a rename, so a reclaimer whose read came before the other's
+        rename goes on to rename the lock the other has just made. Every root where an older
+        version ever reclaimed keeps that file (nothing removes it), so there both versions lock
+        one inode.
+
+        WHAT THIS DOES NOT COVER: where the file does not exist yet, an older version can create
+        it after this looked. That needs an older and a newer reclaimer on one lock, judging one
+        dead holder, at the same moment, on a lock no older version had reclaimed before. Closing
+        it would mean creating the file here, which is the stray this gate moved to avoid.
+
+        A file that exists and cannot be opened raises `Unwritable`, as an older version does on
+        that same file: going ahead could put two reclaimers inside, and waiting cannot fix it.
+        """
+        try:
+            fd = os.open(self.legacy_gate, os.O_RDWR)
+        except FileNotFoundError:
+            return True, None
+        except OSError as exc:
+            raise self._unremovable(h, exc)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    os.close(fd)
+                    return False, None
+        return True, fd
 
     def _unremovable(self, h, exc):
         return Unwritable(
