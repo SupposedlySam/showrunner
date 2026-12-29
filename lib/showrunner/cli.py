@@ -15,8 +15,8 @@ import sys
 import time
 
 from . import (__version__, brief, campaign, collide, config, design, dispatch, events,
-               galley, gates, reach, graph as G, harness, lanes, lease, locks, pin, roles, wake,
-               worktree)
+               galley, gates, reach, graph as G, harness, lanes, lease, locks, pin, provider,
+               roles, wake, worktree)
 from .util import (CODEX_APP_SERVER_BASIS, HARNESS_SESSION_VARS, Refused, caller_session, die,
                    eprint, git, is_resolved, now, same_session,
                    package_root,
@@ -1110,6 +1110,10 @@ def cmd_doctor(args):
         except (OSError, subprocess.SubprocessError) as exc:
             print("  %s dispatch.claude_bin --version could not run: %s"
                   % (YEL + "warn " + OFF, exc))
+
+    # THE CODEX CHECKS, only when the config names Codex: the same ones `spawn --launch` runs,
+    # so a missing sign-in or a model Codex does not list shows before a spawn finds it.
+    bad += _doctor_codex(cfg)
 
     # #22 — knowable from the config with nothing running, so it is worth saying here rather
     # than one Crawler at a time in the middle of a fan-out.
@@ -3970,6 +3974,118 @@ def _child_session_check(cfg, child, caller, rehearsing=False):
     die(msg, code=2)
 
 
+def _where_set(cfg, key):
+    """Which file a dispatch config key came from, for a refusal to name."""
+    layer, path = _config_source(cfg, "lanes" if key.startswith("lanes[") else key)
+    return "%s config %s" % (layer, path) if path else "showrunner's defaults"
+
+
+def _codex_checks(cfg, leaf_id, actor, branch, decision, steps):
+    """(facts, passed, refusal): the Codex preflight for this leaf. `refusal` is the first
+    failing check's message, or the launch refusal when every check passed."""
+    crawler = worktree.crawler_name(leaf_id, actor)
+    model, key = dispatch.model_source(cfg, decision)
+    prov = provider.for_name(provider.CODEX)
+    facts = {}
+    try:
+        prov.preflight(cfg, model, model_key=key, crawler=crawler,
+                       branch=branch or worktree.branch_for(leaf_id),
+                       worktree=worktree.worktree_path(cfg, crawler),
+                       where=lambda k: _where_set(cfg, k), steps=steps, facts=facts)
+    except Refused as exc:
+        return facts, False, str(exc)
+    return facts, True, prov.launch_refusal()
+
+
+def _provider_step(cfg, args, leaf, decision, base_seen):
+    """The provider this spawn's Crawler runs on, checked before anything is made.
+
+    Returns None to carry on, or the exit code of a dry run that ended here. Claude runs no
+    process and prints nothing, so a Claude spawn is what it was. A provider value showrunner
+    does not know is refused, never read as Claude. A Codex `--launch` runs every Codex check and
+    is refused either way, at the first failing check or by the launch refusal; without
+    `--launch` nothing starts, so no check runs and one line says so.
+    """
+    launching = bool(getattr(args, "launch", False))
+    rehearsing = bool(getattr(args, "dry_run", False))
+    nothing = "\nNothing was created: no worktree, branch, scratch, session binding or claim."
+    try:
+        name, pkey = dispatch.provider_source(cfg, decision)
+    except Refused as exc:
+        if not rehearsing:
+            die(str(exc) + nothing, code=3)
+        print("%sDispatch (dry run — NOTHING created: no worktree, branch, scratch, brief or "
+              "claim)%s" % (BOLD, OFF))
+        eprint("%sWOULD REFUSE: %s%s" % (RED, exc, OFF))
+        return 0
+    if name == provider.CLAUDE:
+        return None
+    if not launching:
+        eprint("%snote%s     provider codex (%s): no Codex check ran and nothing here starts "
+               "Codex; this prepares the room only." % (YEL, OFF, pkey))
+        return None
+    steps = []
+    facts, passed, refusal = _codex_checks(cfg, leaf["id"], args.actor, args.branch, decision,
+                                           steps)
+    model, mkey = dispatch.model_source(cfg, decision)
+    auth = facts.get("auth") or provider.person_auth_path()
+    if rehearsing:
+        print("%sDispatch (dry run — NOTHING created: no worktree, branch, scratch, brief or "
+              "claim)%s" % (BOLD, OFF))
+        print("  lane     %s" % decision["lane"])
+        _print_base(base_seen)
+    print("  provider codex (%s)" % pkey)
+    print("  model    %s" % ("%s (%s)" % (model, mkey) if model else "(none set)"))
+    funding = facts.get("funding")
+    if funding is None:
+        funding = "kind not read: a check before the sign-in check refused"
+    print("  funding  codex auth.json %s (%s)" % (auth, funding))
+    for verdict, text in steps:
+        print("  check    %s%s%s %s" % (GRN if verdict == "ok" else YEL, verdict, OFF, text))
+    if rehearsing:
+        eprint("%sWOULD REFUSE: %s%s%s" % (RED, refusal, "" if passed else nothing, OFF))
+        return 0
+    die(refusal + ("" if passed else nothing), code=3)
+
+
+def _doctor_codex(cfg):
+    """The Codex checks, when the config names Codex anywhere; nothing otherwise.
+
+    Returns the number of failures. Each source of a Codex Crawler's model is checked: the
+    dispatch level and every lane rule that sets a provider, with a stand-in Crawler name in
+    the current campaign, so a typo or a missing sign-in shows before a spawn finds it.
+    """
+    dcfg = dispatch.dispatch_config(cfg)
+    sources = []
+    if "provider" in dcfg:
+        sources.append(("dispatch", {}))
+    for rule in cfg.data.get("lanes") or []:
+        if isinstance(rule, dict) and "provider" in rule and rule.get("name"):
+            sources.append(("lane rule %s" % rule["name"],
+                            {"rule": rule["name"], "lane": rule.get("lane")}))
+    bad = 0
+    for label, decision in sources:
+        try:
+            name = dispatch.resolve_provider(cfg, decision)
+        except Refused as exc:
+            print("  %s provider (%s): %s" % (RED + "ERROR" + OFF, label, exc))
+            bad += 1
+            continue
+        if name != provider.CODEX:
+            continue
+        steps = []
+        _, passed, refusal = _codex_checks(cfg, "doctor-probe", None, None, decision, steps)
+        for verdict, text in steps:
+            print("  %s codex (%s): %s" % ((GRN + "ok   " if verdict == "ok" else YEL + "note ")
+                                           + OFF, label, text))
+        if not passed:
+            print("  %s codex (%s): %s" % (RED + "ERROR" + OFF, label, refusal))
+            bad += 1
+        else:
+            print("  %s codex (%s): %s" % (YEL + "note " + OFF, label, refusal))
+    return bad
+
+
 def cmd_spawn(args):
     cfg = _cfg(args, lead=True)
     g = _graph(cfg)
@@ -4082,6 +4198,9 @@ def cmd_spawn(args):
                 eprint("%sWOULD REFUSE: %s%s" % (RED, msg, OFF))
             else:
                 die(msg, code=3)
+    _ended = _provider_step(cfg, args, leaf, decision, base_seen)
+    if _ended is not None:
+        return _ended
     if getattr(args, "dry_run", False):
         for msg in _chat_unknown:
             print("  %snote%s     %s" % (YEL, OFF, msg))

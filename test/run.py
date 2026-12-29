@@ -25475,6 +25475,514 @@ def test_a_launched_crawler_runs_as_its_own_tree():
                 os.environ[k] = v
 
 
+def test_codex_preflight():
+    group("a Codex Crawler is checked before anything is made for it: provider and model from "
+          "config, each check its own refusal, and a setup that passes is still not launched")
+    from showrunner import provider
+    if not have("git"):
+        skip("the codex-preflight group", "git is not installed")
+        return
+
+    # ---- a throwaway person: HOME, CODEX_HOME and TMPDIR all inside this test's own folder, so
+    # nothing here can read or write the real ~/.codex.
+    base = os.path.realpath(tmpdir("codex-preflight"))
+    fake_home = os.path.join(base, "home")
+    person = os.path.join(base, "person-codex")
+    temp = os.path.join(base, "tmp")
+    for d in (fake_home, person, temp, os.path.join(base, "bin")):
+        os.makedirs(d)
+    auth = os.path.join(person, "auth.json")
+    with open(auth, "w") as fh:
+        json.dump({"OPENAI_API_KEY": "sk-test-not-real-0000"}, fh)
+    os.chmod(auth, 0o600)
+    os.utime(auth, (1700000000, 1700000000))
+
+    def auth_state():
+        st = os.lstat(auth)
+        with open(auth) as fh:
+            return fh.read(), st.st_mode, st.st_mtime
+
+    auth_before = auth_state()
+    log = os.path.join(base, "calls.jsonl")
+    catalog = {"models": [{"slug": "gpt-test-codex", "visibility": "list"},
+                          {"slug": "gpt-test-mini", "visibility": "list"},
+                          {"slug": "gpt-test-hidden", "visibility": "hide"}]}
+    # THE STAND-IN logs every call's argv and environment, and copies the config.toml a sandbox
+    # call was handed, so the assertions below read what the checks really ran.
+    fake = os.path.join(base, "bin", "codex")
+    with open(fake, "w") as fh:
+        fh.write("#!%s\n" % sys.executable + r'''
+import json, os, sys, time
+a = sys.argv[1:]
+home = os.environ.get("CODEX_HOME", "")
+link = os.path.join(home, "auth.json")
+rec = {"argv": a, "CODEX_HOME": home, "HOME": os.environ.get("HOME"), "pid": os.getpid(),
+       "keys": [k for k in ("CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN",
+                            "CODEX_THREAD_ID") if k in os.environ],
+       "link": os.path.islink(link),
+       "mode": (os.stat(home).st_mode & 0o777) if os.path.isdir(home) else None}
+if a[:1] == ["sandbox"]:
+    try:
+        rec["config"] = open(os.path.join(home, "config.toml")).read()
+    except OSError:
+        rec["config"] = None
+with open(os.environ["FAKE_CODEX_LOG"], "a") as fh:
+    fh.write(json.dumps(rec) + "\n")
+hang = os.environ.get("FAKE_CODEX_HANG", "").split()
+if hang and a[:len(hang)] == hang:
+    # The real `codex` is a node launcher that runs the native binary as its child, so the hang
+    # is in a grandchild: stopping only the process showrunner started would leave it running.
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with open(os.environ["FAKE_CODEX_LOG"], "a") as fh:
+        fh.write(json.dumps({"argv": ["grandchild"], "pid": child.pid, "CODEX_HOME": home,
+                             "keys": [], "link": rec["link"], "mode": rec["mode"]}) + "\n")
+    child.wait()
+if a == ["--version"]:
+    print(os.environ.get("FAKE_CODEX_VERSION", "codex-cli 0.180.0"))
+    sys.exit(0)
+if a == ["login", "status"]:
+    # the real Codex 0.180.0 prints its login status on stderr
+    sys.stderr.write("API key configured - sk-tes***-0000\n")
+    sys.stderr.write("Authentication is checked when you send a request.\n")
+    sys.exit(int(os.environ.get("FAKE_CODEX_LOGIN_RC", "0")))
+if a == ["debug", "models"]:
+    print(os.environ["FAKE_CODEX_MODELS"])
+    sys.exit(0)
+if a[:1] == ["sandbox"]:
+    c = rec["config"] or ""
+    good = 'default_permissions = "narrow"' in c and "[permissions.narrow]" in c
+    rc = int(os.environ.get("FAKE_CODEX_SANDBOX_RC", "0")) if good else 1
+    if rc:
+        sys.stderr.write("Error: the stand-in refused this profile\n")
+    sys.exit(rc)
+sys.exit(2)
+''')
+    os.chmod(fake, 0o755)
+
+    codex_dispatch = {"provider": "codex", "codex_bin": fake, "default_model": "gpt-test-codex"}
+    cfg = make_repo({"dispatch": codex_dispatch})
+    sr = os.path.join(ROOT, "bin", "showrunner")
+    conf_path = os.path.join(cfg.root, ".showrunner", "config.json")
+    with open(conf_path) as fh:
+        conf0 = json.load(fh)
+    campaign_name = "cx"
+    ccfg = cfg.for_campaign(campaign_name)
+    leaves = ["CX%d" % i for i in range(1, 40)]
+    for lid in leaves:
+        subprocess.run([sys.executable, sr, "add", "codex leaf " + lid, "--id", lid],
+                       cwd=cfg.root, capture_output=True,
+                       env=dict(os.environ, SHOWRUNNER_CAMPAIGN=campaign_name))
+    leaf_iter = iter(leaves)
+
+    def set_dispatch(**changes):
+        conf = json.loads(json.dumps(conf0))
+        d = dict(codex_dispatch)
+        for k, v in changes.items():
+            if v is None:
+                d.pop(k, None)
+            else:
+                d[k] = v
+        conf["dispatch"] = d
+        with open(conf_path, "w") as fh:
+            json.dump(conf, fh)
+
+    def run(*argv, campaign=campaign_name, **knobs):
+        open(log, "w").close()
+        env = dict(os.environ, HOME=fake_home, CODEX_HOME=person, TMPDIR=temp, NO_COLOR="1",
+                   FAKE_CODEX_LOG=log, FAKE_CODEX_MODELS=json.dumps(catalog),
+                   CODEX_API_KEY="sk-from-the-launcher-env", CODEX_THREAD_ID="launcher-thread")
+        env.pop("SHOWRUNNER_CAMPAIGN", None)
+        if campaign is not None:
+            env["SHOWRUNNER_CAMPAIGN"] = campaign
+        env.update({k: str(v) for k, v in knobs.items()})
+        return subprocess.run([sys.executable, sr] + list(argv), cwd=cfg.root,
+                              capture_output=True, text=True, env=env)
+
+    def calls():
+        with open(log) as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def made_nothing(label, lid, p):
+        """Nothing exists for `lid` after a refused spawn, and every Codex call ran in a temporary
+        home, never the person's."""
+        name = worktree.crawler_name(lid, "crawler")
+        g = new_graph(ccfg)
+        rc_b, _, _ = util.git(["rev-parse", "--verify", "-q", worktree.branch_for(lid)], cwd=cfg.root)
+        bindings = config.read_session_bindings(cfg.root)
+        made = {"worktree": os.path.exists(worktree.worktree_path(ccfg, name)),
+                "branch": rc_b == 0,
+                "scratch": os.path.exists(os.path.join(ccfg.scratch_root, name)),
+                "claim": g.show(lid)["status"] != "open",
+                "binding": any((b or {}).get("campaign") == campaign_name
+                               for b in bindings.values()),
+                "temp home left": os.listdir(temp),
+                "auth.json changed": auth_state() != auth_before}
+        ok("%s: nothing is made — no worktree, branch, scratch, claim, session binding or "
+           "temporary home, and the person's auth.json is unchanged" % label,
+           not any(made.values()), (made, (p.stdout + p.stderr)[-600:]))
+        cs = calls()
+        bad = [c for c in cs if not c["CODEX_HOME"].startswith(temp + os.sep)
+               or c["CODEX_HOME"] == person or c["keys"] or not c["link"] or c["mode"] != 0o700]
+        ok("%s: every Codex call (%d) had CODEX_HOME in a 0700 temporary home with the auth.json "
+           "link, never the person's, and no credential or launcher session from the "
+           "environment" % (label, len(cs)), not bad, bad)
+        ok("%s: no output shows the key, even masked" % label,
+           "sk-tes" not in p.stdout + p.stderr and "sk-from" not in p.stdout + p.stderr,
+           (p.stdout + p.stderr)[-400:])
+
+    def spawn(*extra, **knobs):
+        lid = next(leaf_iter)
+        return lid, run("spawn", lid, "--actor", "crawler", "--launch", *extra, **knobs)
+
+    # ---- the setup that passes every check: still refused, and that refusal is the only one
+    set_dispatch()
+    lid, p = spawn()
+    eq("a Codex setup that passes every check is still refused by spawn --launch (exit 3)",
+       p.returncode, 3)
+    ok("...with the one message saying showrunner can check Codex but cannot launch it yet",
+       provider.CODEX_LAUNCH_REFUSAL in p.stderr, p.stderr[-500:])
+    eq("...after running all four Codex calls, in order",
+       [c["argv"][:2] for c in calls()],
+       [["--version"], ["login", "status"], ["debug", "models"], ["sandbox", "-P"]])
+    profile = (calls() or [{}])[-1].get("config") or ""
+    ok("...the profile the sandbox was handed grants this branch prefix and campaign, and "
+       "denies both auth.json paths",
+       '/refs/heads/showrunner" = "write"' in profile
+       and '/.showrunner/campaigns/cx" = "write"' in profile
+       and ('"%s" = "deny"' % auth) in profile and '/auth.json" = "deny"' in profile
+       and 'approval_policy = "never"' in profile and "ignore_default_excludes = false" in profile,
+       profile)
+    made_nothing("the passing setup", lid, p)
+
+    lid, p = spawn("--dry-run")
+    eq("the dry run of a passing setup exits 0", p.returncode, 0)
+    ok("...names the provider, the model and its key, and the funding source by path and kind",
+       "provider codex (dispatch.provider)" in p.stdout
+       and "model    gpt-test-codex (dispatch.default_model)" in p.stdout
+       and ("funding  codex auth.json %s (API key)" % auth) in p.stdout, p.stdout)
+    ok("...shows each check passing, including what login status rc 0 does not prove",
+       p.stdout.count("check    ok") == 5 and "not that it works" in p.stdout, p.stdout)
+    ok("...then WOULD REFUSE with the launch refusal",
+       "WOULD REFUSE" in p.stderr and provider.CODEX_LAUNCH_REFUSAL in p.stderr, p.stderr)
+    ok("...and prints nothing of auth.json's contents",
+       "sk-test-not-real" not in p.stdout + p.stderr and "OPENAI_API_KEY" not in p.stdout,
+       p.stdout)
+    made_nothing("the passing dry run", lid, p)
+
+    # ---- each refusal, with the passing setup above as its twin
+    def refused(label, contains, *extra, setup=None, **knobs):
+        set_dispatch(**(setup or {}))
+        lid, p = spawn(*extra, **knobs)
+        ok("%s is refused (exit 3) before the launch refusal" % label,
+           p.returncode == 3 and provider.CODEX_LAUNCH_REFUSAL not in p.stderr,
+           (p.returncode, p.stderr[-500:]))
+        for c in contains:
+            ok("...saying %r" % c, c in p.stderr, p.stderr[-700:])
+        made_nothing(label, lid, p)
+        set_dispatch()
+        return p
+
+    p = refused("no model set", ["no model is set", "dispatch.default_model"],
+                setup={"default_model": None})
+    eq("...and no Codex call runs for it", calls(), [])
+    refused("a codex_bin that does not exist", ["/nonexistent/codex", "dispatch.codex_bin"],
+            setup={"codex_bin": "/nonexistent/codex"})
+    p = refused("another Codex version", ["0.179.0", "0.180.0"],
+                FAKE_CODEX_VERSION="codex-cli 0.179.0")
+    eq("...and it stops at --version", [c["argv"] for c in calls()], [["--version"]])
+    empty_codex_home = os.path.join(base, "no-sign-in")
+    os.makedirs(empty_codex_home)
+    p = refused("no auth.json", ["does not exist", "codex login",
+                                 os.path.join(empty_codex_home, "auth.json")],
+                CODEX_HOME=empty_codex_home)
+    p = refused("login status non-zero", ["rc 1", "codex login"], FAKE_CODEX_LOGIN_RC=1)
+    p = refused("a Claude model that reached Codex",
+                ["claude-opus-5-5", "dispatch.default_model", conf_path, "gpt-test-codex",
+                 "gpt-test-mini"], setup={"default_model": "claude-opus-5-5"})
+    ok("...listing only the models Codex lists, not the hidden ones",
+       "gpt-test-hidden" not in p.stderr, p.stderr[-400:])
+    set_dispatch(default_model="gpt-test-hidden")
+    lid, p = spawn()
+    ok("a hidden model that is in the catalog is accepted (the launch refusal is what stops it)",
+       provider.CODEX_LAUNCH_REFUSAL in p.stderr, p.stderr[-400:])
+    set_dispatch()
+    refused("a branch outside the prefix", ["feature/x", "showrunner/", "not widened"],
+            "--branch", "feature/x")
+    run("add", "a repo-wide leaf", "--id", "RW1", campaign=None)
+    p = run("spawn", "RW1", "--actor", "crawler", "--launch", campaign=None)
+    ok("the repo-wide campaign is refused, naming the command to use a named one",
+       p.returncode == 3 and "repo-wide campaign" in p.stderr
+       and "showrunner campaign use" in p.stderr, p.stderr[-500:])
+    ok("...and leaves no temporary home", not os.listdir(temp), os.listdir(temp))
+    conf = json.loads(json.dumps(conf0))
+    conf["dispatch"] = dict(codex_dispatch)
+    conf["lock_root"] = os.path.join(base, "elsewhere-locks")
+    with open(conf_path, "w") as fh:
+        json.dump(conf, fh)
+    lid, p = spawn()
+    ok("a lock root outside .showrunner/locks is refused, never widened",
+       p.returncode == 3 and "lock_root" in p.stderr and "not widened" in p.stderr,
+       p.stderr[-500:])
+    made_nothing("the outside lock root", lid, p)
+    conf["lock_root"] = None
+    del conf["lock_root"]
+    conf["scratch_root"] = os.path.join(base, "elsewhere-scratch")
+    with open(conf_path, "w") as fh:
+        json.dump(conf, fh)
+    lid, p = spawn()
+    ok("a scratch root outside the campaign folder is refused",
+       p.returncode == 3 and "scratch_root" in p.stderr, p.stderr[-500:])
+    set_dispatch()
+    refused("a profile codex sandbox refuses", ["codex sandbox -P narrow", "rc 1",
+                                                "stand-in refused"], FAKE_CODEX_SANDBOX_RC=1)
+    p = refused("an explicit bypassPermissions",
+                ["bypassPermissions", conf_path, "no sandbox",
+                 "already the default for Claude Crawlers"],
+                setup={"permission_mode": "bypassPermissions"})
+    set_dispatch(permission_mode="acceptEdits")
+    lid, p = spawn()
+    ok("another explicit permission mode is not refused but is named as not applied",
+       provider.CODEX_LAUNCH_REFUSAL in p.stderr and "acceptEdits" in p.stdout
+       and "not applied" in p.stdout, (p.stdout + p.stderr)[-600:])
+    set_dispatch()
+    lid, p = spawn()
+    ok("...and with no permission mode set (Claude's inherited default), nothing is said "
+       "about one", "permission_mode" not in p.stdout + p.stderr, p.stdout[-400:])
+
+    # ---- a call that hangs is its own refusal, and the process is stopped
+    started = time.monotonic()
+    p = refused("a Codex call that outlives its limit",
+                ["codex debug models", "1 s", "dispatch.codex_call_seconds"],
+                setup={"codex_call_seconds": 1}, FAKE_CODEX_HANG="debug models")
+    hung = [c["pid"] for c in calls() if c["argv"] in (["debug", "models"], ["grandchild"])]
+    time.sleep(0.2)
+    ok("...and the hung call was killed with the child it started, not left running",
+       len(hung) == 2 and not any(campaign.pid_alive(pid) for pid in hung), hung)
+    # Stopping only the launcher leaves its child holding the output pipe, and the read waits
+    # for that child however long it runs: the refusal must come promptly, not after it.
+    elapsed = time.monotonic() - started
+    ok("...and the refusal came within 60 s of a 1 s limit", elapsed < 60, elapsed)
+
+    # ---- a provider showrunner does not know is refused everywhere, never read as Claude
+    set_dispatch(provider="gemini")
+    lid, p = spawn()
+    ok("an unknown provider is refused by spawn --launch, naming the value and its key",
+       p.returncode == 3 and "'gemini'" in p.stderr and "dispatch.provider" in p.stderr,
+       p.stderr[-400:])
+    eq("...and no Codex call runs", calls(), [])
+    made_nothing("the unknown provider", lid, p)
+    lid, p = spawn("--dry-run")
+    ok("...the dry run shows it as WOULD REFUSE", p.returncode == 0
+       and "WOULD REFUSE" in p.stderr and "'gemini'" in p.stderr, p.stderr[-400:])
+    lid = next(leaf_iter)
+    p = run("spawn", lid, "--actor", "crawler")
+    ok("...and a plain spawn refuses it too, before the room is made",
+       p.returncode == 3 and "'gemini'" in p.stderr
+       and not os.path.exists(worktree.worktree_path(ccfg, worktree.crawler_name(lid, "crawler"))),
+       p.stderr[-400:])
+
+    # ---- a plain spawn starts nothing, so it checks nothing, and says so
+    set_dispatch()
+    lid = next(leaf_iter)
+    p = run("spawn", lid, "--actor", "crawler")
+    ok("a plain spawn with Codex configured prepares the room and says no check ran and "
+       "nothing starts Codex", p.returncode == 0 and "no Codex check ran" in p.stderr
+       and "nothing here starts Codex" in p.stderr, (p.returncode, p.stderr[-400:]))
+    eq("...and runs no Codex process", calls(), [])
+
+    # ---- doctor
+    p = run("doctor")
+    ok("doctor reports the Codex checks when Codex is configured",
+       "codex (dispatch): codex-cli 0.180.0" in p.stdout
+       and provider.CODEX_LAUNCH_REFUSAL in p.stdout, p.stdout[-1200:])
+    ok("...and its calls ran in a temporary home too",
+       calls() and all(c["CODEX_HOME"].startswith(temp + os.sep) for c in calls()), calls())
+    set_dispatch(default_model="claude-opus-5-5")
+    p = run("doctor")
+    ok("...and names a failing check as an ERROR",
+       "ERROR" in p.stdout and "claude-opus-5-5" in p.stdout, p.stdout[-800:])
+
+    # ---- Claude: nothing new runs and nothing new is printed
+    conf = json.loads(json.dumps(conf0))
+    conf["dispatch"] = {"codex_bin": fake, "default_model": "sonnet"}
+    with open(conf_path, "w") as fh:
+        json.dump(conf, fh)
+    lid = next(leaf_iter)
+    p = run("spawn", lid, "--actor", "crawler", "--launch", "--dry-run")
+    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    ok("with Claude configured the dry run is the dispatch block it always was: no provider, "
+       "funding or check line",
+       p.returncode == 0 and "Dispatch (dry run" in p.stdout
+       and not any(l.lstrip().startswith(("provider", "funding", "check")) for l in lines)
+       and any(l.strip().startswith("command  claude -p <brief>") for l in lines), p.stdout)
+    eq("...and no Codex process runs", calls(), [])
+    p = run("doctor")
+    ok("...and doctor prints no Codex line", "codex (" not in p.stdout
+       and "provider (" not in p.stdout, "")
+    eq("...and still no Codex process runs", calls(), [])
+    ok("...and the provider step leaves the Claude launch argv alone: build_command is untouched "
+       "by it", dispatch.build_command(cfg, {"crawler": "crawler-x"}, "sonnet", "S", "B")
+       == [dispatch.claude_bin(cfg), "-p", "B", "--session-id", "S", "--permission-mode",
+           "bypassPermissions", "-n", "crawler-x", "--model", "sonnet"],
+       dispatch.build_command(cfg, {"crawler": "crawler-x"}, "sonnet", "S", "B"))
+    with open(conf_path, "w") as fh:
+        json.dump(conf0, fh)
+    ok("the person's auth.json is unchanged after the whole group",
+       auth_state() == auth_before, auth_state())
+
+    # ---- units: the TOML writer, the temporary home, profile_roots' git check
+    text = provider.narrow_profile(['/a/with "quote"', "/b/back\\slash", "/c/with space"],
+                                   "/h", "/p/auth.json")
+    eq("a path with a double quote is written as a TOML basic string with it escaped",
+       '"/a/with \\"quote\\"" = "write"' in text, True)
+    ok("...a backslash is doubled and a space kept", '"/b/back\\\\slash" = "write"' in text
+       and '"/c/with space" = "write"' in text, text)
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is None:
+        skip("parsing the profile back as TOML", "tomllib needs Python 3.11")
+    else:
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            parsed = {"permissions": {"narrow": {"filesystem": {}}}, "default_permissions": None,
+                      "approval_policy": None,
+                      "shell_environment_policy": {"ignore_default_excludes": None},
+                      "unparsed": str(exc)}
+        eq("...and the profile parses back to the same paths",
+           [k for k, v in parsed["permissions"]["narrow"]["filesystem"].items() if v == "write"],
+           ['/a/with "quote"', "/b/back\\slash", "/c/with space"])
+        eq("...with the top-level keys a bare resume needs",
+           (parsed["default_permissions"], parsed["approval_policy"],
+            parsed["shell_environment_policy"]["ignore_default_excludes"]),
+           ("narrow", "never", False))
+        # Both auth.json paths are denied: the temporary home's link and the person's file,
+        # each also by the real path of its folder, since a home reached through a linked
+        # folder (as /var is /private/var) has two names for the same file.
+        real_h = os.path.join(base, "real-home")
+        os.makedirs(real_h)
+        alias_h = os.path.join(base, "alias-home")
+        os.symlink(real_h, alias_h)
+        os.symlink(auth, os.path.join(real_h, "auth.json"))
+        try:
+            denied = {k for k, v in tomllib.loads(provider.narrow_profile(
+                ["/w"], alias_h, auth))["permissions"]["narrow"]["filesystem"].items()
+                if v == "deny"}
+        except tomllib.TOMLDecodeError as exc:
+            denied = {"unparsed": str(exc)}
+        eq("the profile denies the temporary home's auth.json by both its names, and the "
+           "person's own auth.json",
+           denied, {os.path.join(alias_h, "auth.json"), os.path.join(real_h, "auth.json"), auth})
+        os.unlink(os.path.join(real_h, "auth.json"))
+    target = os.path.join(base, "target-auth.json")
+    with open(target, "w") as fh:
+        fh.write("x")
+    old_tmp = tempfile.tempdir
+    tempfile.tempdir = temp
+    try:
+        seen = []
+        try:
+            with provider.codex_home(target) as h:
+                seen.append(h)
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        ok("the temporary home is removed after an exception, and its link was unlinked, not "
+           "followed: the target file is still there",
+           seen and not os.path.exists(seen[0]) and os.path.exists(target), seen)
+        try:
+            with provider.codex_home(target) as h:
+                seen.append(h)
+                raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            pass
+        ok("...and after Ctrl-C", len(seen) > 1 and not os.path.exists(seen[1])
+           and os.path.exists(target), seen)
+        with provider.codex_home(target) as h:
+            mode = os.stat(h).st_mode & 0o777
+            linked = os.readlink(os.path.join(h, "auth.json"))
+        eq("...it is mode 0700 and its auth.json links to the person's file", (mode, linked),
+           (0o700, target))
+    finally:
+        tempfile.tempdir = old_tmp
+    sep_git = os.path.join(base, "elsewhere.git")
+    sep = os.path.join(base, "sep-repo")
+    sh(["git", "init", "-q", "--separate-git-dir", sep_git, sep], base)
+    sep_cfg = config.Config(dict(config.DEFAULTS), os.path.realpath(sep),
+                            os.path.join(sep, ".showrunner", "config.json"), campaign="cx")
+    raises("a git common dir that is not <root>/.git is refused, never widened",
+           lambda: provider.profile_roots(sep_cfg, "crawler-x", "showrunner/x",
+                                          os.path.join(sep, ".worktrees", "crawler-x")),
+           contains="not widened")
+    roots = attempt(lambda: provider.profile_roots(ccfg, "crawler-x", "showrunner/x",
+                                                   worktree.worktree_path(ccfg, "crawler-x")))
+    common = os.path.realpath(os.path.join(cfg.root, ".git"))
+    eq("...while the ordinary layout gives the six roots the narrow profile names", roots,
+       [os.path.join(common, "worktrees", "crawler-x"), os.path.join(common, "objects"),
+        os.path.join(common, "refs", "heads", "showrunner"),
+        os.path.join(common, "logs", "refs", "heads", "showrunner"),
+        ccfg.state_dir, ccfg.lock_root])
+
+    # ---- layering: user, project, local, and a lane rule over all three
+    upath = os.path.join(base, "user-config.json")
+    lpath = os.path.join(cfg.root, ".showrunner", "config.local.json")
+
+    def layered(user, project, local, lanes_=None):
+        with open(upath, "w") as fh:
+            json.dump({"dispatch": user}, fh)
+        pconf = json.loads(json.dumps(conf0))
+        pconf["dispatch"] = project
+        if lanes_ is not None:
+            pconf["lanes"] = lanes_
+        with open(conf_path, "w") as fh:
+            json.dump(pconf, fh)
+        with open(lpath, "w") as fh:
+            json.dump({"dispatch": local}, fh)
+        prev = config.USER_PATH
+        config.USER_PATH = upath
+        try:
+            return config.load(start=cfg.root)
+        finally:
+            config.USER_PATH = prev
+
+    plain = {"rule": None, "lane": "serialized"}
+    c = layered({"provider": "codex", "default_model": "u-model"}, {}, {})
+    eq("a user-level provider and model are read", (dispatch.resolve_provider(c, plain),
+                                                    dispatch.model_source(c, plain)),
+       ("codex", ("u-model", "dispatch.default_model")))
+    c = layered({"provider": "codex", "default_model": "u-model"},
+                {"provider": "claude", "default_model": "p-model"}, {})
+    eq("...the project overrides the user", (dispatch.resolve_provider(c, plain),
+                                             dispatch.resolve_model(c, plain)),
+       ("claude", "p-model"))
+    c = layered({"provider": "claude"}, {"provider": "claude", "default_model": "p-model"},
+                {"provider": "codex", "default_model": "l-model"})
+    eq("...the local file overrides both", (dispatch.resolve_provider(c, plain),
+                                            dispatch.resolve_model(c, plain)),
+       ("codex", "l-model"))
+    rule = {"name": "codex-rule", "lane": "headless", "provider": "codex",
+            "model": "rule-model", "match": {"labels": ["codex"]}}
+    c = layered({"provider": "claude", "default_model": "u"}, {"provider": "claude"},
+                {"provider": "claude", "default_model": "l"}, lanes_=[rule])
+    fired = {"rule": "codex-rule", "lane": "headless"}
+    eq("...and a lane rule's provider and model beat all three",
+       (dispatch.provider_source(c, fired), dispatch.model_source(c, fired)),
+       (("codex", "lanes[codex-rule].provider"), ("rule-model", "lanes[codex-rule].model")))
+    eq("...only for the rule that fired", dispatch.resolve_provider(c, plain), "claude")
+    c = layered({}, {}, {}, lanes_=[dict(rule, provider="Codex")])
+    raises("a lane rule's provider showrunner does not know is refused, naming the rule",
+           lambda: dispatch.resolve_provider(c, fired), contains="lanes[codex-rule].provider")
+    c = layered({}, {}, {})
+    eq("absent everywhere is Claude", dispatch.provider_source(c, plain), ("claude", None))
+    os.unlink(lpath)
+    os.unlink(upath)
+    with open(conf_path, "w") as fh:
+        json.dump(conf0, fh)
+
+
 def test_the_provider_seam():
     group("every launch, resume and relaunch asks the record's provider for its argv, environment "
           "and transcript; an unknown provider is refused, never run on Claude")
@@ -36663,7 +37171,7 @@ def test_process_readers_where_ps_and_pgrep_are_refused():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_codex_preflight, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
