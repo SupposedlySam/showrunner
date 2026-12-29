@@ -24439,6 +24439,342 @@ def test_a_launched_crawler_runs_as_its_own_tree():
                 os.environ[k] = v
 
 
+def test_the_provider_seam():
+    group("every launch, resume and relaunch asks the record's provider for its argv, environment "
+          "and transcript; an unknown provider is refused, never run on Claude")
+    from showrunner import provider
+    if not have("git"):
+        skip("the provider-seam group", "git is not installed")
+        return
+
+    # ---- which provider owns a record
+    ok("a record with no `provider` is Claude's, which is what every older record means",
+       type(attempt(lambda: provider.for_record({"crawler": "crawler-a"})))
+       is provider.ClaudeProvider)
+    ok("...`provider: claude` is Claude's",
+       type(attempt(lambda: provider.for_record({"crawler": "crawler-a", "provider": "claude"})))
+       is provider.ClaudeProvider)
+    ok("...`provider: codex` is Codex's",
+       type(attempt(lambda: provider.for_record({"crawler": "crawler-a", "provider": "codex"})))
+       is provider.CodexProvider)
+    raises("...and an unknown provider is REFUSED, never started on Claude",
+           lambda: provider.for_record({"crawler": "crawler-a", "provider": "gemini"}),
+           contains="'gemini'")
+    raises("...and the refusal names the record it came from",
+           lambda: provider.for_record({"crawler": "crawler-a", "provider": "gemini"}),
+           contains="crawler-a")
+
+    # ---- ClaudeProvider is today's functions
+    cfg = make_repo()
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    rec = {"crawler": "crawler-a", "worktree": ".worktrees/a", "scratch": ".showrunner/scratch/a"}
+    cp = provider.ClaudeProvider()
+    eq("Claude's command with no model is build_command's",
+       cp.command(cfg, rec, None, "BRIEF", session="S-1"),
+       dispatch.build_command(cfg, rec, None, "S-1", "BRIEF"))
+    eq("...with a model",
+       cp.command(cfg, rec, "sonnet", "BRIEF", session="S-1"),
+       dispatch.build_command(cfg, rec, "sonnet", "S-1", "BRIEF"))
+    saved_dispatch = dict(cfg.data.get("dispatch") or {})
+    cfg.data["dispatch"] = dict(saved_dispatch, claude_args=["--verbose", "--add-dir", "/x"])
+    got = cp.command(cfg, rec, "sonnet", "BRIEF", session="S-1")
+    ok("...with claude_args set (and they are on it, so the comparison below is not vacuous)",
+       got == dispatch.build_command(cfg, rec, "sonnet", "S-1", "BRIEF")
+       and got[-3:] == ["--verbose", "--add-dir", "/x"], got)
+    cfg.data["dispatch"] = dict(saved_dispatch, permission_mode="acceptEdits")
+    got = cp.command(cfg, rec, None, "BRIEF", session="S-1")
+    ok("...and with permission_mode set",
+       got == dispatch.build_command(cfg, rec, None, "S-1", "BRIEF") and "acceptEdits" in got,
+       got)
+    # THE ARGV `_resume` BUILT BEFORE THE SEAM, written out rather than computed, so a change to
+    # build_command cannot move both sides of this comparison at once.
+    cfg.data["dispatch"] = dict(saved_dispatch, claude_bin="/opt/claude/bin/claude")
+    eq("Claude's resume command is the argv `_resume` has always started",
+       cp.resume_command(cfg, rec, "opus", "carry on", session="S-R", thread=None),
+       ["/opt/claude/bin/claude", "-p", "carry on", "--resume", "S-R", "--permission-mode",
+        "bypassPermissions", "-n", "crawler-a", "--model", "opus"])
+    cfg.data["dispatch"] = saved_dispatch
+    raises("...and a Claude resume handed a provider thread id refuses: the record and its "
+           "provider disagree", lambda: cp.resume_command(cfg, rec, None, "p", session="S-R",
+                                                          thread="T-1"), contains="thread")
+    wt_a = cfg.abspath(rec["worktree"])
+    eq("Claude's transcript is the path util derives",
+       cp.transcript(dict(rec, session="S-T"), wt_a).path, util.transcript_path(wt_a, "S-T"))
+
+    # ---- CodexProvider's argv
+    xp = provider.CodexProvider()
+    dash = "--- title: a brief\nbody"
+    cmd = xp.command(cfg, rec, "gpt-5", dash, session="S-X")
+    eq("Codex's command is `codex exec --json -C <tree> -m <model> -- <prompt>`", cmd,
+       ["codex", "exec", "--json", "-C", wt_a, "-m", "gpt-5", "--", dash])
+    ok("...`-C` names the worktree as an absolute path",
+       cmd[cmd.index("-C") + 1] == wt_a and os.path.isabs(cmd[cmd.index("-C") + 1]), cmd)
+    ok("...`--` comes right before a prompt that starts with a dash",
+       cmd[-2:] == ["--", dash], cmd)
+    ok("...showrunner's session id is not on it (Codex cannot take one)", "S-X" not in cmd, cmd)
+    eq("...and with no model there is no -m",
+       xp.command(cfg, rec, None, "p", session="S-X"),
+       ["codex", "exec", "--json", "-C", wt_a, "--", "p"])
+    rcmd = xp.resume_command(cfg, rec, "gpt-5", dash, session="S-X", thread="T-1")
+    eq("Codex's resume command is `... -C <tree> resume <thread> -m <model> -- <prompt>`", rcmd,
+       ["codex", "exec", "--json", "-C", wt_a, "resume", "T-1", "-m", "gpt-5", "--", dash])
+    ok("...`-C` comes before `resume`", rcmd.index("-C") < rcmd.index("resume"), rcmd)
+    ok("...it resumes the Codex thread id, and showrunner's session id is not on it",
+       rcmd[rcmd.index("resume") + 1] == "T-1" and "S-X" not in rcmd, rcmd)
+    ok("...`--` comes right before the prompt", rcmd[-2:] == ["--", dash], rcmd)
+    for flag in ("-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox"):
+        ok("...and %s is on neither Codex argv" % flag, flag not in cmd and flag not in rcmd,
+           (cmd, rcmd))
+    raises("a Codex resume with no thread id refuses",
+           lambda: xp.resume_command(cfg, rec, None, "p", session="S-X", thread=None),
+           contains="no Codex thread id")
+    raises("...so does an empty one",
+           lambda: xp.resume_command(cfg, rec, None, "p", session="S-X", thread=""),
+           contains="no Codex thread id")
+    raises("...and so does showrunner's session id passed where the thread id belongs",
+           lambda: xp.resume_command(cfg, rec, None, "p", session="S-X", thread="S-X"),
+           contains="two different values")
+    raises("Codex's transcript refuses: its session records cannot be read yet, which is not "
+           "'no activity'", lambda: xp.transcript(rec, wt_a), contains="cannot be read yet")
+
+    # ---- CodexProvider's environment, against a parent that carries everything it must drop
+    parent = {"CLAUDE_PROJECT_DIR": cfg.root, "CLAUDE_CODE_SESSION_ID": "ORCH-SESSION",
+              "CLAUDE_SEAM_OTHER": "x", "ANTHROPIC_API_KEY": "sk-ant-PARENT",
+              "ANTHROPIC_AUTH_TOKEN": "parent-bearer", "ANTHROPIC_BASE_URL": "https://p",
+              "SRCODE_KEY_SESSION": "ORCH-SESSION", "SHOWRUNNER_SESSION": "ORCH-SESSION",
+              "CODEX_THREAD_ID": "PARENT-THREAD", "CODEX_SESSION_ID": "PARENT-THREAD",
+              "CODEX_SANDBOX": "seatbelt", "CODEX_API_KEY": "codex-key-kept"}
+    saved_env = {k: os.environ.get(k) for k in parent}
+    os.environ.update(parent)
+    try:
+        env = xp.env(cfg, rec, wt_a, session="S-X", codex_home="/h/codex-a")
+        eq("a Codex environment has no CLAUDE_* name, inherited or set by crawler_env",
+           sorted(k for k in env if k.startswith("CLAUDE_")), [])
+        eq("...no ANTHROPIC_* name", sorted(k for k in env if k.startswith("ANTHROPIC_")), [])
+        ok("...no SRCODE_KEY_SESSION", "SRCODE_KEY_SESSION" not in env)
+        eq("...CODEX_HOME is the one it was given", env.get("CODEX_HOME"), "/h/codex-a")
+        eq("...SHOWRUNNER_SESSION is the Crawler's session, not the launcher's",
+           env.get("SHOWRUNNER_SESSION"), "S-X")
+        eq("...SHOWRUNNER_CRAWLER is the same id", env.get("SHOWRUNNER_CRAWLER"), "S-X")
+        for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX"):
+            ok("...the launcher's %s is dropped" % name, name not in env, env.get(name))
+        eq("...while another CODEX_* name is kept: CODEX_API_KEY can be the credential",
+           env.get("CODEX_API_KEY"), "codex-key-kept")
+        eq("...and the rest is inherited", env.get("PATH"), os.environ.get("PATH"))
+        raises("a Codex environment without a CODEX_HOME refuses",
+               lambda: xp.env(cfg, rec, wt_a, session="S-X"), contains="CODEX_HOME")
+        raises("...so does an empty one",
+               lambda: xp.env(cfg, rec, wt_a, session="S-X", codex_home=""),
+               contains="CODEX_HOME")
+        raises("...and key funding refuses: it sets an Anthropic key",
+               lambda: xp.env(cfg, rec, wt_a, session="S-X", codex_home="/h",
+                              funding=({"ANTHROPIC_API_KEY": "k", "SRCODE_KEY_SESSION": "S-X"},
+                                       dispatch.FUNDING_STRIPPED)),
+               contains="Anthropic credential")
+        planned = attempt(lambda: xp.env(cfg, rec, wt_a, session="S-X", codex_home="/h",
+                                         funding=dispatch.funding_env("plan", None, "S-X")), {})
+        eq("...while plan funding, which sets nothing, is accepted", planned.get("CODEX_HOME"),
+           "/h")
+        # THE COMPANION: the same parent through Claude keeps what Codex drops, so the drops
+        # above are Codex's and not something the parent fixture failed to set.
+        cenv = cp.env(cfg, rec, wt_a, session="S-C")
+        eq("Claude's environment is _session_env's",
+           cenv, dispatch._session_env(cfg, rec, wt_a, "S-C", dispatch.KEEP_TOKEN, {}, ()))
+        ok("...and it keeps the CLAUDE_* and CODEX_* names Codex's drops",
+           cenv.get("CLAUDE_PROJECT_DIR") == wt_a and cenv.get("CODEX_THREAD_ID")
+           == "PARENT-THREAD" and cenv.get("ANTHROPIC_BASE_URL") == "https://p", cenv)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # ---- every call site goes through the seam: a substituted provider is the one that runs
+    stub_dir = tmpdir("sr-seam")
+    argv_log = os.path.join(stub_dir, "argv")
+    stub = os.path.join(stub_dir, "fake-agent")
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\nprintf '%%s|MARK=%%s\\n' \"$*\" \"$SEAM_MARK\" >> %s\n"
+                 "echo started\n" % argv_log)
+    os.chmod(stub, 0o755)
+    decision = {"rule": "pure-logic", "lane": "headless"}
+    started = []
+
+    class FakeReader(object):
+        def __init__(self, fake):
+            self.fake = fake
+
+        def in_flight(self):
+            self.fake.calls.append("in_flight")
+            self.fake.alive_at_read = (util.pid_alive(self.fake.watch)
+                                       if self.fake.watch else None)
+            return ("none", "")
+
+    class FakeProvider(object):
+        def __init__(self, refuse=None):
+            self.calls, self.refuse, self.watch, self.alive_at_read = [], refuse, None, None
+
+        def _ask(self, what):
+            self.calls.append(what)
+            if self.refuse == what:
+                raise Refused("the substituted provider refuses %s" % what, code=3)
+
+        def command(self, cfg, record, model, prompt, *, session):
+            self._ask("command")
+            return [stub, "launch", session]
+
+        def resume_command(self, cfg, record, model, prompt, *, session, thread):
+            self._ask("resume_command")
+            return [stub, "resume", session]
+
+        def env(self, cfg, record, wt, *, session, srcode_token=None, funding=({}, ())):
+            self._ask("env")
+            return dict(os.environ, SEAM_MARK="from-the-substitute")
+
+        def transcript(self, record, wt):
+            self._ask("transcript")
+            return FakeReader(self)
+
+    def lines(n):
+        for _ in range(50):
+            if os.path.exists(argv_log) and len(open(argv_log).read().splitlines()) >= n:
+                break
+            time.sleep(0.1)
+        return open(argv_log).read().splitlines() if os.path.exists(argv_log) else []
+
+    def entry_of(name):
+        return [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == name][0]
+
+    def live_fake(r):
+        # Not our child, so a stopped one is reaped by init and stops answering `kill -0`.
+        p = subprocess.run(["sh", "-c", "(exec sleep 60) >/dev/null 2>&1 </dev/null & echo $!"],
+                           capture_output=True, text=True)
+        pid = int(p.stdout.strip())
+        started.append(pid)
+        time.sleep(0.2)
+        campaign.set_state(cfg, r["crawler"], "running", pid=pid, boot=boot_token_for_test(),
+                           dispatched_at=util.now(), pid_started=util.process_started(pid))
+        return pid
+
+    def dead(r):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        campaign.set_state(cfg, r["crawler"], "running", pid=gone.pid, dispatched_at=1)
+
+    real_for_record = provider.for_record
+    g = new_graph(cfg)
+    for lid in ("P1", "P2", "P3", "P4", "P5", "P6"):
+        g.add("seam leaf %s" % lid, leaf_id=lid)
+    try:
+        # launch
+        fake = FakeProvider()
+        provider.for_record = lambda record: fake
+        r1 = worktree.spawn(cfg, g.show("P1"), actor="a")
+        campaign.record_spawn(cfg, r1, session="S-P1")
+        out = attempt(lambda: dispatch.launch(cfg, r1, decision, "brief", "S-P1"), {})
+        got = lines(1)
+        eq("`launch` starts the substituted provider's command in its environment",
+           got[:1], ["launch S-P1|MARK=from-the-substitute"])
+        ok("...asking it for both", "command" in fake.calls and "env" in fake.calls,
+           (fake.calls, out))
+        # _resume
+        fake = FakeProvider()
+        dead(r1)
+        attempt(lambda: dispatch.resume(cfg, entry_of(r1["crawler"]), decision, "carry on"))
+        got = lines(2)
+        eq("`resume` starts the substituted provider's resume command in its environment",
+           got[1:2], ["resume S-P1|MARK=from-the-substitute"])
+        ok("...asking it for both", fake.calls == ["resume_command", "env"], fake.calls)
+        # relaunch
+        fake = FakeProvider()
+        r2 = worktree.spawn(cfg, g.show("P2"), actor="a")
+        campaign.record_spawn(cfg, r2, session="S-P2")
+        fake.watch = live_fake(r2)
+        out = attempt(lambda: dispatch.relaunch(cfg, entry_of(r2["crawler"]), decision, "plan",
+                                                None), {})
+        got = lines(3)
+        eq("`relaunch` resumes through the substituted provider",
+           got[2:3], ["resume S-P2|MARK=from-the-substitute"])
+        ok("...its transcript reader is made and every refusable answer is asked BEFORE the "
+           "signal, then the reader is read",
+           fake.calls[:4] == ["transcript", "resume_command", "env", "in_flight"], fake.calls)
+        ok("...and the reader is read only once the old process has stopped",
+           fake.alive_at_read is False, fake.alive_at_read)
+        ok("...and what it read reaches the relaunched session's prompt",
+           "No tool call was in flight" in (out.get("prompt") or ""), out)
+
+        # ---- a provider's refusal comes before anything moves
+        r3 = worktree.spawn(cfg, g.show("P3"), actor="a")
+        campaign.record_spawn(cfg, r3, session="S-P3")
+        before = entry_of(r3["crawler"])
+        fake = FakeProvider(refuse="env")
+        n = len(lines(0))
+        raises("a provider whose environment refuses refuses the launch",
+               lambda: dispatch.launch(cfg, r3, decision, "brief", "S-P3"), contains="refuses env")
+        eq("...with the record unchanged", entry_of(r3["crawler"]), before)
+        eq("...and nothing started", len(lines(0)), n)
+        provider.for_record = real_for_record
+        raises("a Codex record's launch refuses: nothing gives it a CODEX_HOME yet",
+               lambda: dispatch.launch(cfg, dict(r3, provider="codex"), decision, "brief",
+                                       "S-P3"), contains="CODEX_HOME")
+        eq("...with the record unchanged", entry_of(r3["crawler"]), before)
+        dead(r3)
+        before = entry_of(r3["crawler"])
+        raises("a Codex record's resume refuses: no thread id is recorded",
+               lambda: dispatch.resume(cfg, dict(before, provider="codex"), decision, "p"),
+               contains="no Codex thread id")
+        eq("...with the record unchanged", entry_of(r3["crawler"]), before)
+        eq("...and nothing started", len(lines(0)), n)
+        # AN UNKNOWN PROVIDER AT THE CALL SITES. Claude's binary is the stub, so a fallback to
+        # Claude would show up as a line in the log rather than as a real session.
+        cfg.data["dispatch"] = dict(saved_dispatch, claude_bin=stub)
+        raises("a launch of a record naming an unknown provider refuses",
+               lambda: dispatch.launch(cfg, dict(r3, provider="gemini"), decision, "brief",
+                                       "S-P3"), contains="'gemini'")
+        raises("...so does its resume",
+               lambda: dispatch.resume(cfg, dict(before, provider="gemini"), decision, "p"),
+               contains="'gemini'")
+        eq("...with the record unchanged", entry_of(r3["crawler"]), before)
+        eq("...and nothing started on Claude instead", len(lines(0)), n)
+        cfg.data["dispatch"] = saved_dispatch
+
+        for lid, refuse in (("P4", "resume_command"), ("P5", "env"), ("P6", "transcript")):
+            fake = FakeProvider(refuse=refuse)
+            provider.for_record = lambda record: fake
+            r = worktree.spawn(cfg, g.show(lid), actor="a")
+            campaign.record_spawn(cfg, r, session="S-" + lid)
+            pid = live_fake(r)
+            before = entry_of(r["crawler"])
+            raises("a provider whose %s refuses refuses the relaunch" % refuse,
+                   lambda: dispatch.relaunch(cfg, before, decision, "plan", None),
+                   contains="refuses " + refuse)
+            ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
+            eq("...with the record unchanged", entry_of(r["crawler"]), before)
+        provider.for_record = real_for_record
+        raises("a Codex record's relaunch refuses before the signal: its transcript cannot be "
+               "read", lambda: dispatch.relaunch(cfg, dict(before, provider="codex"), decision,
+                                                 "plan", None), contains="cannot be read yet")
+        ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
+        eq("...with the record unchanged", entry_of(before["crawler"]), before)
+        cfg.data["dispatch"] = dict(saved_dispatch, claude_bin=stub)
+        raises("a relaunch of a record naming an unknown provider refuses before the signal",
+               lambda: dispatch.relaunch(cfg, dict(before, provider="gemini"), decision,
+                                         "plan", None), contains="'gemini'")
+        ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
+        eq("...with the record unchanged", entry_of(before["crawler"]), before)
+        cfg.data["dispatch"] = saved_dispatch
+        eq("...and no refused call started anything",
+           len(lines(0)), n)
+    finally:
+        provider.for_record = real_for_record
+        for pid in started:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+
+
 def test_a_resumed_crawler_carries_this_boot():
     group("`resume` and `launch` record THIS boot beside the new pid, so a Crawler restarted "
           "after a reboot reads as live (#135)")
@@ -35108,7 +35444,7 @@ def test_a_lease_held_through_a_codex_app_server_says_what_its_pid_proves():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
