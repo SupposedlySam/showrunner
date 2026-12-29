@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -648,6 +649,47 @@ def build_command(cfg, record, model, session_id, prompt):
     return cmd
 
 
+def prompt_bytes(prompt):
+    """The bytes a session reads as its prompt: what argv carried. `os.fsencode` encodes argv
+    with surrogateescape, so a prompt holding an undecodable byte reaches stdin as that byte
+    instead of raising."""
+    try:
+        return (prompt or "").encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError as exc:
+        raise Refused("the prompt cannot be encoded for the session's stdin (%s); nothing was "
+                      "started" % exc, code=3)
+
+
+def prompt_file(prompt):
+    """An open, rewound, anonymous file holding `prompt_bytes(prompt)`, for a session's stdin.
+
+    A Crawler's brief on its command line is read by `ps`, `pgrep -f` and `pkill -f`, so a
+    `pkill -f` naming a file a brief mentions killed every Crawler whose brief mentions it. On
+    stdin it is on no command line. A regular file rather than a pipe: the child reads to EOF
+    whenever it likes and nothing blocks on a writer. `TemporaryFile` has no name on POSIX, so
+    nothing is left to delete; the kernel frees it when the last handle closes. Raises OSError
+    when it cannot be written, which callers treat as a failed start.
+    """
+    fh = tempfile.TemporaryFile()
+    try:
+        fh.write(prompt_bytes(prompt))
+        fh.flush()
+        fh.seek(0)
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
+def start_session(argv, prompt, cwd, log_fh, env):
+    """Start `argv` with `prompt` on its stdin, as `launch` and `_resume` both do. Raises OSError
+    when the prompt file cannot be written or the process cannot start; in either case nothing
+    has started. The parent's handle on the file is closed here; the child keeps its own."""
+    with prompt_file(prompt) as stdin:
+        return subprocess.Popen(argv, cwd=cwd, stdout=log_fh, stderr=subprocess.STDOUT,
+                                stdin=stdin, start_new_session=True, env=env)
+
+
 # A Crawler is not hosted by SRCode and nobody reads it live; see crawler_env.
 CRAWLER_ENV_DROPPED = ("SRCODE_HOST", "SRCODE_STATUSLINE")
 
@@ -1080,10 +1122,13 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     model = resolve_model(cfg, decision)
     channel = chat[0] if chat is not None else channel_for(cfg, record)
     cmd = prov.command(cfg, record, model, brief, session=session_id)
+    argv = prov.stdin_argv(cmd, brief)
+    stdin_bytes = len(prompt_bytes(brief))
 
     if dry_run:
         return {"session": session_id, "model": model, "channel": channel,
-                "cmd": cmd, "launched": False, "why": "dry run"}
+                "cmd": cmd, "argv": argv, "stdin_bytes": stdin_bytes,
+                "launched": False, "why": "dry run"}
 
     # Before the record moves: a refusal here leaves the campaign as it was. The environment is
     # built here too, because a provider can refuse it.
@@ -1091,6 +1136,7 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     env = prov.env(cfg, record, wt, session=session_id, srcode_token=srcode_token,
                    funding=funding_env(FUNDING_INHERITED, None, session_id))
     cmd = apply_session_settings(cfg, record, wt, cmd, session_settings)
+    argv = prov.stdin_argv(cmd, brief)
 
     # The record names a session that does not exist yet. That is the intended window: a
     # record with no process is visible to reconcile; a process with no record is not.
@@ -1119,8 +1165,7 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     offset = _log_size(log)
     try:
         with open(log, "ab") as fh:
-            proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            proc = start_session(argv, brief, wt, fh, env)
     except OSError as exc:
         campaign.set_state(cfg, record["crawler"], "dispatch-failed", error=str(exc))
         raise Refused("could not start a session for %s: %s" % (record["crawler"], exc))
@@ -1136,7 +1181,8 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     return {"session": session_id, "model": model,
             "channel": channel if (chat_ok and _joined) else None,
             "restricted": record.get("restricted"),
-            "joined": bool(_joined), "chat": chat_detail, "cmd": cmd, "pid": proc.pid, "log": rel(log, cfg.root),
+            "joined": bool(_joined), "chat": chat_detail, "cmd": cmd, "argv": argv,
+            "stdin_bytes": stdin_bytes, "pid": proc.pid, "log": rel(log, cfg.root),
             "stop_gate": gate_detail if gate_ok else None, "launched": True,
             "first_turn": first}
 
@@ -1227,8 +1273,11 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
     model = entry.get("model_declared") or resolve_model(cfg, decision)
     cmd = prov.resume_command(cfg, entry, model, prompt, session=session_id,
                               thread=entry.get("thread"))
+    argv = prov.stdin_argv(cmd, prompt)
+    stdin_bytes = len(prompt_bytes(prompt))
     if dry_run:
-        return {"session": session_id, "model": model, "cmd": cmd, "launched": False,
+        return {"session": session_id, "model": model, "cmd": cmd, "argv": argv,
+                "stdin_bytes": stdin_bytes, "launched": False,
                 "worktree": wt, "funding": funding}
     # RE-ASKED AT EVERY RESUME: the host's per-session settings follow its agent's current
     # funding, which can have flipped since the spawn. Asked, and the environment built, before
@@ -1241,13 +1290,13 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
     from . import worktree as _wt
     provisioned = _wt.provision_bin(cfg, wt)
     cmd = apply_session_settings(cfg, entry, wt, cmd, session_settings)
+    argv = prov.stdin_argv(cmd, prompt)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     offset = _log_size(log)
     try:
         with open(log, "ab") as fh:
-            proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            proc = start_session(argv, prompt, wt, fh, env)
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     # A NEW PID IS A NEW BOOT'S PID (#135). Resume exists for the Crawler stopped by a crash or a
@@ -1269,7 +1318,8 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
                                               "leaf": entry.get("leaf"), "session": session_id,
                                               "funding": funding, "was": was})
     first = confirm_first_turn(cfg, entry["crawler"], proc, log, offset)
-    return {"session": session_id, "model": model, "cmd": cmd, "pid": proc.pid,
+    return {"session": session_id, "model": model, "cmd": cmd, "argv": argv,
+            "stdin_bytes": stdin_bytes, "pid": proc.pid,
             "log": rel(log, cfg.root), "launched": True, "worktree": wt, "first_turn": first,
             "provisioned": provisioned, "funding": funding}
 
@@ -1427,7 +1477,11 @@ def models_agree(declared, observed):
 # process alone.
 LINGER_GRACE_SECONDS = 120
 
-ERROR_MARKERS = ("Execution error", "API Error", "Invalid API key", "rate limit")
+# The last one is what `claude -p` prints and exits 1 on when its stdin is empty and no prompt is
+# on its argv: a `claude_bin` wrapper that dropped stdin lost the brief. Long, so a Crawler that
+# merely talks about stdin is not marked errored.
+ERROR_MARKERS = ("Execution error", "API Error", "Invalid API key", "rate limit",
+                 "Input must be provided either through stdin")
 
 
 # Spin-down's three outcomes. A closure that was not OBSERVED must not be recorded as one, and

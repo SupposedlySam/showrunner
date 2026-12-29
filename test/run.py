@@ -26177,6 +26177,9 @@ def test_the_provider_seam():
             self._ask("resume_command")
             return [stub, "resume", session]
 
+        def stdin_argv(self, cmd, prompt):
+            return cmd
+
         def env(self, cfg, record, wt, *, session, srcode_token=None, funding=({}, ())):
             self._ask("env")
             return dict(os.environ, SEAM_MARK="from-the-substitute")
@@ -27083,7 +27086,7 @@ def test_resume_restarts_a_crawler_in_its_own_tree():
         ok("...IN the recorded worktree, not a new one", lines and os.path.realpath(lines[0])
            == os.path.realpath(rec["worktree"]), lines[:1])
         ok("...resuming the RECORDED session, with the prompt appended",
-           "--resume" in lines and "S-R97" in lines and "the limit reset; carry on" in lines,
+           "--resume" in lines and "S-R97" in lines,
            lines)
         ok("...and the uncommitted work is still there",
            os.path.exists(os.path.join(rec["worktree"], "half-done.txt")))
@@ -37744,6 +37747,262 @@ def test_process_readers_where_ps_and_pgrep_are_refused():
             p.wait()
 
 
+def test_a_crawlers_brief_is_on_no_command_line():
+    group("A Crawler's brief and prompts reach it on stdin, so no process's command line "
+          "carries them and `pkill -f` on a word of a brief cannot match a Crawler")
+    if not have("git"):
+        skip("the brief-off-argv group", "git is not installed")
+        return
+    from showrunner import provider
+    # A STUB THAT KEEPS ITS OWN ARGV: it does not `exec`, so its command line stays the one
+    # showrunner started, which is what `pgrep -f` and `pkill -f` read. It copies stdin to the
+    # file named in `target`, then lives until it is killed (`wait`, so SIGTERM ends it at once).
+    stub_dir = tmpdir("sr-brief-argv")
+    target = os.path.join(stub_dir, "target")
+    stub = os.path.join(stub_dir, "claude")
+    with open(stub, "w") as fh:
+        fh.write("#!/bin/sh\nout=$(cat %s)\ncat > \"$out.part\"\nmv \"$out.part\" \"$out\"\n"
+                 "printf '%%s\\n' \"$@\" > \"$out.argv\"\nsleep 30 &\nwait\n" % target)
+    os.chmod(stub, 0o755)
+    started = []
+
+    def expect(name):
+        path = os.path.join(stub_dir, name)
+        with open(target, "w") as fh:
+            fh.write(path)
+        return path
+
+    def received(path):
+        for _ in range(100):
+            if os.path.exists(path) and os.path.exists(path + ".argv"):
+                break
+            time.sleep(0.1)
+        if not os.path.exists(path):
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def on_a_command_line(token):
+        # Every process's whole argv, which is what `pgrep -f` and `pkill -f` match. Read with
+        # `ps`, which showrunner already needs, so the group adds no binary to the suite. A `ps`
+        # that could not look returns a string, which must not read as "none".
+        p = subprocess.run(["ps", "-A", "-o", "pid=,args="], capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            return "ps failed: rc %s %s" % (p.returncode, p.stderr.strip())
+        return [int(l.split(None, 1)[0]) for l in p.stdout.splitlines()
+                if token in l and l.split(None, 1)[0].isdigit()]
+
+    def unseen(label, token, pid, visible):
+        # THREE FACTS IN ONE MOMENT: an empty match is also what a stub that never started, or
+        # died, gives. So the pid is alive and the same scan finds it by a word that IS on its
+        # argv.
+        eq(label, on_a_command_line(token), [])
+        ok("...while that process is alive (pid %s) and the same scan finds it by %r, which IS "
+           "on its argv" % (pid, visible), bool(pid) and util.pid_alive(pid)
+           and pid in (on_a_command_line(visible) or []), (pid, on_a_command_line(visible)))
+
+    def stop(pid):
+        # Kill the stub's group, then reap it if it is our child: an unreaped child is a zombie,
+        # which `kill -0` (and so `live`) still reads as alive.
+        if not pid:
+            return
+        try:
+            os.killpg(pid, 15)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            for _ in range(50):
+                if not util.pid_alive(pid):
+                    break
+                time.sleep(0.1)
+
+    def entry_of(name):
+        return [c for c in campaign.load(cfg)["crawlers"] if c["crawler"] == name][0]
+
+    cfg = make_repo()
+    cfg.data["harness"] = dict(cfg.data.get("harness") or {}, require=False)
+    data = dict(cfg.data)
+    data["dispatch"] = dict(data.get("dispatch") or {}, claude_bin=stub, first_turn_seconds=0)
+    with open(os.path.join(cfg.root, ".showrunner", "config.json"), "w") as fh:
+        json.dump(data, fh)
+    cfg.data["dispatch"] = data["dispatch"]
+    token = "zqbriefargv%d" % os.getpid()
+    g = new_graph(cfg)
+    g.add("leaf naming %s and test/run.py" % token, leaf_id="BA1", paths=["lib/ba.py"])
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    decision = {"rule": "pure-logic", "lane": "headless"}
+    try:
+        # ---- the reproduction: `spawn --launch` on a brief that names a unique token
+        got_path = expect("spawn")
+        p = subprocess.run([sys.executable, exe, "spawn", "BA1", "--actor", "crawler",
+                            "--launch"], cwd=cfg.root, capture_output=True, text=True,
+                           env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL)
+        entry = [c for c in campaign.load(cfg).get("crawlers", []) if c.get("leaf") == "BA1"]
+        rec = entry[0] if entry else {}
+        pid = rec.get("pid")
+        started.append(pid)
+        got = received(got_path)
+        ok("`spawn --launch` started the stub", p.returncode == 0 and pid and got is not None,
+           (p.stdout + p.stderr)[-600:])
+        bpath = [l.split(None, 1)[1] for l in p.stdout.splitlines()
+                 if l.strip().startswith("brief ")]
+        brief_text = open(cfg.abspath(bpath[0].strip()), "rb").read() if bpath else b""
+        ok("...and the brief on disk names the token, so the check below is not vacuous",
+           token.encode() in brief_text, bpath)
+        unseen("a token from the brief is on NO process's command line (what pgrep -f reads)",
+               token, pid, rec.get("session") or "?")
+        ok("...and the stub received the brief on stdin, byte for byte", got == brief_text,
+           "got %d bytes, want %d" % (len(got or b""), len(brief_text)))
+        argv = open(got_path + ".argv").read().splitlines() if got is not None else []
+        ok("...with `-p` and the session id still on its argv",
+           "-p" in argv and "--session-id" in argv, argv)
+        stop(pid)
+
+        # ---- resume: the prompt is on stdin too
+        got_path = expect("resume")
+        prompt = "resume prompt %s-r carry on" % token
+        out = dispatch.resume(cfg, entry_of(rec["crawler"]), decision, prompt)
+        started.append(out.get("pid"))
+        got = received(got_path)
+        unseen("resume: the prompt is on no command line", token + "-r", out.get("pid"),
+               rec.get("session") or "?")
+        eq("...and the stub received it on stdin, byte for byte", got, prompt.encode())
+        argv = open(got_path + ".argv").read().splitlines() if got is not None else []
+        ok("...resuming the recorded session", "--resume" in argv and rec["session"] in argv,
+           argv)
+        eq("...and the report says how much went on stdin", out.get("stdin_bytes"),
+           len(prompt.encode()))
+        ok("...and `argv` is what ran: no prompt in it, while `cmd` still carries it for the "
+           "dry-run display", prompt not in (out.get("argv") or [prompt])
+           and prompt in out.get("cmd", []), (out.get("argv"), out.get("cmd")))
+        stop(out.get("pid"))
+
+        # ---- relaunch: the process it stops is started by the CLI, so it is not our child and
+        # its exit is reaped by init (a zombie of ours would read as ignoring SIGTERM).
+        expect("cli-resume")
+        p = subprocess.run([sys.executable, exe, "resume", "BA1", "--prompt", "go on"],
+                           cwd=cfg.root, capture_output=True, text=True,
+                           env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL)
+        received(os.path.join(stub_dir, "cli-resume"))
+        ok("`resume` from the CLI started the stub", p.returncode == 0
+           and campaign.live(entry_of(rec["crawler"])), (p.stdout + p.stderr)[-400:])
+        started.append(entry_of(rec["crawler"]).get("pid"))
+        got_path = expect("relaunch")
+        out = dispatch.relaunch(cfg, entry_of(rec["crawler"]), decision, "plan", None,
+                                prompt="relaunch prompt %s-l" % token)
+        started.append(out.get("pid"))
+        got = received(got_path)
+        ok("relaunch stopped the live stub first", out.get("stopped") is True, out)
+        unseen("...the relaunch prompt is on no command line", token + "-l", out.get("pid"),
+               rec.get("session") or "?")
+        eq("...and the stub received the WHOLE relaunch text on stdin, byte for byte", got,
+           (out.get("prompt") or "").encode())
+        stop(out.get("pid"))
+
+        # ---- prompts that argv mishandles or cannot carry
+        big = ("-- big ✓ ünï\n" + "x" * 100 + "\n") * 2700
+        for label, text, want in (
+                ("a prompt starting with a dash", "--- title: x\n-p --help\n", None),
+                ("an empty prompt", "", None),
+                ("non-ASCII text", "Ünïcødé ✓ 日本語 — naïve café\n", None),
+                ("an undecodable byte (a surrogate, as os.fsencode carries it on argv)",
+                 "bad byte: \udcff end", b"bad byte: \xff end"),
+                ("a prompt longer than 256 KB", big, None)):
+            want = text.encode("utf-8") if want is None else want
+            got_path = expect("v%d" % len(started))
+            out = dispatch.launch(cfg, rec, decision, text, "S-BA-%d" % len(started))
+            started.append(out.get("pid"))
+            got = received(got_path)
+            ok("%s arrives on stdin byte for byte" % label, got == want,
+               (len(got or b""), len(want), (got or b"")[:60]))
+            argv = open(got_path + ".argv", "rb").read() if got is not None else b""
+            ok("...and is not on the argv", not want or want not in argv, argv[:200])
+            stop(out.get("pid"))
+        ok("(the long one really is over 256 KB)", len(big.encode("utf-8")) > 256 * 1024)
+        raises("a prompt that cannot be encoded at all refuses before anything is recorded",
+               lambda: dispatch.launch(cfg, rec, decision, "lone \ud800", "S-BA-enc"),
+               contains="cannot be encoded")
+        ok("...and no session took that id", entry_of(rec["crawler"]).get("session")
+           != "S-BA-enc", entry_of(rec["crawler"]).get("session"))
+
+        # ---- the prompt file cannot be written: a failed start, on both paths
+        real_tf = dispatch.tempfile.TemporaryFile
+
+        def full(*a, **k):
+            raise OSError(28, "No space left on device")
+        n_before = len(os.listdir(stub_dir))
+        dispatch.tempfile.TemporaryFile = full
+        try:
+            raises("launch refuses when the prompt file cannot be written",
+                   lambda: dispatch.launch(cfg, rec, decision, "brief", "S-BA-full"),
+                   contains="No space left")
+            eq("...and records the Crawler dispatch-failed, as a failed Popen does",
+               entry_of(rec["crawler"]).get("state"), "dispatch-failed")
+            raises("resume refuses too", lambda: dispatch.resume(
+                cfg, entry_of(rec["crawler"]), decision, "p"), contains="No space left")
+        finally:
+            dispatch.tempfile.TemporaryFile = real_tf
+        eq("...and neither started a process (the stub writes a file the moment it runs)",
+           len(os.listdir(stub_dir)), n_before)
+
+        # ---- a wrapper claude_bin: one that execs passes stdin on; one that drops it fails loud
+        stub2 = os.path.join(stub_dir, "claude-strict")
+        with open(stub2, "w") as fh:
+            fh.write("#!/bin/sh\nc=$(cat)\nif [ -z \"$c\" ]; then echo 'Error: Input must be "
+                     "provided either through stdin or as a prompt argument when using "
+                     "--print' >&2; exit 1; fi\necho started\nsleep 30 &\nwait\n")
+        os.chmod(stub2, 0o755)
+        passes = os.path.join(stub_dir, "wrap-passes")
+        drops = os.path.join(stub_dir, "wrap-drops")
+        with open(passes, "w") as fh:
+            fh.write("#!/bin/sh\nexec %s \"$@\"\n" % stub2)
+        with open(drops, "w") as fh:
+            fh.write("#!/bin/sh\nexec %s \"$@\" </dev/null\n" % stub2)
+        os.chmod(passes, 0o755)
+        os.chmod(drops, 0o755)
+        for wrapper, dies in ((passes, False), (drops, True)):
+            cfg.data["dispatch"] = dict(data["dispatch"], claude_bin=wrapper,
+                                        first_turn_seconds=5)
+            out = dispatch.launch(cfg, rec, decision, "a brief", "S-BA-w%d" % dies)
+            started.append(out.get("pid"))
+            first = out.get("first_turn") or {}
+            if dies:
+                ok("a wrapper that drops stdin: the first turn EXITED on Claude's no-input line",
+                   first.get("outcome") == "exited"
+                   and "Input must be provided" in (first.get("error") or ""), first)
+                eq("...and the Crawler is recorded dispatch-failed, not running",
+                   entry_of(rec["crawler"]).get("state"), "dispatch-failed")
+            else:
+                eq("a wrapper that execs the binary passes the brief through: the strict stub "
+                   "got a non-empty stdin and is producing", first.get("outcome"), "producing")
+            stop(out.get("pid"))
+        cfg.data["dispatch"] = data["dispatch"]
+        ok("the marker is the long phrase, so a Crawler talking about stdin is not errored",
+           dispatch.last_error_line("I read the brief from stdin; input must be provided") is None
+           and dispatch.last_error_line("Error: Input must be provided either through stdin or "
+                                        "as a prompt argument when using --print") is not None)
+
+        # ---- the providers' halves
+        crec = {"crawler": "crawler-a", "worktree": ".worktrees/a",
+                "scratch": ".showrunner/scratch/a"}
+        cp, xp = provider.ClaudeProvider(), provider.CodexProvider()
+        cmd = cp.command(cfg, crec, "sonnet", "-BRIEF", session="S-1")
+        eq("Claude's exec argv is its command with exactly the prompt removed",
+           cp.stdin_argv(cmd, "-BRIEF"), cmd[:2] + cmd[3:])
+        raises("...and it refuses when the prompt is not in the slot it expects",
+               lambda: cp.stdin_argv(cmd, "another prompt"), contains="prompt")
+        cmd = xp.resume_command(cfg, crec, "gpt-5", "-BRIEF", session="S-X", thread="T-1")
+        eq("Codex's exec argv reads the prompt from stdin: `-- -`",
+           xp.stdin_argv(cmd, "-BRIEF"), cmd[:-1] + ["-"])
+        raises("...and it refuses when the prompt is not after `--`",
+               lambda: xp.stdin_argv(cmd[:-2], "-BRIEF"), contains="prompt")
+    finally:
+        for pid in started:
+            stop(pid)
+
+
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
     for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_codex_preflight, test_codex_rollout, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
@@ -37833,6 +38092,7 @@ def main():
                test_hook_verbs_never_fail_open_in_silence,
                test_retracted_doc_claims,
                test_guide, test_whoami_short_list, test_whoami_compact, test_guide_index, test_crawler_env, test_hook_fixtures_hold_under_a_crawlers_environment, test_design_ack, test_design_status, test_design_bin_and_brief,
+               test_a_crawlers_brief_is_on_no_command_line,
                test_crawler_srcode_token, test_crawler_per_session_settings, test_cli, test_optional):
         try:
             fn()
