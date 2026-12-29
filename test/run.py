@@ -153,7 +153,7 @@ if _AMBIENT_CAMPAIGN:
 # binary. test_hook_fixtures_hold_under_a_crawlers_environment keeps this list equal to what
 # crawler_env adds.
 CRAWLER_ENV_VARS = ("SHOWRUNNER_BIN", "SHOWRUNNER_CRAWLER", "CLAUDE_CODE_SESSION_ID",
-                    "CLAUDE_PROJECT_DIR")
+                    "CLAUDE_PROJECT_DIR", "SHOWRUNNER_SESSION")
 
 
 def env_without_crawler(base=None, **overrides):
@@ -17033,7 +17033,8 @@ def test_crawler_env():
     srcode = {"SRCODE_HOST": "h", "SRCODE_STATUSLINE": "s", "SRCODE_CLI": "c",
               "SRCODE_SERVER": "v", "SRCODE_TOKEN": "t", "SRCODE_VERSION": "1"}
     saved = {k: os.environ.get(k) for k in list(srcode) + ["SHOWRUNNER_CRAWLER",
-                                                           "SHOWRUNNER_CAMPAIGN"]}
+                                                           "SHOWRUNNER_CAMPAIGN",
+                                                           "SHOWRUNNER_SESSION"]}
     try:
         for k in srcode:
             os.environ.pop(k, None)
@@ -17053,8 +17054,21 @@ def test_crawler_env():
            env.get("SHOWRUNNER_CRAWLER"), "sess-child")
         eq("...the same id CLAUDE_CODE_SESSION_ID carries, so lock guard and a probe agree",
            env.get("SHOWRUNNER_CRAWLER"), env.get("CLAUDE_CODE_SESSION_ID"))
+        # SHOWRUNNER_SESSION is read ahead of the harness's variable by caller_session, so an
+        # orchestrator that exported it would otherwise pass its own id to every Crawler. The
+        # companion is the subprocess below: caller_session itself answers the Crawler's id.
+        os.environ["SHOWRUNNER_SESSION"] = "sess-parent"
+        env = dispatch.crawler_env("/wt", "sess-child")
+        eq("SHOWRUNNER_SESSION is set to the Crawler's own session id, not the parent's",
+           env.get("SHOWRUNNER_SESSION"), "sess-child")
+        probe = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, %r); "
+             "from showrunner.util import caller_session; print(caller_session())"
+             % os.path.join(ROOT, "lib")], env=env, capture_output=True, text=True)
+        eq("...so caller_session inside the Crawler answers the Crawler's id",
+           probe.stdout.strip() or probe.stderr[-300:], "sess-child")
         own = {"CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "SHOWRUNNER_CRAWLER",
-               "SHOWRUNNER_BIN"}
+               "SHOWRUNNER_BIN", "SHOWRUNNER_SESSION"}
         eq("with no SRCODE_* in the parent, every other variable is inherited unchanged",
            {k: v for k, v in env.items() if k not in own},
            {k: v for k, v in os.environ.items() if k not in own})
@@ -17071,6 +17085,65 @@ def test_crawler_env():
            {k: v for k, v in env.items() if k not in own},
            {k: v for k, v in os.environ.items()
             if k not in own and k not in ("SRCODE_HOST", "SRCODE_STATUSLINE")})
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_a_crawler_does_not_resolve_as_its_orchestrators_seat():
+    group("a Crawler launched from a shell that exported SHOWRUNNER_SESSION is not its "
+          "orchestrator's seat")
+    # A held claim is matched by session BEFORE the campaign record's assignment, so a Crawler
+    # carrying its orchestrator's SHOWRUNNER_SESSION resolved as the orchestrator's seat.
+    if not have("git"):
+        skip("the inherited-session seat group", "git is not installed")
+        return
+    exe = os.path.join(ROOT, "bin", "showrunner")
+    cfg = make_repo()
+    g = new_graph(cfg)
+    g.add("work", leaf_id="c1", labels=["backend"])
+    rec = worktree.spawn(cfg, g.show("c1"), actor="crawler-c")
+    campaign.record_spawn(cfg, rec, pid=os.getpid())
+    home = tmpdir("inherited-session-home")
+    os.makedirs(os.path.join(home, "showrunner"), exist_ok=True)
+    with open(os.path.join(home, "showrunner", "roles.json"), "w") as fh:
+        json.dump({"roles": {"campaign-lead": {"acquire": "claim", "capacity": 1},
+                             "worker": {"acquire": "assign", "writes": {"allow": ["**"]}},
+                             roles.FALLBACK: {"acquire": "claim"}},
+                   "seat_roles": {"crawler": "worker"}}, fh)
+    keys = ("SHOWRUNNER_SESSION", "XDG_CONFIG_HOME", "SHOWRUNNER_CAMPAIGN", "NO_COLOR")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ.pop("SHOWRUNNER_CAMPAIGN", None)
+        os.environ.update(XDG_CONFIG_HOME=home, NO_COLOR="1")
+        claim = subprocess.run([sys.executable, exe, "role", "claim", "campaign-lead", "--who",
+                                "orch", "--session", "S-PARENT", "--pid", str(os.getpid())],
+                               cwd=cfg.root, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, env=env_without_crawler())
+        ok("the orchestrator's seat to test against was claimed under S-PARENT",
+           claim.returncode == 0, (claim.stdout + claim.stderr)[-400:])
+
+        def role_in_tree(env):
+            p = subprocess.run([sys.executable, exe, "whoami", "--porcelain"],
+                               cwd=rec["worktree"], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, env=env)
+            try:
+                return json.loads(p.stdout).get("role"), p.stderr[-300:]
+            except ValueError:
+                return None, (p.stdout + p.stderr)[-400:]
+
+        # THE COMPANION: the seat is reachable from the tree when the session names it, so the
+        # assertion below can fail and is not a fixture that resolves `worker` regardless.
+        held, why = role_in_tree(env_without_crawler(SHOWRUNNER_SESSION="S-PARENT"))
+        eq("whoami in the Crawler's tree under S-PARENT resolves the orchestrator's seat",
+           held, "campaign-lead")
+
+        os.environ["SHOWRUNNER_SESSION"] = "S-PARENT"
+        got, why = role_in_tree(dispatch.crawler_env(rec["worktree"], "S-CHILD"))
+        eq("...while a Crawler launched from that shell resolves as the Crawler", got, "worker")
     finally:
         for k, v in saved.items():
             if v is None:
@@ -36247,6 +36320,7 @@ def main():
                test_self_pin, test_install_provenance, test_install_from_ref, test_self_vendored_pin, test_roles,
                test_harness_installer_provenance, test_void_run, test_dispatch_guard,
                test_seat_and_whoami, test_crawler_seat_resolves_to_a_role,
+               test_a_crawler_does_not_resolve_as_its_orchestrators_seat,
                test_role_seat_verbs,
                test_lead_for_scopes_a_role_to_a_repo,
                test_the_roster_lists_every_role_that_applies,

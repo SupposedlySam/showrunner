@@ -631,8 +631,13 @@ def crawler_env(wt, session, srcode_token=KEEP_TOKEN):
     `srcode_token` is what `crawler_srcode_token` decided for the Crawler's session itself:
     KEEP_TOKEN leaves the inherited SRCODE_TOKEN, None drops it, and a string replaces it.
     """
+    # SHOWRUNNER_SESSION is set to the Crawler's id because `caller_session`, four cli.py
+    # readers and whoami.sh read it ahead of the harness's variable, and a role claim is matched
+    # by session before the campaign record: inherited from an orchestrator that exported it, it
+    # made every Crawler resolve as that orchestrator's seat. A `claude` the Crawler starts by
+    # hand rather than through `spawn` inherits this value and so resolves as the Crawler.
     env = dict(os.environ, CLAUDE_PROJECT_DIR=wt, CLAUDE_CODE_SESSION_ID=session,
-               SHOWRUNNER_CRAWLER=session)
+               SHOWRUNNER_CRAWLER=session, SHOWRUNNER_SESSION=session)
     # SHOWRUNNER_BIN: the showrunner that owns this Crawler's session. A tool asking a question
     # of it (`design status`) cannot find it by looking for `.showrunner/bin`, because a repo
     # running showrunner centrally or from `.showrunner_self` has none, so it is handed over.
