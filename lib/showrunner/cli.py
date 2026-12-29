@@ -1990,6 +1990,10 @@ def cmd_worktree_enter(args):
               % (tree, (h.get("pid") or "")[:40], h.get("who") or "the holder"))
         print(lease.REMEDIES.format(sr=brief.sr_bin(cfg), tree=tree))
         return 0
+    elif verdict == "unwritable":
+        print("showrunner: worktree %s could NOT be leased, and this tree is unprotected.\n  %s"
+              % (tree, detail.get("why", "")))
+        return 0
     elif verdict == "no-liveness":
         print("showrunner: no session process could be resolved, so a lease here would have no "
               "liveness at all and was NOT taken (%s).\n  This tree is unprotected; that is "
@@ -3402,12 +3406,18 @@ def cmd_lock_run(args):
         rc = subprocess.call(cmd, cwd=os.getcwd())
         return rc
     finally:
-        lock.release(pid=os.getpid(), force=True)
-        # In the FINALLY, so a consumer killed mid-command still reports the release that
-        # actually happened. A view that shows a resource held by a process that died is the
-        # stale-lock confusion this whole module exists to prevent, one layer out.
-        events.emit(cfg, "lock.released", {"resource": args.resource, "who": args.holder,
-                                           "path": "run", "exit": rc})
+        # A RELEASE THAT FAILED IS SAID AND NOT RAISED: raising here would replace the command's
+        # own exit code with the lock's, and no `lock.released` is emitted for a lock still held.
+        try:
+            lock.release(pid=os.getpid(), force=True)
+        except locks.Unwritable as exc:
+            eprint("showrunner: %s" % exc)
+        else:
+            # In the FINALLY, so a consumer killed mid-command still reports the release that
+            # actually happened. A view that shows a resource held by a process that died is the
+            # stale-lock confusion this whole module exists to prevent, one layer out.
+            events.emit(cfg, "lock.released", {"resource": args.resource, "who": args.holder,
+                                               "path": "run", "exit": rc})
 
 
 # ------------------------------------------------------------- route/plan
@@ -4417,11 +4427,22 @@ def _resume_report(cfg, g, leaf, entry, out, title):
         if not out["launched"]:
             print("  lock     would release %s (STALE, held by %s, pid %s)"
                   % (lock.name, h.get("who"), h.get("pid")))
-        elif lock.release(force=True):
-            events.emit(cfg, "lock.released", {"resource": lock.name, "forced": True,
-                                               "path": "resume", "held_by": h.get("who")})
-            print("  lock     released %s (STALE, held by %s, pid %s)"
-                  % (lock.name, h.get("who"), h.get("pid")))
+            continue
+        # The Crawler is already launched: a lock that cannot be removed is reported, and the
+        # resume still finishes. Removed ONLY while it is still the dead holder read above: the
+        # lines printed since then are a window in which an acquirer can reclaim and take it.
+        try:
+            verdict, taker = lock.remove_if_stale(h)
+        except locks.Unwritable as exc:
+            print("  lock     NOT released %s — %s" % (lock.name, exc))
+            continue
+        if verdict != "removed":
+            print("  lock     %s %s" % (lock.name, lock.left_alone(verdict, taker)))
+            continue
+        events.emit(cfg, "lock.released", {"resource": lock.name, "forced": True,
+                                           "path": "resume", "held_by": h.get("who")})
+        print("  lock     released %s (STALE, held by %s, pid %s)"
+              % (lock.name, h.get("who"), h.get("pid")))
     if not out["launched"]:
         if leaf.get("parked"):
             print('  park     would clear "%s"%s' % (leaf.get("park_reason") or "",

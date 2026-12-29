@@ -2058,6 +2058,9 @@ showrunner lock run <resource> --holder <you> -- <command>
 The command runs where YOU stand — your worktree, not the main checkout — so `./tool` is your
 branch's tool and its build output lands in your tree. The lock records your session from
 `SHOWRUNNER_CRAWLER`, which `spawn --launch` sets, so `lock guard` lets you through while you hold it.
+A lock root you cannot write, or a dead holder's lock you cannot remove, is refused with exit 2,
+naming the path and the reason, and the command does not run. Retrying or `--wait` will not help;
+the folder has to be made writable for you.
 
 The lock is a guarantee only where the *consumer* takes it. `lock guard` catches the honest mistake; a
 raw command that matches no pattern escapes it.

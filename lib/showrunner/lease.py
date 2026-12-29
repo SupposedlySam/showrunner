@@ -147,7 +147,10 @@ class Lease:
         if not force and not same_session(h.get("session"), session):
             return False, ("held by session %s, not you (%s) — pass force only if you know that "
                            "session is gone" % (h.get("session") or "?", session or "no session"))
-        self.lock.release(force=True)
+        try:
+            self.lock.release(force=True)
+        except locks.Unwritable as exc:
+            return False, str(exc)
         return True, "released"
 
 
@@ -217,7 +220,7 @@ def enter(cfg, session, path=None, who=None):
     refusals are advisory, and then the real one gets argued with.
 
     Returns (verdict, detail). Verdicts: 'not-a-worktree', 'acquired', 'own', 'hijack',
-    'reclaimed', 'unreadable', 'no-liveness'.
+    'reclaimed', 'unreadable', 'no-liveness', 'unwritable'.
     """
     from . import events
 
@@ -257,7 +260,13 @@ def enter(cfg, session, path=None, who=None):
         })
         return "hijack", {"tree": tree, "holder": h or {}}
 
-    got, holder = lease.acquire(session, who=who or INTERACTIVE)
+    try:
+        got, holder = lease.acquire(session, who=who or INTERACTIVE)
+    except locks.Unwritable as exc:
+        # SAID, NOT RAISED: a SessionStart hook cannot deny a session, and a refusal here would
+        # be a traceback or a non-zero exit at startup. The tree is unprotected and the reader
+        # is told why; nothing was taken.
+        return "unwritable", {"tree": tree, "holder": h or {}, "why": str(exc)}
     if got and state == locks.STALE:
         # EMITTED AFTER THE ACQUIRE, not before it. This fired first, so an acquire that then
         # failed left the journal recording a reclaim that never happened — a viewer would show
@@ -1819,7 +1828,12 @@ def fork(cfg, tree, session, base=None, name=None):
     # path: fork is the FIRST remedy the hijack refusal offers, so the failure is reserved for
     # someone already being told their tree was taken.
     lease = Lease(cfg, name)
-    got, holder = lease.acquire(session, who=INTERACTIVE)
+    try:
+        got, holder = lease.acquire(session, who=INTERACTIVE)
+    except locks.Unwritable as exc:
+        # The tree exists by now; refusing would hide it. It is reported as not leased, why
+        # included, exactly as an unresolvable pid is.
+        got, holder = False, {"why": str(exc)}
     from . import events
     events.emit(cfg, "lease.forked", {"from": tree, "tree": name, "session": session,
                                       "base": base, "leased": bool(got)})

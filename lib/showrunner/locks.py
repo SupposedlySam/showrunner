@@ -32,8 +32,13 @@ import re
 import shutil
 import time
 
-from .util import (UNKNOWN_BOOT, boot_token, die, eprint, now, pid_alive, pid_readable,
-                   same_boot, stamp, user_config_dir)
+from .util import (UNKNOWN_BOOT, Refused, boot_token, die, eprint, now, pid_alive,
+                   pid_readable, same_boot, stamp, user_config_dir)
+
+try:
+    import fcntl
+except ImportError:                                   # pragma: no cover - non-POSIX
+    fcntl = None
 
 FREE, HELD, STALE = "FREE", "HELD", "STALE"
 # A fourth state, and the reason it exists is the whole point of this module. STALE means
@@ -47,6 +52,30 @@ FREE, HELD, STALE = "FREE", "HELD", "STALE"
 # 'could not tell' and 'proved dead' must never be the same answer — the same sentence the
 # harness check uses, arriving in the mutex this project exists to enforce.
 UNREADABLE = "UNREADABLE"
+
+
+class Unwritable(Refused):
+    """This process cannot create or remove a lock folder. Exit 2, naming the path and the reason.
+
+    NOT "busy": waiting does not make a folder writable, so a caller that reported this as a held
+    lock would send its reader to wait for something that never frees. A `Refused`, so the CLI
+    prints it as a refusal rather than a traceback, and its own type, so a pool can try another
+    slot and a SessionStart hook can say it and still exit 0.
+    """
+
+    def __init__(self, message, path, reason):
+        super().__init__(message, code=2)
+        self.path = path
+        self.reason = reason
+
+
+def _why(exc):
+    return getattr(exc, "strerror", None) or str(exc)
+
+
+def _same_holder(a, b):
+    """One holder read twice: the fields a reclaim judged dead are the fields still on disk."""
+    return all((a or {}).get(k) == (b or {}).get(k) for k in ("pid", "boot", "ts"))
 
 
 class Lock:
@@ -215,19 +244,20 @@ class Lock:
         there is no queue, so a starved waiter can lose repeatedly. Said out loud
         because a fairness property nobody stated is one somebody will assume.
 
-        `quiet_stale` drops the "reclaiming stale lock" note, for the one caller that already
+        Raises `Unwritable` when the lock folder cannot be created, or a stale one cannot be
+        removed: waiting cannot fix either, so neither is reported as a busy lock.
+
+        `quiet_stale` drops the "reclaimed stale lock" note, for the one caller that already
         says what happened in its own words: a role re-seat after a window reload, where the
         stale holder is the same session and the note read as an alarm about somebody else."""
         deadline = time.time() + max(0, wait)
+        # ONE PASS WITHOUT A PAUSE, earned by removing a stale holder: that changed the disk, so
+        # the mkdir that follows can succeed at once. Every other pass, a lost race included,
+        # goes through the deadline and the poll — a pass that skipped both used to spin a core
+        # for ever on a stale lock it could not delete.
+        free_pass = True
         while True:
-            os.makedirs(self.root, exist_ok=True)
-            try:
-                os.mkdir(self.dir)
-            except OSError as exc:
-                if exc.errno != errno.EEXIST:
-                    raise
-            else:
-                self._write_owner(pid, who, session, extra)
+            if self._create(pid, who, session, extra):
                 return True
 
             # SETTLED, because this caller ACTS on the answer — it reclaims, or it refuses a
@@ -235,13 +265,15 @@ class Lock:
             # acquire, mid-write, look like corruption.
             state, h = self.settled_state()
             if state == STALE:
-                if not quiet_stale:
-                    eprint("note: reclaiming stale lock %r (holder pid %s, boot %s — not alive)"
-                           % (self.name, h.get("pid"), h.get("boot")))
-                shutil.rmtree(self.dir, ignore_errors=True)
-                continue
+                if self._reclaim(h):
+                    if not quiet_stale:
+                        eprint("note: reclaimed stale lock %r (holder pid %s, boot %s — not alive)"
+                               % (self.name, h.get("pid"), h.get("boot")))
+                    if free_pass:
+                        free_pass = False
+                        continue
 
-            if state == UNREADABLE:
+            elif state == UNREADABLE:
                 # Refuse rather than reclaim, and refuse rather than poll: waiting would spin
                 # to the deadline and then return False, which is indistinguishable from a
                 # busy resource and leaves the corruption in place for the next caller to
@@ -253,6 +285,108 @@ class Lock:
                 return False
             time.sleep(poll)
 
+    def _create(self, pid, who, session, extra):
+        """mkdir the lock and write its owner. True when taken, False when the folder exists.
+
+        Any other failure is `Unwritable`. A folder this call made whose owner files could not be
+        written (a full disk) is removed again before refusing: left behind it has no pid, which
+        reads UNREADABLE, and only a person can clear that.
+        """
+        try:
+            os.makedirs(self.root, exist_ok=True)
+        except OSError as exc:
+            raise self._unwritable("cannot create its lock root %s" % self.root, exc)
+        try:
+            os.mkdir(self.dir)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            raise self._unwritable("cannot create %s" % self.dir, exc)
+        try:
+            self._write_owner(pid, who, session, extra)
+        except OSError as exc:
+            left = ""
+            try:
+                shutil.rmtree(self.dir)
+            except OSError as rm_exc:
+                left = (" The half-made folder could not be removed either (%s), so it reads "
+                        "UNREADABLE until somebody deletes %s." % (_why(rm_exc), self.dir))
+            raise self._unwritable("cannot write its owner into %s" % self.dir, exc, left)
+        return True
+
+    def _unwritable(self, what, exc, more=""):
+        return Unwritable(
+            "cannot take lock %r: %s: %s. Waiting will not help — the lock root %s has to be "
+            "writable by whoever takes this lock.%s" % (self.name, what, _why(exc), self.root, more),
+            self.dir, _why(exc))
+
+    def _reclaim(self, h):
+        """Remove the stale lock `h` describes. True when this call removed it.
+
+        False is a lost race: another reclaimer holds the gate, or the lock no longer holds the
+        holder that was judged dead. Raises `Unwritable` when the folder cannot be removed — it
+        is then left exactly as it was, still STALE.
+
+        RECLAIMERS ARE SERIALISED by a flock on a hidden file beside the lock (it does not end in
+        `.lock`, so no reader lists it), and the state is read again INSIDE it. Two acquirers that
+        both read STALE would otherwise both delete: the second one's delete lands on the lock
+        the first has just made. With the gate, the second finds a holder that is not the one it
+        judged and leaves it alone, so nothing is ever renamed back.
+        """
+        gate = os.path.join(self.root, ".%s.reclaim" % self.name)
+        try:
+            fd = os.open(gate, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError as exc:
+            raise self._unremovable(h, exc)
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                        return False
+                    # A filesystem without flock serialises nothing, which is what this did
+                    # before the gate existed; refusing every reclaim there would wedge it.
+            state, now_h = self.state()
+            if state != STALE or not _same_holder(now_h, h):
+                return False
+            try:
+                return self._remove("reclaimed")
+            except OSError as exc:
+                raise self._unremovable(h, exc)
+        finally:
+            os.close(fd)
+
+    def _unremovable(self, h, exc):
+        return Unwritable(
+            "lock %r is held by pid %s, which is not alive, but this process cannot remove %s: "
+            "%s. Waiting will not help, and nothing was taken. Run this where %s is writable, or "
+            "remove that folder as a user who can."
+            % (self.name, (h or {}).get("pid"), self.dir, _why(exc), self.root),
+            self.dir, _why(exc))
+
+    def _remove(self, verb):
+        """Take the lock folder away. True when removed, False when it was already gone.
+
+        RENAMED FIRST, then deleted. A rename either happens or leaves the folder untouched, so
+        a failure raises the OSError with the lock exactly as it was; deleting in place could
+        empty it and stop at the folder itself, leaving a lock with no pid — UNREADABLE, for a
+        person to clear. Once renamed, the lock name is free whatever the delete does, and a
+        tombstone that will not delete is named once and holds no lock.
+        """
+        tomb = os.path.join(self.root, ".%s.lock.gone-%d-%d" % (self.name, os.getpid(),
+                                                                 time.time_ns()))
+        try:
+            os.rename(self.dir, tomb)
+        except FileNotFoundError:
+            return False
+        try:
+            shutil.rmtree(tomb)
+        except OSError as exc:
+            eprint("note: %s lock %r, but its old folder %s could not be deleted (%s); it holds "
+                   "no lock and can be removed by hand" % (verb, self.name, tomb, _why(exc)))
+        return True
+
     def refuse_unreadable(self, h):
         """Exit 2 naming the holder and the manual repair. One wording for a single lock and
         for any slot of a pool, so the refusal a human reads does not depend on capacity."""
@@ -263,6 +397,41 @@ class Lock:
             % (self.name, ((h or {}).get("pid") or "")[:40], (h or {}).get("who") or "the holder",
                self.name), code=2)
 
+    def remove_if_stale(self, h):
+        """Remove this lock only if it still holds the dead holder `h` the caller read.
+
+        For a caller that read STALE and then acts on that reading later. `release(force=True)`
+        would remove whatever holds the lock BY THEN, including a live acquirer that reclaimed
+        it in between, which leaves two processes each believing they hold it. This goes through
+        the same gate and re-read as an acquirer's reclaim, so the lock is removed only while it
+        is still `h`'s.
+
+        Returns (verdict, holder now):
+          "removed"   — it was still h's, and it is gone;
+          "retaken"   — another process holds it now, and it was left alone;
+          "gone"      — another process removed it first, and nothing is left to remove;
+          "contended" — another process is reclaiming it at this moment; it was left to that one.
+        Raises `Unwritable` when it is still h's and cannot be removed.
+        """
+        if self._reclaim(h):
+            return "removed", None
+        # Read again for the WORDING only: whether to remove was decided inside the gate.
+        state, now = self.state()
+        if state == FREE:
+            return "gone", None
+        if state == STALE and _same_holder(now, h):
+            return "contended", now
+        return "retaken", now
+
+    def left_alone(self, verdict, now):
+        """The words for a lock `remove_if_stale` did not remove because it lost the race."""
+        if verdict == "retaken":
+            return ("left alone — taken by %s (pid %s) after it was read as stale"
+                    % ((now or {}).get("who") or "another process", (now or {}).get("pid")))
+        if verdict == "gone":
+            return "left alone — another process removed it after it was read as stale"
+        return "left alone — another process is reclaiming it now"
+
     def release(self, pid=None, force=False):
         h = self.holder()
         if not h:
@@ -270,8 +439,14 @@ class Lock:
         if not force and str(h.get("pid")) != str(pid):
             die("not the lock owner (holder pid %s, you are %s); pass --force only if you "
                 "know the holder is gone" % (h.get("pid"), pid), code=2)
-        shutil.rmtree(self.dir, ignore_errors=True)
-        return True
+        # NOT "released" over a folder that is still there: a delete that failed quietly used to
+        # return True here, and `lock release` printed that it had let go.
+        try:
+            return self._remove("released")
+        except OSError as exc:
+            raise Unwritable("cannot release lock %r: %s could not be removed: %s. It is still "
+                             "held as before." % (self.name, self.dir, _why(exc)),
+                             self.dir, _why(exc))
 
 
 # ------------------------------------------------------------------ capacity and scope
@@ -481,15 +656,25 @@ class Pool:
                     unreadable = unreadable or (lock, h)
                 rows.append((lock, state, h))
             held = [r for r in rows if r[1] == HELD]
+            refused = None
             for lock in self._open_slots(rows):
                 # FREE or STALE: the primitive takes it, or reclaims it by proof of death. It can
                 # still lose a race to another acquirer, which just means look at the next slot.
-                if lock.acquire(pid, who, session=session, wait=0,
-                                extra=dict(self.record, **(extra or {})) or None):
+                # A slot this process cannot write is skipped like an UNREADABLE one, and refuses
+                # only when no other slot could be taken.
+                try:
+                    got = lock.acquire(pid, who, session=session, wait=0,
+                                       extra=dict(self.record, **(extra or {})) or None)
+                except Unwritable as exc:
+                    refused = refused or exc
+                    continue
+                if got:
                     if announce and shown is not None:
                         announce("acquired %s lock (%s) after waiting %s"
                                  % (self.name, lock.name, _waited(time.time() - start)))
                     return lock
+            if refused:
+                raise refused
             if unreadable:
                 unreadable[0].refuse_unreadable(unreadable[1])
             if time.time() >= deadline:
