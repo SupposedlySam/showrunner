@@ -25388,7 +25388,7 @@ sys.exit(2)
     eq("...after running all four Codex calls, in order",
        [c["argv"][:2] for c in calls()],
        [["--version"], ["login", "status"], ["debug", "models"], ["sandbox", "-P"]])
-    profile = calls()[-1].get("config") or ""
+    profile = (calls() or [{}])[-1].get("config") or ""
     ok("...the profile the sandbox was handed grants this branch prefix and campaign, and "
        "denies both auth.json paths",
        '/refs/heads/showrunner" = "write"' in profile
@@ -25642,7 +25642,8 @@ sys.exit(2)
                 raise KeyboardInterrupt
         except KeyboardInterrupt:
             pass
-        ok("...and after Ctrl-C", not os.path.exists(seen[1]) and os.path.exists(target), seen)
+        ok("...and after Ctrl-C", len(seen) > 1 and not os.path.exists(seen[1])
+           and os.path.exists(target), seen)
         with provider.codex_home(target) as h:
             mode = os.stat(h).st_mode & 0o777
             linked = os.readlink(os.path.join(h, "auth.json"))
