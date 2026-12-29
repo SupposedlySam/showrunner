@@ -67,15 +67,84 @@ def resolve_model(cfg, decision):
     Declared here and never enforced: showrunner records what it ASKED for, game_loop observes
     what actually ran, and `reconcile` compares them. Nothing switches a running session.
     """
+    return model_source(cfg, decision)[0]
+
+
+def _fired_rule(cfg, decision):
+    """The lane rule routing matched, by exact name, or None."""
+    rule_name = decision.get("rule")
+    for rule in cfg.data.get("lanes") or []:
+        if rule.get("name") and rule.get("name") == rule_name:
+            return rule
+    return None
+
+
+def model_source(cfg, decision):
+    """(model, key): `resolve_model`'s answer and the config key it came from.
+
+    The key is `lanes[<rule>].model`, `dispatch.models_by_lane.<lane>` or
+    `dispatch.default_model`, or None when no model is set. A refusal about the model names the
+    key, because the fix is an edit to that key, and a user-level default chosen for Claude
+    reads exactly like one chosen for Codex unless its source is printed.
+    """
     dcfg = dispatch_config(cfg)
     rule_name = decision.get("rule")
     for rule in cfg.data.get("lanes") or []:
         if rule.get("name") and rule.get("name") == rule_name and rule.get("model"):
-            return rule["model"]
+            return rule["model"], "lanes[%s].model" % rule["name"]
     by_lane = dcfg.get("models_by_lane") or {}
     if decision.get("lane") in by_lane:
-        return by_lane[decision["lane"]]
-    return dcfg.get("default_model") or None
+        return by_lane[decision["lane"]], "dispatch.models_by_lane.%s" % decision["lane"]
+    if dcfg.get("default_model"):
+        return dcfg["default_model"], "dispatch.default_model"
+    return None, None
+
+
+PROVIDERS = ("claude", "codex")
+
+
+def provider_source(cfg, decision):
+    """(provider name, key) for this leaf's Crawler; absent everywhere is ("claude", None).
+
+    A lane rule's `provider` beats `dispatch.provider`, matched like its `model`. Any value
+    other than the names in PROVIDERS is refused here, at resolve time, never replaced by
+    Claude: a typo that started Claude would run another agent on another account under a
+    config that asked for Codex. Refused here rather than when config loads, because every
+    verb and hook loads config and only a dispatch reads this key.
+    """
+    rule = _fired_rule(cfg, decision)
+    if rule is not None and "provider" in rule and rule["provider"] is not None:
+        value, key = rule["provider"], "lanes[%s].provider" % rule["name"]
+    elif dispatch_config(cfg).get("provider") is not None:
+        value, key = dispatch_config(cfg)["provider"], "dispatch.provider"
+    else:
+        return "claude", None
+    if value not in PROVIDERS:
+        raise Refused("%s is %r, which is not a provider showrunner knows (it knows %s). It is "
+                      "not started on Claude instead: the config asked for something else."
+                      % (key, value, ", ".join(PROVIDERS)), code=3)
+    return value, key
+
+
+def resolve_provider(cfg, decision):
+    """`claude` or `codex` for this leaf's Crawler. See `provider_source`."""
+    return provider_source(cfg, decision)[0]
+
+
+def codex_bin(cfg):
+    """The Codex binary: `dispatch.codex_bin`, else `codex` on PATH. Like `claude_bin`, a path
+    on one machine, so `.showrunner/config.local.json` is where an absolute one belongs."""
+    return dispatch_config(cfg).get("codex_bin") or "codex"
+
+
+CODEX_CALL_SECONDS = 30
+
+
+def codex_call_seconds(cfg):
+    """The time limit for each Codex call a check makes: `dispatch.codex_call_seconds`."""
+    v = dispatch_config(cfg).get("codex_call_seconds")
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 \
+        else CODEX_CALL_SECONDS
 
 
 def channel_for(cfg, record):

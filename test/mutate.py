@@ -3661,6 +3661,19 @@ TARGETS = [
      "    return ClaudeProvider()\n"),
     ("a Codex Crawler is refused without its own CODEX_HOME", "provider.CodexProvider.env",
      "lib/showrunner/provider.py", r'(        if )not codex_home:\n', "False:\n"),
+    # THE CODEX PREFLIGHT'S CONFIG READS AND ITS FENCE. Each mutant is the quiet answer: no model
+    # set anywhere (so Codex is refused for a model it was given, and Claude gets none), the
+    # provider read as Claude whatever the config says, and a narrow profile that refuses no
+    # layout and grants nothing.
+    ("the model and the config key it came from", "dispatch.model_source",
+     "lib/showrunner/dispatch.py", r"(def model_source\(cfg, decision\):\n)",
+     "    return None, None\ndef _neutered_model_source(cfg, decision):\n"),
+    ("the provider and the config key it came from", "dispatch.provider_source",
+     "lib/showrunner/dispatch.py", r"(def provider_source\(cfg, decision\):\n)",
+     "    return \"claude\", None\ndef _neutered_provider_source(cfg, decision):\n"),
+    ("the paths the narrow Codex profile grants, or its refusal", "provider.profile_roots",
+     "lib/showrunner/provider.py", r"(def profile_roots\(cfg, crawler, branch, worktree_path\):\n)",
+     "    return []\ndef _neutered_profile_roots(cfg, crawler, branch, worktree_path):\n"),
 ]
 
 
@@ -3957,6 +3970,10 @@ NOT_SWEPT = {
                                  "and both of its answers (registered / not) are asserted there",
     "cli.cmd_integrate": "CLI wrapper over campaign.integrate, which is asserted directly",
     "cli.cmd_integration_commit": "CLI wrapper over declare_integration, asserted directly",
+
+    "dispatch._fired_rule": "private; reached only through model_source and provider_source, "
+                            "which ARE swept. Its None (no rule fired) is the answer for every "
+                            "leaf no lane rule names, asserted through both.",
 
     # Honest gaps. Named rather than excused, because a false exclusion is the failure this
     # file is about and an admitted hole is worth more than a tidy list.
