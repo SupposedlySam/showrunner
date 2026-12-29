@@ -14502,6 +14502,11 @@ def test_claims_about_the_layer_below():
         # the shim lives in game_loop's INSTALLER, which this digest does not cover.
         "docs/plans/central-install.md": "game_loop's central-shim fail-open posture, taken "
                                          "as the model for showrunner's",
+        # A PLAN whose hook table judges each of game_loop's hooks for a Crawler that runs on
+        # Codex, from the event it runs on, the tools it matches and what it reads. A verdict
+        # there is only as good as that reading, so a payload that moves under it rots it.
+        "docs/plans/codex-crawlers.md": "what each game_loop hook runs on, matches and reads, "
+                                        "judged for a Codex Crawler",
     }
     # Matched the tokens but assert nothing about how game_loop behaves.
     not_claims = {
