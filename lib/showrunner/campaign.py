@@ -2191,12 +2191,18 @@ def reap(cfg, graph, base="HEAD", apply=False):
                 "action": "release",
             })
             if apply:
-                # ONE LOCK THAT WILL NOT DELETE does not stop the reap: it is reported as not
-                # released, with no event, and the actions after it still run.
+                # ONLY WHILE IT IS STILL THE DEAD HOLDER READ ABOVE. An acquirer may reclaim and
+                # take the lock between that read and this line; a forced release would remove
+                # the live holder's lock. A lost race is said as such, with no event.
+                # ONE LOCK THAT WILL NOT DELETE does not stop the reap either: it is reported as
+                # not released, with no event, and the actions after it still run.
                 try:
-                    lock.release(force=True)
+                    verdict, taker = lock.remove_if_stale(holder)
                 except locks.Unwritable as exc:
                     actions[-1]["action"] = "NOT released — %s" % exc
+                    continue
+                if verdict != "removed":
+                    actions[-1]["action"] = lock.left_alone(verdict, taker)
                     continue
                 # RECLAIM IS NOT RELEASE. A holder letting go and a reaper taking a resource
                 # off a dead one are different facts, and only the second says something went

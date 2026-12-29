@@ -4429,17 +4429,20 @@ def _resume_report(cfg, g, leaf, entry, out, title):
                   % (lock.name, h.get("who"), h.get("pid")))
             continue
         # The Crawler is already launched: a lock that cannot be removed is reported, and the
-        # resume still finishes.
+        # resume still finishes. Removed ONLY while it is still the dead holder read above: the
+        # lines printed since then are a window in which an acquirer can reclaim and take it.
         try:
-            released = lock.release(force=True)
+            verdict, taker = lock.remove_if_stale(h)
         except locks.Unwritable as exc:
             print("  lock     NOT released %s — %s" % (lock.name, exc))
             continue
-        if released:
-            events.emit(cfg, "lock.released", {"resource": lock.name, "forced": True,
-                                               "path": "resume", "held_by": h.get("who")})
-            print("  lock     released %s (STALE, held by %s, pid %s)"
-                  % (lock.name, h.get("who"), h.get("pid")))
+        if verdict != "removed":
+            print("  lock     %s %s" % (lock.name, lock.left_alone(verdict, taker)))
+            continue
+        events.emit(cfg, "lock.released", {"resource": lock.name, "forced": True,
+                                           "path": "resume", "held_by": h.get("who")})
+        print("  lock     released %s (STALE, held by %s, pid %s)"
+              % (lock.name, h.get("who"), h.get("pid")))
     if not out["launched"]:
         if leaf.get("parked"):
             print('  park     would clear "%s"%s' % (leaf.get("park_reason") or "",

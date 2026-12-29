@@ -397,6 +397,41 @@ class Lock:
             % (self.name, ((h or {}).get("pid") or "")[:40], (h or {}).get("who") or "the holder",
                self.name), code=2)
 
+    def remove_if_stale(self, h):
+        """Remove this lock only if it still holds the dead holder `h` the caller read.
+
+        For a caller that read STALE and then acts on that reading later. `release(force=True)`
+        would remove whatever holds the lock BY THEN, including a live acquirer that reclaimed
+        it in between, which leaves two processes each believing they hold it. This goes through
+        the same gate and re-read as an acquirer's reclaim, so the lock is removed only while it
+        is still `h`'s.
+
+        Returns (verdict, holder now):
+          "removed"   — it was still h's, and it is gone;
+          "retaken"   — another process holds it now, and it was left alone;
+          "gone"      — another process removed it first, and nothing is left to remove;
+          "contended" — another process is reclaiming it at this moment; it was left to that one.
+        Raises `Unwritable` when it is still h's and cannot be removed.
+        """
+        if self._reclaim(h):
+            return "removed", None
+        # Read again for the WORDING only: whether to remove was decided inside the gate.
+        state, now = self.state()
+        if state == FREE:
+            return "gone", None
+        if state == STALE and _same_holder(now, h):
+            return "contended", now
+        return "retaken", now
+
+    def left_alone(self, verdict, now):
+        """The words for a lock `remove_if_stale` did not remove because it lost the race."""
+        if verdict == "retaken":
+            return ("left alone — taken by %s (pid %s) after it was read as stale"
+                    % ((now or {}).get("who") or "another process", (now or {}).get("pid")))
+        if verdict == "gone":
+            return "left alone — another process removed it after it was read as stale"
+        return "left alone — another process is reclaiming it now"
+
     def release(self, pid=None, force=False):
         h = self.holder()
         if not h:
