@@ -1940,6 +1940,19 @@ TARGETS = [
     ("the repo a gh call with no --repo acts on", "ownstate.remote_repo",
      "lib/showrunner/ownstate.py", r"(def remote_repo\(path, _cache=\{\}\):\n)",
      "    return None\ndef _neutered_remote_repo(path, _cache={}):\n"),
+    # A CODEX ROLLOUT, READ. Each stub gives the answer a broken reader would give: nothing in
+    # flight, no turns, no calls of my own. The in_flight anchor carries a lookahead on its
+    # docstring because ClaudeTranscript has a method of the same name.
+    ("a Codex session's call in flight, current turn only", "provider.CodexTranscript.in_flight",
+     "lib/showrunner/provider.py",
+     r'(    def in_flight\(self\):\n)(?=        """\(state, text\) for the CURRENT turn)',
+     "        return 'none', None\n    def _neutered_in_flight(self):\n"),
+    ("a Codex session's turns: model, end state, error, usage", "provider.CodexTranscript.turns",
+     "lib/showrunner/provider.py", r"(    def turns\(self\):\n)",
+     "        return []\n    def _neutered_turns(self):\n"),
+    ("the state-changing calls a Codex rollout made", "ownstate._codex_calls",
+     "lib/showrunner/ownstate.py", r"(def _codex_calls\(path\):\n)",
+     "    return []\ndef _neutered_codex_calls(path):\n"),
     # AN ISSUE CLOSED BY A "Fixes #N". The same direction: each closer match is neutered toward
     # calling more closes mine, and is killed by a foreign closer that must still ring.
     ("a close GitHub made for a closing PR or commit", "ownstate.by_closer",
@@ -3851,6 +3864,16 @@ NOT_SWEPT = {
     "ownstate._git_config": "read only by remote_repo, which is swept; the worktree and no-checkout cases assert both of its answers through it",
     "ownstate._opt": "read only by bash_calls, which is swept; the --repo, -R and --method shapes are asserted case by case",
     "ownstate._text": "read only by calls, through the push case, which is swept by push_refs and is_push: a tool result given as a list of text blocks is the shape the own-push case asserts",
+    "ownstate._is_rollout": "read only by calls, to send a rollout to _codex_calls, which is swept; with it answering False every Codex ownstate case in test_codex_rollout goes red",
+    "provider.CodexTranscript.acted_after": "no caller reads it yet; test_codex_rollout pins each branch: the refusal's own second, the host's abort output in both texts, the 1 MB fallback, a half-written line and an unknown line either side of the refusal",
+    "provider.CodexTranscript.last_action": "no caller reads it yet; test_codex_rollout asserts the call it names, and a call before the 256 KB tail is still found",
+    "provider.CodexTranscript.models": "a dedup over turns, which is swept; test_codex_rollout asserts two models in order and two turns on one model listed once",
+    "provider._acting": "read only by CodexTranscript.acted_after; the host-abort, real-output and same-second cases in test_codex_rollout assert what counts as acting",
+    "provider._args": "read only by _rollout_call_text, which last_action's asserted text goes through",
+    "provider._call": "read by in_flight, which is swept; the family-pairing and known-no-output cases assert its (family, id) answer",
+    "provider._output": "read by in_flight, which is swept; an output of another family with the same call id is asserted not to answer a call",
+    "provider._output_text": "read only by _acting; the host-abort cases for exec_command and other tools assert the text it returns",
+    "provider._unknown": "read by in_flight, which is swept, and by acted_after; an unknown line type and an unknown response item are each asserted to make the answer None",
     "ownstate._segments": "read only by bash_calls, which is swept; the two-calls-in-one-command and cd-first cases assert the split",
     # Exercised entirely through a swept caller; a wrong answer surfaces there, and sweeping
     # each costs a full suite run for a signal already carried.

@@ -245,8 +245,11 @@ def _text(content):
 def calls(transcript):
     """Every state-changing tool call in the transcript whose result was not an error, as dicts
     {kind, repo, number, at, what}. Raises OSError when it cannot be read: could not look is
-    never "no calls"."""
+    never "no calls". A Codex rollout, whose first line is `session_meta`, is read by
+    `_codex_calls` into the same shape."""
     from .lostring import _entries
+    if _is_rollout(transcript):
+        return _codex_calls(transcript)
     pending, pushes = {}, {}
     for at, rec in _entries(transcript, (b'"tool_use"', b'"tool_result"')):
         msg = rec.get("message") if isinstance(rec, dict) else None
@@ -277,6 +280,87 @@ def calls(transcript):
                         kind="push", repo=repo, number=None, tip=new, at=t, ok=True,
                         what="git push %s..%s" % (old, new)))
     return [d for ds in pending.values() for d in ds if d["ok"]]
+
+
+def _is_rollout(path):
+    """Is this file a Codex rollout? Its first line is a `session_meta` line. Raises OSError."""
+    import json
+    with open(path, "rb") as fh:
+        first = fh.readline()
+    try:
+        rec = json.loads(first)
+    except ValueError:
+        return False
+    return isinstance(rec, dict) and rec.get("type") == "session_meta"
+
+
+_EXITED = re.compile(r"^Process exited with code (-?\d+)$", re.M)
+
+
+def _codex_calls(path):
+    """`calls` for a Codex 0.180.0 rollout.
+
+    A shell command is an `exec_command` function_call (its `cmd`, run in `workdir` or the
+    turn's cwd); an MCP call is a function_call whose `namespace` is `mcp__<server>`, or one
+    named `mcp__<server>__<tool>`. Whether it succeeded is the `item_completed` status Codex
+    writes for the same id ("completed"), else the exit code in its output. A command that
+    exited non-zero stays out, even when it printed ref updates, exactly as a Claude call whose
+    result is an error does; a call with neither (still running past its yield) has `ok` None
+    and stays out too. An MCP output carries no success flag, so only its `item_completed`
+    status admits it. Raises OSError when the file cannot be read.
+    """
+    import json
+    from .lostring import _entries
+    found, pushes, status, texts, cwd = {}, {}, {}, {}, None
+    for at, rec in _entries(path, (b'"function_call', b'"item_completed"', b'"turn_context"')):
+        p = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        kind = p.get("type")
+        if rec.get("type") == "turn_context":
+            cwd = p.get("cwd") or cwd
+        elif rec.get("type") == "event_msg" and kind == "item_completed":
+            item = p.get("item") if isinstance(p.get("item"), dict) else {}
+            if item.get("type") in ("CommandExecution", "McpToolCall") and item.get("id"):
+                status[item["id"]] = item.get("status") == "completed"
+        elif rec.get("type") == "response_item" and kind == "function_call" and p.get("call_id"):
+            try:
+                args = json.loads(p.get("arguments") or "{}")
+            except (TypeError, ValueError):
+                args = {}
+            args = args if isinstance(args, dict) else {}
+            name = str(p.get("name") or "")
+            if p.get("namespace"):
+                name = "%s__%s" % (p["namespace"], name)
+            if name == "exec_command":
+                cmd = str(args.get("cmd") or "")
+                here = os.path.join(cwd or "/", args["workdir"]) if args.get("workdir") else cwd
+                calls_ = bash_calls(cmd, here)
+                if is_push(cmd):
+                    pushes[p["call_id"]] = at
+            elif name.startswith("mcp__"):
+                one = mcp_call(name, args)
+                calls_ = [one] if one else []
+            else:
+                calls_ = []
+            if calls_:
+                found[p["call_id"]] = [dict(kind=k, repo=r, number=n, at=at, what=w, ok=None)
+                                       for k, r, n, w in calls_]
+        elif rec.get("type") == "response_item" and kind == "function_call_output":
+            texts[p.get("call_id")] = _text(p.get("output"))
+    out = []
+    for cid in set(found) | set(pushes):
+        if cid in status:
+            ok = status[cid]
+        else:
+            m = _EXITED.search(texts.get(cid) or "")
+            ok = (m.group(1) == "0") if m else None
+        if not ok:
+            continue
+        out.extend(dict(d, ok=True) for d in found.get(cid, []))
+        if cid in pushes:
+            for repo, old, new in push_refs(texts.get(cid)):
+                out.append(dict(kind="push", repo=repo, number=None, tip=new, at=pushes[cid],
+                                ok=True, what="git push %s..%s" % (old, new)))
+    return sorted(out, key=lambda d: d["at"])
 
 
 def made_it(call, key, now):
