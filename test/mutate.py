@@ -1337,6 +1337,21 @@ TARGETS = [
     ("an unopenable reclaim gate is refused", "locks.Lock._reclaim", "lib/showrunner/locks.py",
      r"(        except OSError as exc:\n            )(?=raise self\._unremovable\(h, exc\)\n        try:)",
      "return False\n            "),
+    # THE RECLAIM GATE UNDER locks/. Each mutant brings back one way the gate showed up in a
+    # consumer's tree or let two versions both reclaim.
+    ("a reclaim gate lives under the ignored locks/ folder", "locks.Lock.__init__",
+     "lib/showrunner/locks.py",
+     r"(        self\.gate = )(?=os\.path\.join\(root, GATE_DIR, )",
+     "os.path.join(root, \".%s.reclaim\" % name) or "),
+    ("an older version holding its gate is a lost race", "locks.Lock._hold_legacy_gate",
+     "lib/showrunner/locks.py",
+     r"(                    os\.close\(fd\)\n                    return )(?=False, None)",
+     "True, None\n                    return "),
+    ("the ignore file covers the gates older versions left", "config.state_ignore_text",
+     "lib/showrunner/config.py",
+     r"(def state_ignore_text\(\):\n)",
+     "    return _neutered_state_ignore_text().replace(\"\\n*.reclaim\\n\", \"\\n\")\n"
+     "def _neutered_state_ignore_text():\n"),
     ("only a vanished lock folder is already gone", "locks.Lock._remove",
      "lib/showrunner/locks.py",
      r"(            os\.rename\(self\.dir, tomb\)\n        except )(?=FileNotFoundError:)",

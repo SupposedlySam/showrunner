@@ -398,6 +398,7 @@ events.jsonl
 hook-heartbeat.jsonl
 fail-open.jsonl
 *.lock
+*.reclaim
 baseline.json
 integration-commit.json
 archive/
@@ -451,7 +452,7 @@ sr_added=0
 # discard entries they added. `grep -qxF` makes it idempotent, so re-running adds nothing.
 for entry in "bin/" "lib/" "graph.db" "graph.db-*" "locks/" "scratch/" "campaigns/" \
              "sessions.json" "campaign.json" \
-             "routing.jsonl" "waiting.jsonl" "events.jsonl" "*.lock" "baseline.json" \
+             "routing.jsonl" "waiting.jsonl" "events.jsonl" "*.lock" "*.reclaim" "baseline.json" \
              "integration-commit.json" "archive/" "body-files.json" "merged-proof-*.txt" \
              "config.local.json" "INSTALLED" "seen-issues.json" \
              "wake-gate-seen.json" "reach-told.json" "waker-state.json" "waker-owner" "waker-decisions.jsonl" \
