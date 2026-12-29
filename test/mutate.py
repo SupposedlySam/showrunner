@@ -2211,6 +2211,15 @@ TARGETS = [
     ("a live pid's parent and command", "util.process_ppid_command", "lib/showrunner/util.py",
      r"(def process_ppid_command\(pid\):\n)",
      "    return None, None\ndef _neutered_ppid_command(pid):\n"),
+    ("a pid's parent, name and start where ps is refused", "util.proc_info",
+     "lib/showrunner/util.py", r"(def proc_info\(pid\):\n)",
+     "    return UNREADABLE, None\ndef _neutered_proc_info(pid):\n"),
+    ("a pid's children where pgrep is refused", "util.child_pids", "lib/showrunner/util.py",
+     r"(def child_pids\(pid\):\n)",
+     "    return None\ndef _neutered_child_pids(pid):\n"),
+    ("a pid's parent for the jobs_before ancestry walk", "campaign._parent_of",
+     "lib/showrunner/campaign.py", r"(def _parent_of\(pid\):\n)",
+     "    return \"\"\ndef _neutered_parent_of(pid):\n"),
     ("a transcript's last tool call", "util.transcript_last_action", "lib/showrunner/util.py",
      r"(def transcript_last_action\(path\):\n)",
      "    return None\ndef _neutered_last_action(path):\n"),
@@ -3955,6 +3964,18 @@ NOT_SWEPT = {
                                  "unwritable/unparseable settings file, asserted nowhere.",
     "lease._guard_registration": "private; reached only through guard_health, which IS swept, "
                                  "and both of its answers (registered / not) are asserted there",
+    "campaign._child_pids": "pgrep's answer, or util.child_pids when pgrep cannot look. The "
+                            "kernel half IS swept as util.child_pids; the pgrep half is what "
+                            "every existing _children_since and jobs_before assertion runs on. "
+                            "test_process_readers_where_ps_and_pgrep_are_refused asserts both "
+                            "halves give the same children.",
+    "util._argv_text": "FORMATTING: rebuilds ps's escaped command text from argv. Asserted "
+                       "directly: the refused-ps group compares its output with ps's for a "
+                       "command holding a newline, a tab and control bytes.",
+    "util._bsdinfo": "the libproc half of util.proc_info, which IS swept. HONEST GAP: a stubbed "
+                     "_bsdinfo is masked inside proc_info, because the sysctl half answers the "
+                     "same three fields; only the asserted control that libproc refuses pid 1 "
+                     "and _libproc_row's own callers would notice it.",
     "cli.cmd_integrate": "CLI wrapper over campaign.integrate, which is asserted directly",
     "cli.cmd_integration_commit": "CLI wrapper over declare_integration, asserted directly",
 
