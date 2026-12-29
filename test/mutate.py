@@ -3653,6 +3653,14 @@ TARGETS = [
      "cli._unresolved_agent_refusal", "lib/showrunner/cli.py",
      r'(        if )os\.environ\.get\("CODEX_SANDBOX"\) == "seatbelt":\n',
      "True:\n"),
+    # THE PROVIDER SEAM'S TWO RESTRAINTS. Each mutant is the quiet fallback: an unknown provider
+    # started on Claude, and a Codex Crawler started on the person's own ~/.codex.
+    ("an unknown provider is refused, not run on Claude", "provider.for_record",
+     "lib/showrunner/provider.py",
+     r'(    if name == CODEX:\n        return CodexProvider\(\)\n)',
+     "    return ClaudeProvider()\n"),
+    ("a Codex Crawler is refused without its own CODEX_HOME", "provider.CodexProvider.env",
+     "lib/showrunner/provider.py", r'(        if )not codex_home:\n', "False:\n"),
 ]
 
 

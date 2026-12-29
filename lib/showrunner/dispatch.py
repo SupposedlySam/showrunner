@@ -1001,16 +1001,21 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     if not os.path.isdir(wt):
         raise Refused("worktree %s does not exist — spawn it before dispatching" % wt)
 
+    from . import provider as _provider
+    prov = _provider.for_record(record)
     model = resolve_model(cfg, decision)
     channel = chat[0] if chat is not None else channel_for(cfg, record)
-    cmd = build_command(cfg, record, model, session_id, brief)
+    cmd = prov.command(cfg, record, model, brief, session=session_id)
 
     if dry_run:
         return {"session": session_id, "model": model, "channel": channel,
                 "cmd": cmd, "launched": False, "why": "dry run"}
 
-    # Before the record moves: a refusal here leaves the campaign as it was.
+    # Before the record moves: a refusal here leaves the campaign as it was. The environment is
+    # built here too, because a provider can refuse it.
     srcode_token, session_settings = crawler_srcode(cfg, wt)
+    env = prov.env(cfg, record, wt, session=session_id, srcode_token=srcode_token,
+                   funding=funding_env(FUNDING_INHERITED, None, session_id))
     cmd = apply_session_settings(cfg, record, wt, cmd, session_settings)
 
     # The record names a session that does not exist yet. That is the intended window: a
@@ -1041,9 +1046,7 @@ def launch(cfg, record, decision, brief, session_id, dry_run=False, chat=None):
     try:
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=dict(crawler_env(wt, session_id, srcode_token),
-                                             **galley.crawler_env(cfg, record)))
+                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
     except OSError as exc:
         campaign.set_state(cfg, record["crawler"], "dispatch-failed", error=str(exc))
         raise Refused("could not start a session for %s: %s" % (record["crawler"], exc))
@@ -1127,6 +1130,8 @@ class _resume_lock(object):
 
 
 def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=None, was=None):
+    from . import provider as _provider
+    prov = _provider.for_record(entry)
     wt = cfg.abspath(entry.get("worktree") or "")
     if not entry.get("worktree") or not os.path.isdir(wt):
         raise Refused("%s has no worktree at %s — nothing to resume; `spawn` makes a new one"
@@ -1146,19 +1151,21 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
     # Before anything moves: a key-funded Crawler whose file is gone or loose refuses here.
     funding_set, funding_drop = funding_env(funding, env_file, session_id)
     model = entry.get("model_declared") or resolve_model(cfg, decision)
-    cmd = build_command(cfg, entry, model, session_id, prompt)
-    i = cmd.index("--session-id")
-    cmd[i] = "--resume"
+    cmd = prov.resume_command(cfg, entry, model, prompt, session=session_id,
+                              thread=entry.get("thread"))
     if dry_run:
         return {"session": session_id, "model": model, "cmd": cmd, "launched": False,
                 "worktree": wt, "funding": funding}
+    # RE-ASKED AT EVERY RESUME: the host's per-session settings follow its agent's current
+    # funding, which can have flipped since the spawn. Asked, and the environment built, before
+    # the tree is touched: both can refuse.
+    srcode_token, session_settings = crawler_srcode(cfg, wt)
+    env = prov.env(cfg, entry, wt, session=session_id, srcode_token=srcode_token,
+                   funding=(funding_set, funding_drop))
     # A tree spawned before `provision_bin` existed has no `.showrunner/bin`; the session
     # resumes into a verify step that names it, so the link lands first. Idempotent.
     from . import worktree as _wt
     provisioned = _wt.provision_bin(cfg, wt)
-    # RE-ASKED AT EVERY RESUME: the host's per-session settings follow its agent's current
-    # funding, which can have flipped since the spawn.
-    srcode_token, session_settings = crawler_srcode(cfg, wt)
     cmd = apply_session_settings(cfg, entry, wt, cmd, session_settings)
     log = os.path.join(cfg.abspath(entry["scratch"]), "session.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
@@ -1166,9 +1173,7 @@ def _resume(cfg, entry, decision, prompt, dry_run=False, funding=None, env_file=
     try:
         with open(log, "ab") as fh:
             proc = subprocess.Popen(cmd, cwd=wt, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True,
-                                    env=_session_env(cfg, entry, wt, session_id, srcode_token,
-                                                     funding_set, funding_drop))
+                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
     except OSError as exc:
         raise Refused("could not resume %s: %s" % (entry.get("crawler"), exc))
     # A NEW PID IS A NEW BOOT'S PID (#135). Resume exists for the Crawler stopped by a crash or a
@@ -1219,6 +1224,22 @@ def relaunch_prompt(funding, stopped, inflight, prompt=None):
     return why + ("\n\n" + prompt if prompt else "")
 
 
+def _relaunch_reader(cfg, entry, decision, funding, env_file, prompt):
+    """The transcript reader for `relaunch`, made after asking the provider every question
+    `_resume` will ask it, so each refusal it can make is made now. `_resume` asks again with the
+    real prompt; a provider's answers do not depend on the prompt."""
+    from . import provider as _provider
+    prov = _provider.for_record(entry)
+    wt = cfg.abspath(entry.get("worktree") or "")
+    reader = prov.transcript(entry, wt)
+    session = entry.get("session")
+    model = entry.get("model_declared") or resolve_model(cfg, decision)
+    prov.resume_command(cfg, entry, model, prompt or "", session=session,
+                        thread=entry.get("thread"))
+    prov.env(cfg, entry, wt, session=session, funding=funding_env(funding, env_file, session))
+    return reader
+
+
 def relaunch(cfg, entry, decision, funding, env_file, prompt=None, dry_run=False):
     """Stop a Crawler's live process and resume its SAME session on a different funding.
 
@@ -1228,7 +1249,6 @@ def relaunch(cfg, entry, decision, funding, env_file, prompt=None, dry_run=False
     refused with the record untouched and nothing started. A Crawler that is not running (the
     parked one waiting for a reset) is not refused: it simply resumes on the new funding.
     """
-    from . import util as _util
     if funding not in FUNDINGS:
         raise Refused("funding must be one of %s" % ", ".join(FUNDINGS), code=2)
     if funding == FUNDING_KEY:
@@ -1236,6 +1256,11 @@ def relaunch(cfg, entry, decision, funding, env_file, prompt=None, dry_run=False
     elif env_file:
         raise Refused("--env-file goes with --funding key; plan funding reads no file", code=2)
     with _resume_lock(cfg, entry, dry_run):
+        # Every answer the provider can refuse is asked for BEFORE the signal: a refusal after it
+        # would leave a Crawler stopped and nothing started in its place. The transcript reader
+        # is made here for the same reason, and read only after the process has stopped, because
+        # a process still running can still be writing the call it is in the middle of.
+        reader = _relaunch_reader(cfg, entry, decision, funding, env_file, prompt)
         stopped = False
         if campaign.live(entry):
             pid = entry.get("pid")
@@ -1255,9 +1280,7 @@ def relaunch(cfg, entry, decision, funding, env_file, prompt=None, dry_run=False
                            ("could not be signalled: %s" % err) if err else
                            "was sent SIGTERM and is still alive — it is ignoring the signal"),
                         code=3)
-        tpath = _util.transcript_path(cfg.abspath(entry.get("worktree") or ""),
-                                      entry.get("session"))
-        inflight = _util.transcript_in_flight(tpath)
+        inflight = reader.in_flight()
         text = relaunch_prompt(funding, stopped, inflight, prompt)
         out = _resume(cfg, dict(entry, pid=None) if stopped else entry, decision, text,
                       dry_run=dry_run, funding=funding, env_file=env_file,
