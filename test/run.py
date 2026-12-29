@@ -21711,7 +21711,7 @@ def test_many_agents_one_monorepo():
     B = "bbbbbbbb-0000-0000-0000-00000000000b"
 
     def run(session, *argv):
-        env = dict(os.environ, XDG_CONFIG_HOME=home, CLAUDE_CODE_SESSION_ID=session)
+        env = env_without_crawler(XDG_CONFIG_HOME=home, CLAUDE_CODE_SESSION_ID=session)
         env.pop("SHOWRUNNER_CAMPAIGN", None)     # a hook has no operator's export
         return subprocess.run([sys.executable, sr] + list(argv), cwd=cfg.root,
                               capture_output=True, text=True, env=env)
@@ -21742,8 +21742,8 @@ def test_many_agents_one_monorepo():
 
     # PRECEDENCE: the environment still outranks a binding, so a Crawler dispatched INTO a
     # campaign cannot be moved out of it by anything an operator binds afterwards.
-    env_wins = dict(os.environ, XDG_CONFIG_HOME=home, CLAUDE_CODE_SESSION_ID=A,
-                    SHOWRUNNER_CAMPAIGN="dispatched")
+    env_wins = env_without_crawler(XDG_CONFIG_HOME=home, CLAUDE_CODE_SESSION_ID=A,
+                                   SHOWRUNNER_CAMPAIGN="dispatched")
     said = subprocess.run([sys.executable, sr, "campaign", "show"], cwd=cfg.root,
                           capture_output=True, text=True, env=env_wins).stdout
     ok("a dispatched campaign outranks a binding, so a Crawler cannot be re-bound out of its own",
@@ -21774,6 +21774,8 @@ def test_many_agents_one_monorepo():
     # proves WHY, and dies if a binding starts being reported as something else.
     _saved = os.environ.get("CLAUDE_CODE_SESSION_ID")
     _savedc = os.environ.get("SHOWRUNNER_CAMPAIGN")
+    # A Crawler running this suite has its own SHOWRUNNER_SESSION, which outranks the hook's.
+    _saveds = os.environ.pop("SHOWRUNNER_SESSION", None)
     os.environ["CLAUDE_CODE_SESSION_ID"] = B
     os.environ.pop("SHOWRUNNER_CAMPAIGN", None)
     try:
@@ -21808,6 +21810,8 @@ def test_many_agents_one_monorepo():
             os.environ["CLAUDE_CODE_SESSION_ID"] = _saved
         if _savedc is not None:
             os.environ["SHOWRUNNER_CAMPAIGN"] = _savedc
+        if _saveds is not None:
+            os.environ["SHOWRUNNER_SESSION"] = _saveds
 
     # THE REPO-WIDE CAMPAIGN MUST BE NAMEABLE, and it was the one campaign this verb could not
     # name. `use ""` was rejected as a missing argument, and `clear` is not the escape — it
