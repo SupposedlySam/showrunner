@@ -258,6 +258,14 @@ def process_started(pid):
     compares with a small tolerance. `LC_ALL=C` because the format is locale-dependent and a
     translated weekday would parse as None — which is safe (the acting caller stops) but would
     make every reap on such a machine a silent no-op.
+
+    WHERE `ps` GIVES NO ROW, the kernel answers (`proc_info`): Codex's macOS sandbox refuses
+    `ps` outright, and a Crawler's park and reap run there. Both give the same whole second for
+    the same process, with one exception: lstart carries no zone, so in the hour a DST change
+    repeats, mktime guesses the first occurrence. Measured with TZ=America/New_York: a process
+    started at 01:30 EST on 2026-11-01 (epoch 1793514600) reads back through `ps` as 1793511000,
+    3600 early, while the kernel gives 1793514600. A start recorded by one reader and compared
+    by the other then looks like a recycled pid, for a process started in that one hour.
     """
     if not pid:
         return None
@@ -265,11 +273,14 @@ def process_started(pid):
         out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="],
                              capture_output=True, text=True, timeout=5,
                              env=dict(os.environ, LC_ALL="C", LANG="C"))
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        text = " ".join((out.stdout or "").split()) if out.returncode == 0 else ""
+    except (ValueError, TypeError):
         return None
-    text = " ".join((out.stdout or "").split())
-    if out.returncode != 0 or not text:
-        return None
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    if not text:
+        state, row = proc_info(pid)
+        return float(row[2]) if state == READ else None
     try:
         return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
     except (ValueError, OverflowError):
@@ -442,11 +453,19 @@ def process_cwds():
 
 
 def process_ppid_command(pid):
-    """(ppid, command) for a live pid, or (None, None)."""
+    """(ppid, command) for a live pid, or (None, None).
+
+    Where `ps` gives no row, the kernel answers: the command is the argv as `ps` would print it
+    (`_argv_text`), or the kernel's short name when the argv cannot be read — another user's
+    process, where `ps` would print the full program path, and a zombie, where it prints
+    `<defunct>`."""
     rc, out, _ = run(["ps", "-o", "ppid=,command=", "-p", str(pid)])
     line = (out or "").strip()
     if rc != 0 or not line:
-        return None, None
+        state, row = proc_info(pid)
+        if state != READ:
+            return None, None
+        return int(row[0]), (_argv_text(_procargs(pid)) or "").strip() or row[1]
     head, _, cmd = line.partition(" ")
     try:
         return int(head), cmd.strip()
@@ -791,16 +810,13 @@ def _libproc_row(pid):
     "could not read", never an exception."""
     if sys.platform != "darwin":
         return None
+    row, _err = _bsdinfo(pid)
+    if not row:
+        return None
+    ppid, comm = row[0], row[1]
     try:
         import ctypes
-        import struct
         lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-        buf = ctypes.create_string_buffer(136)                  # struct proc_bsdinfo
-        if lib.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), buf, 136) != 136:
-            return None                                         # 3 = PROC_PIDTBSDINFO
-        raw = buf.raw
-        ppid = struct.unpack_from("<I", raw, 16)[0]             # pbi_ppid
-        comm = raw[48:64].split(b"\0")[0].decode("utf-8", "replace")   # pbi_comm
         pbuf = ctypes.create_string_buffer(4096)
         path = (pbuf.value.decode("utf-8", "replace")
                 if lib.proc_pidpath(int(pid), pbuf, 4096) > 0 else "")
@@ -808,6 +824,137 @@ def _libproc_row(pid):
         return None
     return ppid, comm, path, _procargs(pid)
 
+
+# ---------------------------------------------------------------- reading a process without ps
+# CODEX'S macOS SANDBOX REFUSES `ps` AND `pgrep` (exec of /bin/ps is denied, rc 126; pgrep
+# cannot reach sysmond, rc 3), and a Crawler's `park`, `close` and `reap` run inside it. What is
+# left there is the kernel's own interfaces, measured to work in that sandbox: libproc and sysctl.
+# Each reader below answers in three ways, because "no such process" and "could not look" lead
+# callers to opposite actions.
+
+READ, GONE, UNREADABLE = "read", "gone", "unreadable"
+
+
+def _bsdinfo(pid):
+    """(ppid, comm, start_sec) through libproc PROC_PIDTBSDINFO, or (None, errno).
+
+    The one copy of the `struct proc_bsdinfo` offsets. libproc REFUSES another user's process
+    (EPERM for pid 1 and root daemons) and says ESRCH for a ZOMBIE that `ps` and sysctl both
+    still see, so a failure here proves nothing about whether the process exists."""
+    try:
+        import ctypes
+        import struct
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(136)                  # struct proc_bsdinfo
+        if lib.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), buf, 136) != 136:
+            return None, ctypes.get_errno()                     # 3 = PROC_PIDTBSDINFO
+        raw = buf.raw
+        return ((struct.unpack_from("<I", raw, 16)[0],                    # pbi_ppid
+                 raw[48:64].split(b"\0")[0].decode("utf-8", "replace"),  # pbi_comm
+                 struct.unpack_from("<Q", raw, 120)[0]),                 # pbi_start_tvsec
+                None)
+    except Exception:
+        return None, None
+
+
+def _kinfo(pid):
+    """(state, (ppid, comm, start_sec)) through sysctl KERN_PROC_PID — the source that also
+    reads another user's process and a zombie. A size-0 answer is the kernel saying no process
+    holds the pid; that, and only that, is GONE."""
+    try:
+        import ctypes
+        import struct
+        libc = ctypes.CDLL(None, use_errno=True)
+        mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))        # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        size = ctypes.c_size_t(648)                         # struct kinfo_proc
+        buf = ctypes.create_string_buffer(648)
+        if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0:
+            return UNREADABLE, None
+        if size.value == 0:
+            return GONE, None
+        if size.value < 564:
+            return UNREADABLE, None
+        raw = buf.raw
+        return READ, (struct.unpack_from("<i", raw, 560)[0],                # kp_eproc.e_ppid
+                      raw[243:260].split(b"\0")[0].decode("utf-8", "replace"),  # p_comm
+                      struct.unpack_from("<q", raw, 0)[0])                  # p_starttime.tv_sec
+    except Exception:
+        return UNREADABLE, None
+
+
+def proc_info(pid):
+    """(state, (ppid, comm, started)) for `pid` read from the kernel; state is READ, GONE or
+    UNREADABLE, and the row is given only with READ. Never raises.
+
+    `started` is epoch seconds, the same whole second `ps -o lstart=` prints, so it compares with
+    a recorded `pid_started` within PROCESS_START_SLACK. `comm` is the kernel's short name of the
+    program file (at most 16 bytes), not argv0 as `ps -o comm=` prints it.
+
+    macOS only: libproc first, then sysctl, which answers where libproc refuses (another user's
+    process) or says ESRCH for a process that exists (a zombie). Elsewhere UNREADABLE, so a caller
+    keeps the answer it gave before this existed. Not a positive integer: GONE, since no process
+    can hold it."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return GONE, None
+    if pid <= 0:
+        return GONE, None
+    if sys.platform != "darwin":
+        return UNREADABLE, None
+    row, _err = _bsdinfo(pid)
+    if row:
+        return READ, row
+    return _kinfo(pid)
+
+
+_CHILD_PIDS_FIRST = 256       # entries in the first buffer; grown while the kernel fills it
+
+
+def child_pids(pid):
+    """The pids whose parent is `pid`, through libproc `proc_listchildpids`, or None when they
+    cannot be read (not macOS, or the call failed). A dead parent has no children: [].
+
+    The call returns a COUNT of pids, not bytes, truncated to the buffer: a buffer of 2 with 6
+    children returns 2. So a count that fills the buffer is read again with a larger one."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        pid = int(pid)
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        cap = max(1, int(_CHILD_PIDS_FIRST))
+        while True:
+            arr = (ctypes.c_int * cap)()
+            n = lib.proc_listchildpids(pid, arr, ctypes.sizeof(arr))
+            if n < 0:
+                return None
+            if n < cap:
+                return [p for p in arr[:n] if p > 0]
+            cap *= 4
+    except Exception:
+        return None
+
+
+def _argv_text(argv):
+    """argv as `ps -o command=` prints it, or None: joined with single spaces, tab and newline
+    as octal escapes, every other control byte and DEL in caret form. Measured against macOS ps
+    in a UTF-8 locale; backslash, quotes and printable UTF-8 pass through. Under LC_ALL=C ps
+    writes non-ASCII as M- sequences, which this does not reproduce."""
+    if not argv:
+        return None
+    out = []
+    for ch in " ".join(argv):
+        o = ord(ch)
+        if ch in "\t\n":
+            out.append("\\%03o" % o)
+        elif o < 0x20:
+            out.append("^" + chr(o + 0x40))
+        elif o == 0x7F:
+            out.append("^?")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 def in_pid_namespace(status_path="/proc/self/status"):
     """True inside a nested PID namespace (Linux bwrap's `--unshare-pid`), False when proved

@@ -2426,18 +2426,68 @@ def _children_since(pid, since):
     from .util import process_started
     if not pid:
         return [], False
-    rc, out, _ = run(["pgrep", "-P", str(pid)])
-    if rc not in (0, 1):
+    kids = _child_pids(pid)
+    if kids is None:
         return [], False
     found = []
-    for line in (out or "").split():
-        if not line.isdigit():
-            continue
+    for line in kids:
         started = process_started(int(line))
         if started is not None and started > since:
             rc2, name, _ = run(["ps", "-o", "comm=", "-p", line])
+            if rc2 != 0 or not (name or "").strip():
+                name = _kernel_name(line)
             found.append("%s (pid %s)" % (os.path.basename((name or "?").strip()) or "?", line))
     return found, True
+
+
+def _child_pids(pid):
+    """The children of `pid` as digit strings, or None when they cannot be read.
+
+    `pgrep -P` first: exit 0 is its list, exit 1 is "no children". Any other exit means it could
+    not look — Codex's macOS sandbox gives 3, "Cannot get process list" — and then the kernel's
+    own list answers (`util.child_pids`), which is None where it cannot either."""
+    from .util import child_pids
+    rc, out, _ = run(["pgrep", "-P", str(pid)])
+    if rc == 0:
+        return [x for x in (out or "").split() if x.isdigit()]
+    if rc == 1:
+        return []
+    kids = child_pids(pid)
+    return None if kids is None else [str(k) for k in kids]
+
+
+def _kernel_name(pid):
+    """A process's program name where `ps` cannot say: argv0 as `ps -o comm=` prints it, else
+    the kernel's short name, else None."""
+    from .util import READ, _procargs, proc_info
+    argv = _procargs(pid)
+    if argv:
+        return argv[0]
+    state, row = proc_info(pid)
+    return row[1] if state == READ else None
+
+
+def _parent_of(pid):
+    """The parent pid of `pid` as a digit string, or "" when it cannot be read: `ps`, then the
+    kernel."""
+    from .util import READ, proc_info
+    rc, out, _ = run(["ps", "-o", "ppid=", "-p", str(pid)])
+    out = (out or "").strip()
+    if rc == 0 and out.isdigit():
+        return out
+    state, row = proc_info(pid)
+    return str(row[0]) if state == READ else ""
+
+
+def _command_of(pid):
+    """The command line of `pid` as `ps -o command=` prints it, or "" when it cannot be read:
+    `ps`, then the kernel's argv in the same escaping (`util._argv_text`), so a match on the text
+    finds the same thing either way."""
+    from .util import _argv_text, _procargs
+    rc, out, _ = run(["ps", "-o", "command=", "-p", str(pid)])
+    if rc == 0 and (out or "").strip():
+        return out
+    return _argv_text(_procargs(pid)) or ""
 
 
 # Claude Code's Bash tool runs every command as `<shell> -c 'source <snapshot> ... && eval
@@ -2460,30 +2510,33 @@ def jobs_before(pid, until):
     hook or a sibling turn-end hook running beside it. What this misses: a job started some
     other way, and every job if the harness changes its wrapper — both return [], which leaves
     the refusal as it was.
+
+    [] ALSO MEANS "COULD NOT READ": neither `pgrep` nor the kernel listed the children. The one
+    caller, `cmd_stop_gate`, uses the list only for the refusal's wording, so that costs the
+    hint and leaves today's refusal. Where `ps` and `pgrep` are refused (Codex's macOS sandbox),
+    the children, this hook's own ancestry and each command line are read from the kernel.
     """
     from .util import process_started
     if not pid:
         return []
-    rc, out, _ = run(["pgrep", "-P", str(pid)])
-    if rc != 0:
+    kids = _child_pids(pid)
+    if not kids:
         return []
     mine, cur = set(), os.getpid()
     for _ in range(64):                      # our own ancestry is the hook, never a job
         mine.add(str(cur))
-        rc2, ppid, _ = run(["ps", "-o", "ppid=", "-p", str(cur)])
-        ppid = (ppid or "").strip()
-        if rc2 != 0 or not ppid.isdigit() or ppid in ("0", "1", str(pid)):
+        ppid = _parent_of(cur)
+        if not ppid.isdigit() or ppid in ("0", "1", str(pid)):
             break
         cur = int(ppid)
     found = []
-    for line in (out or "").split():
-        if not line.isdigit() or line in mine:
+    for line in kids:
+        if line in mine:
             continue
         started = process_started(int(line))
         if started is None or started > until:
             continue
-        rc3, args, _ = run(["ps", "-o", "command=", "-p", line])
-        m = _BASH_TOOL_EVAL.search(args or "") if rc3 == 0 else None
+        m = _BASH_TOOL_EVAL.search(_command_of(line))
         if m:
             command = " ".join(m.group(1).replace("'\\''", "'").split())
             found.append((command[:77] + "..." if len(command) > 80 else command, int(line)))
