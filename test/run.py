@@ -26054,13 +26054,13 @@ def _codex_rollout_checks(provider):
     eq("a finished turn is completed with no error",
        [(x["state"], x["error"], x["ended_at"] is not None) for x in t],
        [("completed", None, True)])
-    t = put(_rollout("failed_401")).turns()[0]
+    t = (put(_rollout("failed_401")).turns() or [{}])[0]
     ok("a 401 is a failed turn, though it ends in task_complete, with Codex's error and info",
-       t["state"] == "failed" and "401" in t["error"]
-       and t["error_info"] == {"http_connection_failed": {"http_status_code": 401}}, t)
-    t = put(_rollout("failed_429")).turns()[0]
+       t.get("state") == "failed" and "401" in (t.get("error") or "")
+       and t.get("error_info") == {"http_connection_failed": {"http_status_code": 401}}, t)
+    t = (put(_rollout("failed_429")).turns() or [{}])[0]
     ok("a 429 is failed with usage_limit_exceeded",
-       t["state"] == "failed" and t["error_info"] == "usage_limit_exceeded", t)
+       t.get("state") == "failed" and t.get("error_info") == "usage_limit_exceeded", t)
     eq("...its usage is None, not 0: token_count wrote info null",
        put(_rollout("failed_429")).usage(), None)
     rl = put(_rollout("failed_429")).rate_limits()
@@ -26073,10 +26073,10 @@ def _codex_rollout_checks(provider):
                                info=None, rate_limits=None)]
     eq("a token_count with info null does not reset an earlier total",
        put(nulled).usage()["total_tokens"], 120)
-    t = put(_rollout("interrupted")).turns()[0]
+    t = (put(_rollout("interrupted")).turns() or [{}])[0]
     ok("SIGINT is an aborted turn with its reason",
-       t["state"] == "aborted" and t["abort_reason"] == "interrupted"
-       and t["duration_ms"] is not None, t)
+       t.get("state") == "aborted" and t.get("abort_reason") == "interrupted"
+       and t.get("duration_ms") is not None, t)
     eq("a reconnect loop is an open turn", [x["state"] for x in put(
         _rollout("reconnect")).turns()], ["open"])
     eq("a command that printed 'error:' and exited 3 is not a turn failure",
