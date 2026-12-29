@@ -453,7 +453,9 @@ def remove(cfg, name, force=False):
         # described. Forced, because the tree is gone: there is nothing left to protect and no
         # session left that could be asked.
         from .lease import Lease
-        Lease(cfg, name).release(force=True)
+        freed, why = Lease(cfg, name).release(force=True)
+        if not freed and why != "not held":
+            eprint("WARNING: %s was removed but its lease could not be (%s)" % (path, why))
         # AND SO DOES ITS ROOM RESTRICTION (#123), or the next tree made at this path inherits
         # it. Reported, not fatal: the tree is already gone.
         from . import dispatch

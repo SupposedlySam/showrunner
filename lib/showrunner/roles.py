@@ -1258,8 +1258,11 @@ def reseat_after_reload(cfg, session):
             role = holder.get("role") or entry.get("role")
             # QUIET: the stale holder is this same session, and the line below says so. The
             # generic "reclaiming stale lock" note read as an alarm about somebody else.
-            ok, _ = claim(cfg, role, session, who=holder.get("who"),
-                          seat=int(holder.get("seat") or 0), quiet_stale=True)
+            try:
+                ok, _ = claim(cfg, role, session, who=holder.get("who"),
+                              seat=int(holder.get("seat") or 0), quiet_stale=True)
+            except locks.Unwritable as exc:
+                return ("seat %s could not be re-taken after a reload: %s" % (role, exc))
             if ok:
                 return ("RE-SEATED after a reload: %s was held by pid %s, which is gone, and "
                         "this session's id is the same — so the seat came back to you rather "

@@ -187,7 +187,10 @@ branch's script, not the main checkout's. The lock records `--session`, or a lau
 `SHOWRUNNER_CRAWLER` when none is given, and `lock guard` lets that same session through.
 
 The holder is a **live PID** — the consuming process itself. A dead holder is stale and reclaimable; a
-holder recorded on a previous boot cannot possibly still be running. Named resources are independent,
+holder recorded on a previous boot cannot possibly still be running. One reclaimer at a time may
+remove a stale lock, and only after reading it again. A stale lock this process cannot remove, or a
+lock root it cannot write, is refused at once with its path and the system's reason, rather than
+waited on as if it were busy. Named resources are independent,
 so unrelated work never queues behind unrelated work, and the lock root is **one absolute path shared
 by every worktree**, validated at config load. A worktree-relative lock root is refused outright,
 because N worktrees would get N sibling lock directories and the mutex would silently do nothing —
