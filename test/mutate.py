@@ -161,6 +161,21 @@ TARGETS = [
      "lib/showrunner/dispatch.py",
      r"(def running_bin\(\):\n)",
      "    return None\ndef _neutered_running_bin():\n"),
+    # A CRAWLER'S BRIEF GOES ON STDIN, NOT ARGV. Back on /dev/null the session gets no brief at
+    # all; the prompt kept in the started argv puts every word of it back where `pkill -f` reads.
+    ("a session started with its prompt on stdin", "dispatch.start_session",
+     "lib/showrunner/dispatch.py", r"(def start_session\(argv, prompt, cwd, log_fh, env\):\n)",
+     "    return subprocess.Popen(argv, cwd=cwd, stdout=log_fh, stderr=subprocess.STDOUT, "
+     "stdin=subprocess.DEVNULL, start_new_session=True, env=env)\n"
+     "def _neutered_start_session(argv, prompt, cwd, log_fh, env):\n"),
+    ("the Claude argv without its prompt", "provider.ClaudeProvider.stdin_argv",
+     "lib/showrunner/provider.py",
+     r"(    def stdin_argv\(self, cmd, prompt\):\n)(?=        \"\"\"The argv that is started: `cmd`)",
+     "        return cmd\n    def _neutered_stdin_argv(self, cmd, prompt):\n"),
+    # Never matching is a wrapper that drops stdin read as a healthy first turn.
+    ("Claude's no-input line marks a session errored", "dispatch.last_error_line",
+     "lib/showrunner/dispatch.py", r"(    \"Input must be provided either through stdin\")(?=\)\n)",
+     ' + "\\x00"'),
     # Answering {} always is "nobody bound anything", which is the pre-binding world: every
     # agent in the monorepo falls back to the shared checkout default and they collide on
     # campaign resolution. It cannot fail loudly — an empty map is what a fresh checkout has.

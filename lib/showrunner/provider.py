@@ -102,6 +102,17 @@ class ClaudeProvider(object):
         cmd[cmd.index("--session-id")] = "--resume"
         return cmd
 
+    def stdin_argv(self, cmd, prompt):
+        """The argv that is started: `cmd` without the prompt after `-p`, which then reads the
+        prompt from stdin. `command` and `resume_command` keep the prompt in, as the logical
+        command a dry run displays. Refuses when the prompt is not in that slot, so a reshaped
+        `build_command` cannot start a session that silently has no brief."""
+        i = cmd.index("-p") + 1 if "-p" in cmd else len(cmd)
+        if i >= len(cmd) or cmd[i] != prompt:
+            raise Refused("the Claude command does not carry the prompt right after -p, so it "
+                          "cannot be moved to stdin; nothing was started", code=3)
+        return cmd[:i] + cmd[i + 1:]
+
     def env(self, cfg, record, wt, *, session, srcode_token=dispatch.KEEP_TOKEN,
             funding=({}, ())):
         """`funding` is `dispatch.funding_env`'s (set, drop) pair."""
@@ -135,7 +146,6 @@ CODEX_PARENT_SESSION = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX")
 
 
 def _codex_head(cfg, record):
-    # stdin is /dev/null at every launch site, which is what starts a `codex exec` turn (S5).
     return [dispatch.codex_bin(cfg), "exec", "--json", "-C", cfg.abspath(record["worktree"])]
 
 
@@ -164,6 +174,14 @@ class CodexProvider(object):
                           "thread Codex never made" % (who, session), code=3)
         return (_codex_head(cfg, record) + ["resume", thread]
                 + (["-m", model] if model else []) + ["--", prompt])
+
+    def stdin_argv(self, cmd, prompt):
+        """The argv that is started: the prompt after `--` replaced by `-`, which makes
+        `codex exec` read it from stdin. Refuses when `cmd` does not end in `--` and the prompt."""
+        if cmd[-2:] != ["--", prompt]:
+            raise Refused("the Codex command does not end in `-- <prompt>`, so the prompt "
+                          "cannot be moved to stdin; nothing was started", code=3)
+        return cmd[:-1] + ["-"]
 
     def env(self, cfg, record, wt, *, session, srcode_token=dispatch.KEEP_TOKEN, funding=({}, ()),
             codex_home=None):
