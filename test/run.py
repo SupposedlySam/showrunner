@@ -26078,8 +26078,13 @@ def test_the_provider_seam():
     raises("...and so does showrunner's session id passed where the thread id belongs",
            lambda: xp.resume_command(cfg, rec, None, "p", session="S-X", thread="S-X"),
            contains="two different values")
-    raises("Codex's transcript refuses: its session records cannot be read yet, which is not "
-           "'no activity'", lambda: xp.transcript(rec, wt_a), contains="cannot be read yet")
+    raises("Codex's transcript refuses a record with no Codex home and no thread, naming both: "
+           "without them no rollout can be found, which is not 'no activity'",
+           lambda: xp.transcript(rec, wt_a), contains="no codex_home and no thread")
+    unseen = xp.transcript(dict(rec, codex_home=tmpdir("seam-codex-home"), thread="T-none"), wt_a)
+    state, why = unseen.in_flight()
+    ok("...and a full record's reader, with no rollout on disk yet, answers in-flight None, "
+       "not 'none'", state is None and "no rollout yet" in (why or ""), (state, why))
 
     # ---- CodexProvider's environment, against a parent that carries everything it must drop
     parent = {"CLAUDE_PROJECT_DIR": cfg.root, "CLAUDE_CODE_SESSION_ID": "ORCH-SESSION",
@@ -26296,9 +26301,22 @@ def test_the_provider_seam():
             ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
             eq("...with the record unchanged", entry_of(r["crawler"]), before)
         provider.for_record = real_for_record
-        raises("a Codex record's relaunch refuses before the signal: its transcript cannot be "
-               "read", lambda: dispatch.relaunch(cfg, dict(before, provider="codex"), decision,
-                                                 "plan", None), contains="cannot be read yet")
+        raises("a Codex record's relaunch refuses before the signal: with no codex_home and no "
+               "thread its rollout cannot be found", lambda: dispatch.relaunch(
+                   cfg, dict(before, provider="codex"), decision, "plan", None),
+               contains="no codex_home and no thread")
+        ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
+        eq("...with the record unchanged", entry_of(before["crawler"]), before)
+        seam_home = tmpdir("seam-relaunch-codex-home")
+        os.makedirs(os.path.join(seam_home, "sessions", "2026", "12", "29"))
+        with open(os.path.join(seam_home, "sessions", "2026", "12", "29",
+                               "rollout-2026-12-29T04-45-17-T-relaunch.jsonl"), "w") as fh:
+            fh.write(CODEX_ROLLOUTS["in_flight"].strip() + "\n")
+        full = dict(before, provider="codex", codex_home=seam_home, thread="T-relaunch")
+        raises("a Codex record whose rollout exists gets past its transcript, and its relaunch "
+               "still refuses before the signal: the environment has no CODEX_HOME to give it",
+               lambda: dispatch.relaunch(cfg, full, decision, "plan", None),
+               contains="needs its own CODEX_HOME")
         ok("...and the live process was NOT signalled", util.pid_alive(pid), pid)
         eq("...with the record unchanged", entry_of(before["crawler"]), before)
         cfg.data["dispatch"] = dict(saved_dispatch, claude_bin=stub)
@@ -26317,6 +26335,563 @@ def test_the_provider_seam():
                 os.kill(pid, 15)
             except OSError:
                 pass
+
+
+# Codex 0.180.0 rollouts recorded with `codex exec --json` against a scripted provider on
+# loopback, with HOME and CODEX_HOME in a scratch folder and no sign-in. Scrubbed: machine paths
+# are /w, ids are fixed placeholders, and fields no reader reads (instructions, world_state
+# bodies, message text past 40 characters) are dropped. Line order, line types and every field a
+# reader reads are as Codex wrote them. Cases: a finished turn; exec_command, apply_patch,
+# tool_search, a failed MCP call, a git push and a command that printed "error:" and exited 3;
+# a killed turn resumed on another model; SIGINT mid-command; a reconnect loop; 401 and 429
+# failed turns; a command past its yield; a gh merge and a push that both exited 3; a call in
+# flight.
+CODEX_ROLLOUTS = {
+    'finished': r"""
+{"timestamp":"2026-12-29T04:43:49.905Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:43:49.815Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:43:49.907Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519429,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:43:49.959Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:43:49.960Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:43:49.963Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:43:49.963Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:43:49.964Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:43:49.967Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"say hi"}]}}
+{"timestamp":"2026-12-29T04:43:49.969Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519429968,"completed_at_ms":1798519429969}}
+{"timestamp":"2026-12-29T04:43:49.985Z","ordinal":9,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"AgentMessage","id":"item_0_0"},"started_at_ms":1798519429985,"completed_at_ms":1798519429985}}
+{"timestamp":"2026-12-29T04:43:49.987Z","ordinal":10,"type":"response_item","payload":{"type":"message","id":"item_0_0","role":"assistant","content":[{"type":"output_text","text":"hello there"}]}}
+{"timestamp":"2026-12-29T04:43:49.987Z","ordinal":11,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:43:49.988Z","ordinal":12,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:43:49.991Z","ordinal":13,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":"hello there","started_at":1798519429,"completed_at":1798519429,"duration_ms":92,"time_to_first_token_ms":85}}
+""",
+    'tools': r"""
+{"timestamp":"2026-12-29T04:45:17.099Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:45:17.087Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:45:17.100Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519517,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:45:17.121Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:45:17.121Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:45:17.122Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:45:17.122Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:45:17.123Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:45:17.125Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:45:17.126Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519517126,"completed_at_ms":1798519517126}}
+{"timestamp":"2026-12-29T04:45:17.133Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"gh pr merge 5 --repo example/repo\"}","call_id":"call_sh1"}}
+{"timestamp":"2026-12-29T04:45:17.134Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:45:17.162Z","ordinal":11,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_sh1","process_id":"1","command":["/bin/zsh","-lc","gh pr merge 5 --repo example/repo"],"source":"unified_exec_startup","status":"completed","exit_code":0},"started_at_ms":1798519517162,"completed_at_ms":1798519517162}}
+{"timestamp":"2026-12-29T04:45:17.164Z","ordinal":12,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000011","call_id":"call_sh1","output":"Chunk ID: a4d481\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 11\nOutput:\n\u2713 Merged pull request example/repo#--repo\n"}}
+{"timestamp":"2026-12-29T04:45:17.164Z","ordinal":13,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.169Z","ordinal":14,"type":"response_item","payload":{"type":"custom_tool_call","id":"item_1_0","call_id":"call_ap1","name":"apply_patch","input":"*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch\n"}}
+{"timestamp":"2026-12-29T04:45:17.170Z","ordinal":15,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_1","model":"gpt-5.5","usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"turn_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"thread_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242}}}
+{"timestamp":"2026-12-29T04:45:17.191Z","ordinal":16,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"FileChange","id":"call_ap1","status":"completed","stdout":"Success. Updated the following files:\nA hello.txt\n","stderr":""},"started_at_ms":1798519517171,"completed_at_ms":1798519517191}}
+{"timestamp":"2026-12-29T04:45:17.192Z","ordinal":17,"type":"response_item","payload":{"type":"custom_tool_call_output","id":"ctco_00000000-0000-0000-0000-000000000013","call_id":"call_ap1","output":"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA hello.txt\n"}}
+{"timestamp":"2026-12-29T04:45:17.193Z","ordinal":18,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"last_token_usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.198Z","ordinal":19,"type":"response_item","payload":{"type":"tool_search_call","id":"item_2_0","call_id":"call_ts1","execution":"client","arguments":{"query":"merge pull request"}}}
+{"timestamp":"2026-12-29T04:45:17.198Z","ordinal":20,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_2","model":"gpt-5.5","usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"turn_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"thread_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366}}}
+{"timestamp":"2026-12-29T04:45:17.199Z","ordinal":21,"type":"response_item","payload":{"type":"tool_search_output","id":"tso_00000000-0000-0000-0000-000000000015","call_id":"call_ts1","status":"completed","execution":"client","tools":[{"type":"namespace","name":"mcp__github","tools":[{"type":"function","name":"mergePullRequest"}]},{"type":"namespace","name":"goals","tools":[{"type":"function","name":"create_goal"},{"type":"function","name":"update_goal"}]},{"type":"namespace","name":"message_user","tools":[{"type":"function","name":"request_user_input"}]}]}}
+{"timestamp":"2026-12-29T04:45:17.199Z","ordinal":22,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"last_token_usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.204Z","ordinal":23,"type":"response_item","payload":{"type":"function_call","id":"item_3_0","name":"mergePullRequest","namespace":"mcp__github","arguments":"{\"owner\": \"example\", \"repo\": \"repo\", \"pull_number\": 7}","call_id":"call_mcp1"}}
+{"timestamp":"2026-12-29T04:45:17.205Z","ordinal":24,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_3","model":"gpt-5.5","usage":{"input_tokens":103,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":23,"reasoning_output_tokens":5,"total_tokens":126},"turn_token_usage":{"input_tokens":406,"cached_input_tokens":40,"cache_write_input_tokens":0,"output_tokens":86,"reasoning_output_tokens":20,"total_tokens":492},"thread_token_usage":{"input_tokens":406,"cached_input_tokens":40,"cache_write_input_tokens":0,"output_tokens":86,"reasoning_output_tokens":20,"total_tokens":492}}}
+{"timestamp":"2026-12-29T04:45:17.211Z","ordinal":25,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"McpToolCall","id":"call_mcp1","server":"github","tool":"mergePullRequest","arguments":{"owner":"example","repo":"repo","pull_number":7},"status":"failed","error":{"message":"MCP tool call requires approval, but approval policy is never"}},"started_at_ms":1798519517208,"completed_at_ms":1798519517211}}
+{"timestamp":"2026-12-29T04:45:17.213Z","ordinal":26,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000017","call_id":"call_mcp1","output":[{"type":"input_text","text":"Wall time: 0.0046 seconds\nOutput:"},{"type":"input_text","text":"MCP tool call requires approval, but approval policy is never"}]}}
+{"timestamp":"2026-12-29T04:45:17.214Z","ordinal":27,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":406,"cached_input_tokens":40,"cache_write_input_tokens":0,"output_tokens":86,"reasoning_output_tokens":20,"total_tokens":492},"last_token_usage":{"input_tokens":103,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":23,"reasoning_output_tokens":5,"total_tokens":126},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.220Z","ordinal":28,"type":"response_item","payload":{"type":"function_call","id":"item_4_0","name":"exec_command","arguments":"{\"cmd\": \"/w/bin/git push origin main\"}","call_id":"call_sh2"}}
+{"timestamp":"2026-12-29T04:45:17.220Z","ordinal":29,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_4","model":"gpt-5.5","usage":{"input_tokens":104,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":24,"reasoning_output_tokens":5,"total_tokens":128},"turn_token_usage":{"input_tokens":510,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":110,"reasoning_output_tokens":25,"total_tokens":620},"thread_token_usage":{"input_tokens":510,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":110,"reasoning_output_tokens":25,"total_tokens":620}}}
+{"timestamp":"2026-12-29T04:45:17.246Z","ordinal":30,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_sh2","process_id":"1","command":["/bin/zsh","-lc","/w/bin/git push origin main"],"source":"unified_exec_startup","status":"completed","exit_code":0},"started_at_ms":1798519517246,"completed_at_ms":1798519517246}}
+{"timestamp":"2026-12-29T04:45:17.259Z","ordinal":31,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000019","call_id":"call_sh2","output":"Chunk ID: 1c1ed7\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 17\nOutput:\nTo github.com:example/repo.git\n   1111111..2222222  main -> main\n"}}
+{"timestamp":"2026-12-29T04:45:17.265Z","ordinal":32,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":510,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":110,"reasoning_output_tokens":25,"total_tokens":620},"last_token_usage":{"input_tokens":104,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":24,"reasoning_output_tokens":5,"total_tokens":128},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.272Z","ordinal":33,"type":"response_item","payload":{"type":"function_call","id":"item_5_0","name":"exec_command","arguments":"{\"cmd\": \"echo 'error: tool printed this'; exit 3\"}","call_id":"call_sh3"}}
+{"timestamp":"2026-12-29T04:45:17.273Z","ordinal":34,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_5","model":"gpt-5.5","usage":{"input_tokens":105,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":5,"total_tokens":130},"turn_token_usage":{"input_tokens":615,"cached_input_tokens":60,"cache_write_input_tokens":0,"output_tokens":135,"reasoning_output_tokens":30,"total_tokens":750},"thread_token_usage":{"input_tokens":615,"cached_input_tokens":60,"cache_write_input_tokens":0,"output_tokens":135,"reasoning_output_tokens":30,"total_tokens":750}}}
+{"timestamp":"2026-12-29T04:45:17.293Z","ordinal":35,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_sh3","process_id":"1","command":["/bin/zsh","-lc","echo 'error: tool printed this'; exit 3"],"source":"unified_exec_startup","status":"failed","exit_code":3},"started_at_ms":1798519517293,"completed_at_ms":1798519517293}}
+{"timestamp":"2026-12-29T04:45:17.294Z","ordinal":36,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000021","call_id":"call_sh3","output":"Chunk ID: 39ee69\nWall time: 0.0000 seconds\nProcess exited with code 3\nOriginal token count: 7\nOutput:\nerror: tool printed this\n"}}
+{"timestamp":"2026-12-29T04:45:17.295Z","ordinal":37,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":615,"cached_input_tokens":60,"cache_write_input_tokens":0,"output_tokens":135,"reasoning_output_tokens":30,"total_tokens":750},"last_token_usage":{"input_tokens":105,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":5,"total_tokens":130},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.299Z","ordinal":38,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"AgentMessage","id":"item_6_0"},"started_at_ms":1798519517299,"completed_at_ms":1798519517299}}
+{"timestamp":"2026-12-29T04:45:17.300Z","ordinal":39,"type":"response_item","payload":{"type":"message","id":"item_6_0","role":"assistant","content":[{"type":"output_text","text":"all done"}]}}
+{"timestamp":"2026-12-29T04:45:17.300Z","ordinal":40,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_6","model":"gpt-5.5","usage":{"input_tokens":106,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":26,"reasoning_output_tokens":5,"total_tokens":132},"turn_token_usage":{"input_tokens":721,"cached_input_tokens":70,"cache_write_input_tokens":0,"output_tokens":161,"reasoning_output_tokens":35,"total_tokens":882},"thread_token_usage":{"input_tokens":721,"cached_input_tokens":70,"cache_write_input_tokens":0,"output_tokens":161,"reasoning_output_tokens":35,"total_tokens":882}}}
+{"timestamp":"2026-12-29T04:45:17.301Z","ordinal":41,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":721,"cached_input_tokens":70,"cache_write_input_tokens":0,"output_tokens":161,"reasoning_output_tokens":35,"total_tokens":882},"last_token_usage":{"input_tokens":106,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":26,"reasoning_output_tokens":5,"total_tokens":132},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:45:17.302Z","ordinal":42,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":"all done","started_at":1798519517,"completed_at":1798519517,"duration_ms":203,"time_to_first_token_ms":35}}
+""",
+    'killed_resumed': r"""
+{"timestamp":"2026-12-29T04:46:41.977Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:46:41.894Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:46:41.979Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519601,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:46:42.020Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:46:42.021Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:46:42.023Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:46:42.024Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:46:42.024Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:46:42.029Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:46:42.031Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519602031,"completed_at_ms":1798519602031}}
+{"timestamp":"2026-12-29T04:46:42.055Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"sleep 30\", \"yield_time_ms\": 60000}","call_id":"call_sl1"}}
+{"timestamp":"2026-12-29T04:46:42.056Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:46:53.995Z","ordinal":11,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.4"}}}
+{"timestamp":"2026-12-29T04:46:54.017Z","ordinal":12,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000010","root_turn_id":"00000000-0000-0000-0000-000000000010","started_at":1798519614,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:46:54.021Z","ordinal":13,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000012","role":"developer","content":[{"type":"input_text","text":"<model_switch>\nThe user was previously u"}]}}
+{"timestamp":"2026-12-29T04:46:54.021Z","ordinal":14,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000014","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<tools>\nRemoved deferred tool namespaces"}]}}
+{"timestamp":"2026-12-29T04:46:54.023Z","ordinal":15,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:46:54.024Z","ordinal":16,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000010","cwd":"/w","model":"gpt-5.4","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:46:54.029Z","ordinal":17,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000016","role":"user","content":[{"type":"input_text","text":"continue"}]}}
+{"timestamp":"2026-12-29T04:46:54.031Z","ordinal":18,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000010","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000017"},"started_at_ms":1798519614031,"completed_at_ms":1798519614031}}
+{"timestamp":"2026-12-29T04:46:54.044Z","ordinal":19,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000010","item":{"type":"AgentMessage","id":"item_0_0"},"started_at_ms":1798519614044,"completed_at_ms":1798519614044}}
+{"timestamp":"2026-12-29T04:46:54.047Z","ordinal":20,"type":"response_item","payload":{"type":"message","id":"item_0_0","role":"assistant","content":[{"type":"output_text","text":"resumed on other model"}]}}
+{"timestamp":"2026-12-29T04:46:54.047Z","ordinal":21,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000010","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000010","response_id":"resp_0","model":"gpt-5.4","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":200,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":240}}}
+{"timestamp":"2026-12-29T04:46:54.049Z","ordinal":22,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:46:54.055Z","ordinal":23,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000010","turn_id":"00000000-0000-0000-0000-000000000010","last_agent_message":"resumed on other model","started_at":1798519614,"completed_at":1798519614,"duration_ms":38,"time_to_first_token_ms":27}}
+""",
+    'interrupted': r"""
+{"timestamp":"2026-12-29T04:47:48.559Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:47:48.550Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:47:48.559Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519668,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:47:48.568Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:47:48.568Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:47:48.569Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:47:48.569Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:47:48.569Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:47:48.572Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:47:48.572Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519668572,"completed_at_ms":1798519668572}}
+{"timestamp":"2026-12-29T04:47:48.578Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"sleep 30\", \"yield_time_ms\": 60000}","call_id":"call_sl1"}}
+{"timestamp":"2026-12-29T04:47:48.579Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:47:52.462Z","ordinal":11,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000011","call_id":"call_sl1","output":"Wall time: 3.9 seconds\naborted by user"}}
+{"timestamp":"2026-12-29T04:47:52.463Z","ordinal":12,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:47:52.464Z","ordinal":13,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000013","role":"user","content":[{"type":"input_text","text":"<turn_aborted>\nThe user interrupted the "}]}}
+{"timestamp":"2026-12-29T04:47:52.465Z","ordinal":14,"type":"event_msg","payload":{"type":"turn_aborted","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","reason":"interrupted","started_at":1798519668,"completed_at":1798519672,"duration_ms":3907}}
+""",
+    'reconnect': r"""
+{"timestamp":"2026-12-29T04:47:04.327Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:47:04.305Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:47:04.327Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519624,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:47:04.344Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:47:04.344Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:47:04.346Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:47:04.348Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:47:04.348Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:47:04.352Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:47:04.354Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519624354,"completed_at_ms":1798519624354}}
+""",
+    'failed_401': r"""
+{"timestamp":"2026-12-29T04:47:35.446Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:47:35.437Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:47:35.446Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519655,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:47:35.451Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:47:35.451Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:47:35.452Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:47:35.453Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:47:35.453Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:47:35.455Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:47:35.456Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519655456,"completed_at_ms":1798519655456}}
+{"timestamp":"2026-12-29T04:47:35.465Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":null,"error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided, url: http://127.0.0.1:18214/v1/responses","codex_error_info":{"http_connection_failed":{"http_status_code":401}}},"started_at":1798519655,"completed_at":1798519655,"duration_ms":20}}
+""",
+    'failed_429': r"""
+{"timestamp":"2026-12-29T04:47:36.250Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:47:36.241Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:47:36.250Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519656,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:47:36.257Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:47:36.257Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:47:36.258Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:47:36.258Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:47:36.259Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:47:36.260Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:47:36.261Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519656261,"completed_at_ms":1798519656261}}
+{"timestamp":"2026-12-29T04:47:36.267Z","ordinal":9,"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:47:36.268Z","ordinal":10,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":null,"error":{"message":"You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 29th, 2026 10:06 PM.","codex_error_info":"usage_limit_exceeded"},"started_at":1798519656,"completed_at":1798519656,"duration_ms":18}}
+""",
+    'past_yield': r"""
+{"timestamp":"2026-12-29T04:51:27.542Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:51:27.456Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:51:27.543Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519887,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:51:27.585Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:51:27.585Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:51:27.587Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:51:27.588Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:51:27.588Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:51:27.592Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:51:27.593Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519887592,"completed_at_ms":1798519887593}}
+{"timestamp":"2026-12-29T04:51:27.620Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"sleep 3; echo done\", \"yield_time_ms\": 500}","call_id":"call_y1"}}
+{"timestamp":"2026-12-29T04:51:27.621Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:51:28.293Z","ordinal":11,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000011","call_id":"call_y1","output":"Chunk ID: 063088\nWall time: 0.5025 seconds\nProcess running with session ID 41576\nOriginal token count: 0\nOutput:\n"}}
+{"timestamp":"2026-12-29T04:51:28.296Z","ordinal":12,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:51:28.301Z","ordinal":13,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000013","role":"developer","content":[{"type":"input_text","text":"<command_sessions>running 41576</command"}]}}
+{"timestamp":"2026-12-29T04:51:28.303Z","ordinal":14,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:51:28.312Z","ordinal":15,"type":"response_item","payload":{"type":"function_call","id":"item_1_0","name":"write_stdin","arguments":"{\"session_id\": 1000, \"chars\": \"\", \"yield_time_ms\": 5000}","call_id":"call_w1"}}
+{"timestamp":"2026-12-29T04:51:28.313Z","ordinal":16,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_1","model":"gpt-5.5","usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"turn_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"thread_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242}}}
+{"timestamp":"2026-12-29T04:51:28.316Z","ordinal":17,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000015","call_id":"call_w1","output":"write_stdin failed: Unknown process id 1000"}}
+{"timestamp":"2026-12-29T04:51:28.318Z","ordinal":18,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"last_token_usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:51:28.333Z","ordinal":19,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"AgentMessage","id":"item_2_0"},"started_at_ms":1798519888333,"completed_at_ms":1798519888333}}
+{"timestamp":"2026-12-29T04:51:28.335Z","ordinal":20,"type":"response_item","payload":{"type":"message","id":"item_2_0","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}
+{"timestamp":"2026-12-29T04:51:28.336Z","ordinal":21,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_2","model":"gpt-5.5","usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"turn_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"thread_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366}}}
+{"timestamp":"2026-12-29T04:51:28.337Z","ordinal":22,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"last_token_usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:51:28.340Z","ordinal":23,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":"ok","started_at":1798519887,"completed_at":1798519888,"duration_ms":803,"time_to_first_token_ms":83}}
+{"timestamp":"2026-12-29T04:51:28.357Z","ordinal":24,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_y1","process_id":"1","command":["/bin/zsh","-lc","sleep 3; echo done"],"source":"unified_exec_startup","status":"failed","exit_code":-1},"started_at_ms":1798519887789,"completed_at_ms":1798519888357}}
+""",
+    'commands_failed': r"""
+{"timestamp":"2026-12-29T04:56:14.239Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:56:14.122Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:56:14.241Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798520174,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:56:14.299Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:56:14.299Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:56:14.304Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:56:14.306Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:56:14.306Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:56:14.315Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:56:14.317Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798520174317,"completed_at_ms":1798520174317}}
+{"timestamp":"2026-12-29T04:56:14.355Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"gh pr merge 13 --repo example/repo\"}","call_id":"call_gf"}}
+{"timestamp":"2026-12-29T04:56:14.359Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+{"timestamp":"2026-12-29T04:56:14.430Z","ordinal":11,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_gf","process_id":"1","command":["/bin/zsh","-lc","gh pr merge 13 --repo example/repo"],"source":"unified_exec_startup","status":"failed","exit_code":3},"started_at_ms":1798520174430,"completed_at_ms":1798520174430}}
+{"timestamp":"2026-12-29T04:56:14.440Z","ordinal":12,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000011","call_id":"call_gf","output":"Chunk ID: 51ec7b\nWall time: 0.0000 seconds\nProcess exited with code 3\nOriginal token count: 14\nOutput:\nGraphQL: Pull request example/repo#13 is not mergeable\n"}}
+{"timestamp":"2026-12-29T04:56:14.441Z","ordinal":13,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:56:14.450Z","ordinal":14,"type":"response_item","payload":{"type":"function_call","id":"item_1_0","name":"exec_command","arguments":"{\"cmd\": \"/w/bin/git push failing main\"}","call_id":"call_pf"}}
+{"timestamp":"2026-12-29T04:56:14.451Z","ordinal":15,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_1","model":"gpt-5.5","usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"turn_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"thread_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242}}}
+{"timestamp":"2026-12-29T04:56:14.484Z","ordinal":16,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"CommandExecution","id":"call_pf","process_id":"1","command":["/bin/zsh","-lc","/w/bin/git push failing main"],"source":"unified_exec_startup","status":"failed","exit_code":3},"started_at_ms":1798520174484,"completed_at_ms":1798520174484}}
+{"timestamp":"2026-12-29T04:56:14.486Z","ordinal":17,"type":"response_item","payload":{"type":"function_call_output","id":"fco_00000000-0000-0000-0000-000000000013","call_id":"call_pf","output":"Chunk ID: 1ef69d\nWall time: 0.0000 seconds\nProcess exited with code 3\nOriginal token count: 25\nOutput:\nTo github.com:example/repo.git\n   1111111..3333333  main -> main\nerror: failed to push some refs\n"}}
+{"timestamp":"2026-12-29T04:56:14.487Z","ordinal":18,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":201,"cached_input_tokens":20,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":10,"total_tokens":242},"last_token_usage":{"input_tokens":101,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":5,"total_tokens":122},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:56:14.496Z","ordinal":19,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"AgentMessage","id":"item_2_0"},"started_at_ms":1798520174496,"completed_at_ms":1798520174496}}
+{"timestamp":"2026-12-29T04:56:14.498Z","ordinal":20,"type":"response_item","payload":{"type":"message","id":"item_2_0","role":"assistant","content":[{"type":"output_text","text":"both failed"}]}}
+{"timestamp":"2026-12-29T04:56:14.498Z","ordinal":21,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_2","model":"gpt-5.5","usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"turn_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"thread_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366}}}
+{"timestamp":"2026-12-29T04:56:14.499Z","ordinal":22,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":303,"cached_input_tokens":30,"cache_write_input_tokens":0,"output_tokens":63,"reasoning_output_tokens":15,"total_tokens":366},"last_token_usage":{"input_tokens":102,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":22,"reasoning_output_tokens":5,"total_tokens":124},"last_usage_includes_reasoning":false,"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":null,"secondary":null,"credits":null,"individual_limit":null,"spend_control_reached":null,"plan_type":null,"rate_limit_reached_type":null}}}
+{"timestamp":"2026-12-29T04:56:14.502Z","ordinal":23,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"00000000-0000-0000-0000-000000000002","turn_id":"00000000-0000-0000-0000-000000000002","last_agent_message":"both failed","started_at":1798520174,"completed_at":1798520174,"duration_ms":271,"time_to_first_token_ms":123}}
+""",
+    'in_flight': r"""
+{"timestamp":"2026-12-29T04:46:41.977Z","ordinal":0,"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000001","timestamp":"2026-12-29T04:46:41.894Z","cwd":"/w","originator":"codex_exec","cli_version":"0.180.0","source":"exec","model_provider":"lab","history_mode":"paginated"}}
+{"timestamp":"2026-12-29T04:46:41.979Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-0000-0000-000000000002","root_turn_id":"00000000-0000-0000-0000-000000000002","started_at":1798519601,"model_context_window":258400,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-29T04:46:42.020Z","ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000004","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>\n## Skills\nA skill "},{"type":"input_text","text":"<permissions instructions>\nFilesystem sa"},{"type":"input_text","text":"<tools>\nDeferred tool namespaces:\n- goal"}]}}
+{"timestamp":"2026-12-29T04:46:42.021Z","ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000006","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/w</cwd>\n  "}]}}
+{"timestamp":"2026-12-29T04:46:42.023Z","ordinal":4,"type":"world_state","payload":{}}
+{"timestamp":"2026-12-29T04:46:42.024Z","ordinal":5,"type":"turn_context","payload":{"turn_id":"00000000-0000-0000-0000-000000000002","cwd":"/w","model":"gpt-5.5","approval_policy":"never"}}
+{"timestamp":"2026-12-29T04:46:42.024Z","ordinal":6,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"00000000-0000-0000-0000-000000000001","thread_settings":{"model":"gpt-5.5"}}}
+{"timestamp":"2026-12-29T04:46:42.029Z","ordinal":7,"type":"response_item","payload":{"type":"message","id":"msg_00000000-0000-0000-0000-000000000008","role":"user","content":[{"type":"input_text","text":"go"}]}}
+{"timestamp":"2026-12-29T04:46:42.031Z","ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","item":{"type":"UserMessage","id":"00000000-0000-0000-0000-000000000009"},"started_at_ms":1798519602031,"completed_at_ms":1798519602031}}
+{"timestamp":"2026-12-29T04:46:42.055Z","ordinal":9,"type":"response_item","payload":{"type":"function_call","id":"item_0_0","name":"exec_command","arguments":"{\"cmd\": \"sleep 30\", \"yield_time_ms\": 60000}","call_id":"call_sl1"}}
+{"timestamp":"2026-12-29T04:46:42.056Z","ordinal":10,"type":"token_usage_record","payload":{"thread_id":"00000000-0000-0000-0000-000000000001","turn_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000001","root_turn_id":"00000000-0000-0000-0000-000000000002","response_id":"resp_0","model":"gpt-5.5","usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":120}}}
+""",
+}
+
+def _rollout(name):
+    return [json.loads(line) for line in CODEX_ROLLOUTS[name].strip().splitlines()]
+
+
+def _rollout_epoch(text):
+    import datetime
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def test_codex_rollout():
+    group("a Codex rollout answers activity, the last call, what is in flight and whether the "
+          "session acted in the Claude readers' shapes, plus its turns, usage and rate limits; "
+          "what it could not find or read is never 'none'")
+    from showrunner import provider
+    saved = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME")}
+    os.environ["HOME"] = tmpdir("codex-rollout-home")
+    os.environ["CODEX_HOME"] = tmpdir("codex-rollout-codex-home")
+    try:
+        _codex_rollout_checks(provider)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _codex_rollout_checks(provider):
+    from showrunner import ownstate
+    from showrunner.util import Refused
+
+    def put(lines, thread="T1", home=None, day=("2026", "12", "29"), stamp="2026-12-29T04-45-17",
+            tail="\n"):
+        """Write `lines` (dicts, or strings written as they are) as a rollout; its reader."""
+        home = home or tmpdir("codex-rollout-case")
+        folder = os.path.join(home, "sessions", *day)
+        os.makedirs(folder, exist_ok=True)
+        text = "\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines)
+        with open(os.path.join(folder, "rollout-%s-%s.jsonl" % (stamp, thread)), "w") as fh:
+            fh.write(text + tail)
+        return provider.CodexTranscript(home, thread)
+
+    def line(at, kind, **payload):
+        return {"timestamp": at, "ordinal": 0, "type": kind, "payload": payload}
+
+    xp = provider.CodexProvider()
+
+    # ---- finding the file
+    raises("a Codex record with no codex_home refuses, naming that key and not the other",
+           lambda: xp.transcript({"crawler": "c", "thread": "T1"}, "/wt"),
+           contains="no codex_home, so")
+    raises("...one with no thread refuses, naming the thread",
+           lambda: xp.transcript({"crawler": "c", "codex_home": "/h"}, "/wt"),
+           contains="no thread, so")
+    home = tmpdir("codex-rollout-locate")
+    reader = xp.transcript({"crawler": "c", "codex_home": home, "thread": "T1"}, "/wt")
+    ok("...a full record gives a CodexTranscript", isinstance(reader, provider.CodexTranscript),
+       reader)
+    state, why = reader.in_flight()
+    ok("with no rollout yet, in-flight is None with the reason, not 'none'",
+       state is None and "no rollout yet for thread T1" in (why or ""), (state, why))
+    act = reader.activity()
+    ok("...activity has idle None and says the file is not there",
+       act["idle"] is None and act["path"] is None and "no rollout yet" in act["why"], act)
+    eq("...acted_after is None", reader.acted_after(0), None)
+    eq("...last_action is None", reader.last_action(), None)
+    raises("...and turns() refuses, since an empty list would read as 'no turns'",
+           reader.turns, contains="no rollout yet")
+    raises("...as do usage(), rate_limits() and models()",
+           lambda: (reader.usage(), reader.rate_limits(), reader.models()),
+           contains="no rollout yet")
+    put(_rollout("finished"), home=home)
+    eq("once the file is written the same reader finds it, and the finished turn is 'none'",
+       reader.in_flight(), ("none", None))
+    act = reader.activity()
+    ok("...activity reads the file's mtime", act["idle"] is not None and act["why"] == ""
+       and act["path"] == reader.locate()[0] and act["source"] == act["path"], act)
+    put(_rollout("finished"), home=home, day=("2026", "12", "30"), stamp="2026-12-30T01-00-00")
+    state, why = reader.in_flight()
+    ok("two rollouts naming one thread are unknown, not 'none', and both are named",
+       state is None and "2 rollouts name thread T1" in (why or ""), (state, why))
+    ok("...activity is unknown too", reader.activity()["idle"] is None, reader.activity())
+    eq("...and acted_after", reader.acted_after(0), None)
+    starred = tmpdir("codex-rollout-glob")
+    put(_rollout("finished"), thread="a1", home=starred)
+    eq("a thread id holding * is matched literally, not as a glob: 'a*' does not find a1's file",
+       provider.CodexTranscript(starred, "a*").in_flight()[0], None)
+    put(_rollout("in_flight"), thread="a*", home=starred)
+    eq("...and a file named for 'a*' itself is found", provider.CodexTranscript(
+        starred, "a*").in_flight(), ("in_flight", "exec_command: sleep 30"))
+    bracketed = tmpdir("codex-rollout-bracket")
+    put(_rollout("in_flight"), thread="b[1]", home=bracketed)
+    eq("...and a thread id holding [1] finds its own file, which an unescaped glob would read "
+       "as a character class and miss", provider.CodexTranscript(bracketed, "b[1]").in_flight(),
+       ("in_flight", "exec_command: sleep 30"))
+    suffixed = tmpdir("codex-rollout-suffix")
+    put(_rollout("finished"), thread="x-T1", home=suffixed)
+    eq("a thread id that ends another one's (x-T1 for T1) is not taken for it",
+       provider.CodexTranscript(suffixed, "T1").in_flight()[0], None)
+
+    # ---- Claude's reader is today's functions
+    tree = tmpdir("codex-rollout-claude-tree")
+    session = "11111111-2222-3333-4444-555555555555"
+    path = util.transcript_path(tree, session)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    claude_lines = [
+        {"type": "assistant", "timestamp": "2026-12-29T04:00:00.100Z", "message": {
+            "content": [{"type": "tool_use", "id": "tu1", "name": "Bash",
+                         "input": {"command": "ls"}}]}},
+        {"type": "user", "timestamp": "2026-12-29T04:00:01.100Z", "message": {
+            "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}},
+        {"type": "user", "isMeta": True, "timestamp": "2026-12-29T04:00:05.000Z",
+         "message": {"content": "Stop hook feedback: no"}},
+        {"type": "assistant", "timestamp": "2026-12-29T04:00:06.300Z", "message": {
+            "content": [{"type": "tool_use", "id": "tu2", "name": "Read",
+                         "input": {"file_path": "/x"}}]}}]
+    with open(path, "w") as fh:
+        fh.write("\n".join(json.dumps(x) for x in claude_lines) + "\n")
+    cl = provider.ClaudeProvider().transcript({"session": session}, tree)
+    eq("Claude's activity() is transcript_activity(tree, session)", cl.activity(),
+       util.transcript_activity(tree, session))
+    ok("...on a transcript that exists (so the comparison is not two failures)",
+       cl.activity()["idle"] is not None, cl.activity())
+    eq("...last_action() is transcript_last_action", cl.last_action(),
+       util.transcript_last_action(path))
+    eq("...in_flight() is transcript_in_flight", cl.in_flight(), util.transcript_in_flight(path))
+    ok("...which here is a call in flight", cl.in_flight()[0] == "in_flight", cl.in_flight())
+    for t in (_rollout_epoch("2026-12-29T04:00:00Z"), _rollout_epoch("2026-12-29T04:00:05Z"),
+              _rollout_epoch("2026-12-29T04:00:07Z")):
+        eq("...acted_after(%d) is acted_after_refusal" % t, cl.acted_after(t),
+           util.acted_after_refusal(path, t))
+    gone = provider.ClaudeTranscript(path + ".missing")
+    eq("...and on a missing file each is today's answer: in_flight", gone.in_flight(),
+       util.transcript_in_flight(path + ".missing"))
+    eq("...last_action", gone.last_action(), util.transcript_last_action(path + ".missing"))
+    eq("...acted_after", gone.acted_after(0), util.acted_after_refusal(path + ".missing", 0))
+    eq("...activity, built from a path alone", gone.activity(), util.transcript_activity(None, None))
+
+    # ---- in flight: the current turn only
+    eq("a call with no output is in flight", put(_rollout("in_flight")).in_flight(),
+       ("in_flight", "exec_command: sleep 30"))
+    killed = _rollout("killed_resumed")
+    starts = [i for i, r in enumerate(killed)
+              if r["type"] == "event_msg" and r["payload"]["type"] == "task_started"]
+    eq("a killed turn, before its resume, still shows its call in flight (SIGKILL writes nothing)",
+       put(killed[:starts[1]]).in_flight(), ("in_flight", "exec_command: sleep 30"))
+    eq("...after the resume finished a turn, the orphan left behind is not in flight",
+       put(killed).in_flight(), ("none", None))
+    eq("...and while the resumed turn is still running, the orphan behind it is not in flight "
+       "either", put(killed[:-1]).in_flight(), ("none", None))
+    eq("SIGINT ends the turn: nothing in flight", put(_rollout("interrupted")).in_flight(),
+       ("none", None))
+    eq("a reconnect loop leaves an open turn with no call: 'none' in flight",
+       put(_rollout("reconnect")).in_flight(), ("none", None))
+    flying = _rollout("in_flight")
+    cid = [r for r in flying if r["payload"].get("type") == "function_call"][-1]["payload"]
+    at = flying[-1]["timestamp"]
+    eq("an output of another family with the same call id does not answer it",
+       put(flying + [line(at, "response_item", type="custom_tool_call_output",
+                          call_id=cid["call_id"], output="x")]).in_flight(),
+       ("in_flight", "exec_command: sleep 30"))
+    eq("...a function_call_output with that id does",
+       put(flying + [line(at, "response_item", type="function_call_output",
+                          call_id=cid["call_id"], output="x")]).in_flight(), ("none", None))
+    open_turn = _rollout("finished")[:-1]
+    at = open_turn[-1]["timestamp"]
+    eq("an open turn with no call and known lines is 'none'", put(open_turn).in_flight(),
+       ("none", None))
+    state, why = put(open_turn + [line(at, "future_kind")]).in_flight()
+    ok("...an unknown line type in it makes it unknown, not 'none'",
+       state is None and "line type 'future_kind'" in (why or ""), (state, why))
+    state, why = put(open_turn + [line(at, "response_item", type="hologram_call")]).in_flight()
+    ok("...so does an unknown response_item type",
+       state is None and "response_item type 'hologram_call'" in (why or ""), (state, why))
+    for kind in ("reasoning", "web_search_call", "image_generation_call"):
+        eq("...but %s, which never takes an output, is known: 'none'" % kind,
+           put(open_turn + [line(at, "response_item", type=kind)]).in_flight(), ("none", None))
+    eq("...and an unknown line in a turn that ended does not matter",
+       put(open_turn + [line(at, "future_kind")] + _rollout("finished")[-1:]).in_flight(),
+       ("none", None))
+    last = json.dumps(_rollout("finished")[-1])
+    state, why = put(open_turn + [last[:len(last) // 2]], tail="").in_flight()
+    ok("a half-written last line is unknown, not 'none'",
+       state is None and "half-written" in (why or ""), (state, why))
+    eq("...the same line written whole ends the turn",
+       put(open_turn + [last]).in_flight(), ("none", None))
+    eq("a file that cannot be read is None", provider.CodexTranscript(
+        "/nonexistent-codex-home", "T1").in_flight()[0], None)
+
+    # ---- last action
+    eq("the last call, as 'tool: detail'", put(_rollout("tools")).last_action(),
+       "exec_command: echo 'error: tool printed this'; exit 3")
+    eq("a rollout with no call has none", put(_rollout("finished")).last_action(), None)
+    tools = _rollout("tools")
+    end = tools[-1]
+    pad = [line(end["timestamp"], "world_state", pad="x" * 2000) for _ in range(160)]
+    eq("a call before a 256 KB tail is still found (the whole file is read)",
+       put(tools[:-1] + pad + [end]).last_action(),
+       "exec_command: echo 'error: tool printed this'; exit 3")
+    pad_mb = [line(flying[-1]["timestamp"], "world_state", pad="x" * 4000) for _ in range(300)]
+    eq("a call in flight before a 1 MB stretch of other lines is still in flight",
+       put(flying + pad_mb).in_flight(), ("in_flight", "exec_command: sleep 30"))
+
+    # ---- acted after a refusal
+    fin = put(_rollout("finished"))
+    eq("an assistant reply dated a full second after the refusal is acting",
+       fin.acted_after(_rollout_epoch("2026-12-29T04:43:48Z")), True)
+    eq("...one inside the refusal's own second is not: the refusal is whole seconds",
+       fin.acted_after(_rollout_epoch("2026-12-29T04:43:49Z")), False)
+    intr = put(_rollout("interrupted"))
+    eq("the output SIGINT makes Codex write in the tool's name, and the <turn_aborted> message, "
+       "are the host, not the session", intr.acted_after(_rollout_epoch("2026-12-29T04:47:49Z")), False)
+    eq("...while the call itself, a second after an earlier refusal, is acting",
+       intr.acted_after(_rollout_epoch("2026-12-29T04:47:47Z")), True)
+    intr_rows = _rollout("interrupted")
+    abort_out = [r for r in intr_rows if r["payload"].get("type") == "function_call_output"][0]
+    real_out = dict(abort_out, payload=dict(abort_out["payload"], output="Process exited with "
+                                                                         "code 0"))
+    eq("...and a real output at that same moment is acting",
+       put([real_out if r is abort_out else r for r in intr_rows]).acted_after(
+           _rollout_epoch("2026-12-29T04:47:49Z")), True)
+    other_abort = dict(abort_out, payload=dict(abort_out["payload"],
+                                               output="aborted by user after 3.9s"))
+    eq("...the other tools' abort text is the host too",
+       put([other_abort if r is abort_out else r for r in intr_rows]).acted_after(
+           _rollout_epoch("2026-12-29T04:47:49Z")), False)
+    late = _rollout_epoch("2026-12-29T05:00:00Z")
+    eq("nothing after the refusal is False", fin.acted_after(late), False)
+    eq("...a half-written last line makes it None",
+       put(open_turn + [last[:len(last) // 2]], tail="").acted_after(late), None)
+    eq("...so does an unknown line dated after it",
+       put(_rollout("finished") + [line("2026-12-29T05:00:02.000Z", "future_kind")]).acted_after(
+           late), None)
+    eq("...and an unknown line before it does not",
+       put([line("2026-12-29T04:00:00.000Z", "future_kind")] + _rollout("finished")).acted_after(
+           late), False)
+    when = _rollout_epoch("2026-12-29T04:47:47Z")
+    after = [line("2026-12-29T05:30:00.000Z", "world_state", pad="x" * 4000) for _ in range(300)]
+    big = put(_rollout("interrupted") + after)
+    eq("an acting line before a 1 MB tail dated after the refusal is found (whole file read)",
+       big.acted_after(when), True)
+    eq("...and with the refusal after it, False", big.acted_after(_rollout_epoch("2026-12-29T04:47:50Z")),
+       False)
+    eq("a file that cannot be read is None",
+       provider.CodexTranscript("/nonexistent-codex-home", "T1").acted_after(0), None)
+
+    # ---- turns, models, usage, rate limits
+    turns = put(killed).turns()
+    eq("a killed turn then a resume: the first is cut off, the second completed",
+       [t["state"] for t in turns], ["cut_off", "completed"])
+    eq("...each on its own model", [t["model"] for t in turns], ["gpt-5.5", "gpt-5.4"])
+    eq("...models() lists both in order", put(killed).models(), ["gpt-5.5", "gpt-5.4"])
+    one_model = [json.loads(json.dumps(r).replace('"gpt-5.4"', '"gpt-5.5"')) for r in killed]
+    eq("...and two turns on one model list it once", put(one_model).models(), ["gpt-5.5"])
+    eq("...each turn has its own usage", [t["usage"] and t["usage"]["total_tokens"]
+                                          for t in turns], [120, 120])
+    eq("...and the thread total is the newest thread_token_usage",
+       put(killed).usage()["total_tokens"], 240)
+    eq("the killed turn alone is open: the file cannot say running from killed",
+       [t["state"] for t in put(killed[:starts[1]]).turns()], ["open"])
+    t = put(_rollout("finished")).turns()
+    eq("a finished turn is completed with no error",
+       [(x["state"], x["error"], x["ended_at"] is not None) for x in t],
+       [("completed", None, True)])
+    t = (put(_rollout("failed_401")).turns() or [{}])[0]
+    ok("a 401 is a failed turn, though it ends in task_complete, with Codex's error and info",
+       t.get("state") == "failed" and "401" in (t.get("error") or "")
+       and t.get("error_info") == {"http_connection_failed": {"http_status_code": 401}}, t)
+    t = (put(_rollout("failed_429")).turns() or [{}])[0]
+    ok("a 429 is failed with usage_limit_exceeded",
+       t.get("state") == "failed" and t.get("error_info") == "usage_limit_exceeded", t)
+    eq("...its usage is None, not 0: token_count wrote info null",
+       put(_rollout("failed_429")).usage(), None)
+    rl = put(_rollout("failed_429")).rate_limits()
+    ok("...its rate limits are the dict Codex wrote, null fields None",
+       isinstance(rl, dict) and rl.get("limit_id") == "codex" and rl["primary"] is None, rl)
+    eq("a rollout with no token_count line has rate limits None",
+       put(_rollout("failed_401")).rate_limits(), None)
+    no_record = [r for r in _rollout("finished") if r["type"] != "token_usage_record"]
+    nulled = no_record + [line(no_record[-1]["timestamp"], "event_msg", type="token_count",
+                               info=None, rate_limits=None)]
+    eq("a token_count with info null does not reset an earlier total",
+       put(nulled).usage()["total_tokens"], 120)
+    t = (put(_rollout("interrupted")).turns() or [{}])[0]
+    ok("SIGINT is an aborted turn with its reason",
+       t.get("state") == "aborted" and t.get("abort_reason") == "interrupted"
+       and t.get("duration_ms") is not None, t)
+    eq("a reconnect loop is an open turn", [x["state"] for x in put(
+        _rollout("reconnect")).turns()], ["open"])
+    eq("a command that printed 'error:' and exited 3 is not a turn failure",
+       [(x["state"], x["error"]) for x in put(_rollout("commands_failed")).turns()],
+       [("completed", None)])
+
+    # ---- ownstate reads a rollout's calls in Claude's shape
+    got = ownstate.calls(put(tools).locate()[0])
+    eq("a rollout's finished gh merge and push are its calls; the failed MCP call and the "
+       "exit-3 command are not",
+       sorted((c["kind"], c["repo"], c["number"], c.get("tip"), c["ok"]) for c in got),
+       [("merge", "example/repo", 5, None, True), ("push", "example/repo", None, "2222222", True)])
+    eq("...each dated by its call line", sorted(c["at"] for c in got),
+       sorted([_rollout_epoch("2026-12-29T04:45:17.133Z"), _rollout_epoch("2026-12-29T04:45:17.220Z")]))
+
+    def restatus(rows, status):
+        out = []
+        for r in rows:
+            item = r["payload"].get("item") if r["payload"].get("type") == "item_completed" else None
+            if item and item.get("type") in ("CommandExecution", "McpToolCall"):
+                r = dict(r, payload=dict(r["payload"], item=dict(item, status=status)))
+            out.append(r)
+        return out
+
+    eq("an MCP merge Codex marked completed is a call",
+       sorted((c["kind"], c["number"]) for c in ownstate.calls(
+           put(restatus(tools, "completed")).locate()[0])),
+       [("merge", 5), ("merge", 7), ("push", None)])
+    failed = _rollout("commands_failed")
+    eq("a gh merge and a push that exited 3 are not calls, though the push printed its refs",
+       ownstate.calls(put(failed).locate()[0]), [])
+    eq("...the same two, marked completed, are (so the line above is the status, not a miss)",
+       sorted((c["kind"], c["number"], c.get("tip")) for c in ownstate.calls(
+           put(restatus(failed, "completed")).locate()[0])),
+       [("merge", 13, None), ("push", None, "3333333")])
+    bare = [r for r in tools if r["payload"].get("type") != "item_completed"]
+    eq("with no item_completed, the exit code in the output decides: code 0 is a call",
+       sorted(c["kind"] for c in ownstate.calls(put(bare).locate()[0])), ["merge", "push"])
+    eq("...code 3 is not",
+       ownstate.calls(put([r for r in failed if r["payload"].get("type") != "item_completed"])
+                      .locate()[0]), [])
+    yielded = [r for r in _rollout("past_yield") if r["payload"].get("type") != "item_completed"]
+    sh = [r for r in yielded if r["payload"].get("type") == "function_call"][0]
+    gh_yield = [dict(sh, payload=dict(sh["payload"], arguments=json.dumps(
+        {"cmd": "gh pr merge 9 --repo example/repo", "yield_time_ms": 500})))
+        if r is sh else r for r in yielded]
+    eq("a call answered only by 'Process running' has no result yet and is not a call",
+       ownstate.calls(put(gh_yield).locate()[0]), [])
+    ok("ownstate.load reads a rollout into a list", isinstance(
+        ownstate.load(put(tools).locate()[0]), list), ownstate.load(put(tools).locate()[0]))
 
 
 def test_a_resumed_crawler_carries_this_boot():
@@ -37171,7 +37746,7 @@ def test_process_readers_where_ps_and_pgrep_are_refused():
 
 def main():
     print("showrunner test harness — CORE needs only Python 3 + git; OPTIONAL skips loudly.")
-    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_codex_preflight, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
+    for fn in (test_locks, test_a_stale_lock_that_cannot_be_removed, test_a_failed_release_in_each_caller, test_a_lock_retaken_after_it_was_read_stale, test_a_reclaim_gate_leaves_the_tree_clean, test_galley_off_changes_nothing, test_galley_brief, test_galley_integrate_gate, test_galley_close_does_not_gate, test_galley_held_next_follows_the_cause, test_galley_wake, test_galley_doctor, test_the_chat_cli_must_be_the_one_the_project_runs, test_suite_lock, test_suite_lock_cli, test_a_refusal_names_every_holder, test_capacity_from, test_snapshot_carries_each_crawlers_merge_state, test_report_verbs_write_nothing, test_never_integrated_leaves_do_not_collide, test_hook_gaps_checks_the_file_a_hook_runs, test_gc_idle_reclaims_any_idle_tree_and_archives_first, test_the_github_waker_rings_and_stays_quiet, test_the_waker_probes_then_fetches_only_what_moved, test_a_state_change_the_agent_made_itself_does_not_ring, test_an_issue_closed_by_my_own_merge_or_push_does_not_ring, test_the_github_waker_stamps_every_invocation, test_doctor_and_waker_show_state_the_effective_watch, test_a_ring_no_turn_followed_is_reported_once, test_the_wakers_cover_each_others_dropped_ring, test_a_waker_whose_host_is_gone_stops, test_the_harness_echo_is_not_work, test_the_journal_says_what_waiting_concluded, test_a_stand_down_on_an_open_leaf_needs_the_lead, test_a_parked_leaf_whose_crawler_stood_down_reads_parked, test_harness_drift_never_hides_what_a_crawler_is_doing, test_the_crawler_waker, test_a_clean_close_rings_the_lead, test_a_crawler_that_exits_without_closing_is_told, test_an_exited_crawler_on_a_lapsed_watcher_park_is_told, test_a_resume_that_launched_ends_the_park, test_status_says_a_live_crawlers_park_lapsed, test_a_failed_first_turn_names_only_resume, test_a_resumed_crawler_that_exits_again_is_told_again, test_reap_keeps_an_unresumed_crawlers_claim_on_a_lapsed_park, test_spawn_and_resume_work_on_the_br_backend, test_a_waker_watches_the_campaigns_its_session_dispatched_into, test_spawn_says_when_nothing_will_wake_you, test_a_dispatch_seat_survives_a_pid_change, test_a_crawler_can_write_the_scratch_spawn_gave_it, test_the_scratch_excuse_reads_game_loops_key_list, test_game_loop_lets_a_crawler_write_a_nested_repo_in_its_own_scratch, test_spawn_seeds_a_crawlers_standing_pr_writes_from_the_campaign_allowance, test_a_drifted_body_file_is_caught_before_spawn, test_an_implicit_base_behind_its_upstream_is_refused, test_waiting_rings_for_a_stall_and_orphans_are_found, test_the_write_guard_is_never_wired_by_default, test_provisioning_and_inert_helpers_directly, test_gc_judges_where_work_lands, test_integrated_via_asks_git_once_per_finding, test_integrated_via_is_one_walk_for_every_finding, test_reconcile_batches_its_ancestry_checks, test_reconcile_batches_content_in_base_and_skips_live_status, test_gc_online_proves_a_squash_merged_pr_no_leaf_holds, test_gc_online_proves_a_leaf_carried_onto_a_ticket_branch, test_a_launched_crawler_runs_as_its_own_tree, test_resume_restarts_a_crawler_in_its_own_tree, test_relaunch_moves_a_crawler_between_plan_and_key_funding, test_the_provider_seam, test_codex_preflight, test_codex_rollout, test_a_resumed_crawler_carries_this_boot, test_a_crawler_running_tests_is_not_inert, test_a_pre_block_job_writing_scratch_does_not_release_a_block, test_gc_does_not_count_spawns_own_provisioning_as_work, test_a_crawler_tree_runs_the_projects_own_binary, test_integrate_removes_a_provisioned_tree_and_reports_a_refusal, test_integrate_reclaim_names_the_base_it_judged, test_integrate_only_says_why_a_named_leaf_was_not_merged, test_lock_run_keeps_the_callers_directory, test_a_roles_writes_are_enforced_on_bash_too, test_shared_brief_boilerplate_does_not_make_every_pair_collide, test_boilerplate_paths_globs_and_why_blind, test_a_crawler_cannot_shell_delete_scratch_it_does_not_own, test_a_hand_made_worktree_in_the_root_is_refused, test_a_refused_spawn_never_points_at_a_live_crawlers_tree, test_spawn_refuses_paths_the_default_branch_deleted, test_a_crawler_tree_can_be_sparse_without_losing_its_rails, test_a_crawler_can_close_without_writing_into_the_main_checkout, test_an_absent_session_id_matches_nothing, test_a_recycled_pid_is_not_a_lingering_crawler, test_a_required_prose_option_can_be_supplied_by_file, test_a_session_is_told_before_it_goes_unattended, test_spawn_session_names_the_caller_not_the_child, test_spawn_binds_the_crawler_to_its_campaign, test_the_watcher_sees_more_than_new_issues, test_many_agents_one_monorepo, test_a_campaign_seat_is_visible_to_a_hook, test_install_local_reaches_nobody, test_every_state_file_is_ignored_in_a_shared_install, test_reconcile_quotes_the_questions_a_crawler_could_not_ask, test_a_message_that_admits_skipped_research_is_refused, test_add_and_edit_take_every_path_they_are_given, test_add_names_the_lane_every_leaf_routed_to, test_an_unknown_flag_shows_the_verbs_own_usage, test_add_and_spawn_name_the_merged_prs_of_a_cited_issue, test_a_hook_registered_in_both_layers_is_reported, test_gc_sees_a_squash_merge, test_content_in_base_reads_the_names_git_would_quote, test_every_name_list_reads_non_ascii_paths_as_themselves, test_gc_sees_a_squash_main_edited_later, test_landed_as_keeps_its_patch_ids_on_disk, test_snapshot_keeps_the_patch_id_cache_and_no_record, test_landed_cache_keeps_both_bases, test_a_dependency_can_be_removed, test_doctor_does_not_promise_a_refusal_that_never_comes, test_a_stale_self_pin_says_so_where_it_is_read, test_the_issue_waker_does_not_hold_a_crawler, test_the_stall_detector_can_actually_measure_under_a_campaign, test_a_crawler_is_joined_to_its_own_room, test_a_launched_crawler_may_post_only_in_its_own_room, test_guard_anchor_phrase_is_live, test_reclaim_survives_an_unset_base, test_config_refusals, test_user_config_layer, test_config_layer_shadow_report, test_every_rule_can_fail, test_graph, test_lifecycle, test_stalled_sessions, test_unpark_and_subagents_keep_the_claimants_liveness, test_close_gate, test_a_leaf_added_with_matches_must_share_code_at_close, test_integrate_holds_a_leaf_whose_handback_says_it_copied,
                test_stop_gate, test_baseline, test_routing, test_collision, test_spawn,
                test_harness_provisioning, test_attribution, test_harness_gap,
                test_future_tense_gate, test_post_checkout_hook_failure,
